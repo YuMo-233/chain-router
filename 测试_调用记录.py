@@ -77,5 +77,16 @@ core.remember({"time":"t","group":"g","member":"ofm/b","result":"成功（已裁
 core.remember({"time":"t","group":"g","member":"ofm/b","result":"成功（已裁剪重试）","ms":1000,"ask":"a","tok":10})
 check("裁剪重试也算成功样本", speed.auto_stats("ofm/b")["n"] == 3)
 
+# 窗口只取最近 AUTO_WINDOW 次：更早的样本不该拉平均（先灌一批慢的，再灌一批快的）
+reset()
+for _ in range(20):
+    core.remember({"time":"t","group":"g","member":"ofm/w","result":"成功","ms":1000,"ask":"a","tok":1})
+for _ in range(speed.AUTO_WINDOW):
+    core.remember({"time":"t","group":"g","member":"ofm/w","result":"成功","ms":1000,"ask":"a","tok":100})
+a = speed.auto_stats("ofm/w")
+check("窗口只取最近 %d 次 (n=%s)" % (speed.AUTO_WINDOW, a and a["n"]),
+      a and a["n"] == speed.AUTO_WINDOW)
+check("更早的慢样本没算进平均 (tps=%s)" % (a and a["tps"]), a and a["tps"] == 100.0)
+
 print("\n失败 %d 项" % len(fails))
 sys.exit(1 if fails else 0)

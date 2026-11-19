@@ -156,7 +156,8 @@ def speed_snapshot(cfg=None):
 
 # 自动测速直接读调用记录：真实请求每次成功都会带 tok/ms 落一行
 AUTO_MIN_N = 3        # 少于这么多次不出读数：一两次短请求的 tps 虚高得离谱
-AUTO_WINDOW = 100     # 最多用最近这么多次算平均，更久以前的参考价值不大
+AUTO_WINDOW = 12      # 只取最近 12 次：上游速度和时段关系很大，攒 100 次等于
+                      # 拿半天前的读数冒充现在，反应不出「刚才变快了/变卡了」
 
 
 def auto_stats(member, rows=None):
