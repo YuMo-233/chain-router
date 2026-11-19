@@ -19,6 +19,9 @@ from unicodedata import east_asian_width
 
 from .state import *
 from .core import *
+# 测速要按思考/正文分开统计「谁快谁慢」，拆分口径必须和出口一致，
+# 所以直接用 thinking 模块的那份实现，不在这里重写一遍。
+from .thinking import thinking_text
 
 # ------------------------------------------------------------ 测速
 
