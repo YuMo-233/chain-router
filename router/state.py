@@ -66,6 +66,14 @@ SPEED_LOCK = threading.Lock()
 SPEED_GATE = threading.Lock()
 SPEED_BUSY = False
 
+# ---- 并发上限（自学值）：成员 → 同时最多几个请求。手填的写在 config.json 的
+# concurrency_by_member 里，这里是「边用边学」学到的，单独存一个文件，不碰配置。
+# 为什么分开：配置是「人定的」，学到的值是「刚才撞了」的临时结论，重启后
+# 上游可能已经变了，混在一起会让人分不清哪条是自己写的。
+CONCUR = {}
+CONCUR_LOCK = threading.Lock()
+CONCUR_PATH = os.path.join(APP_ROOT, "concurrency.json")
+
 # ---- 会话亲和表：会话内容 hash → 最近跑通的成员 + 时间戳。
 # 纯内存（重启即忘，跟 pins 一个思路），TTL 到期自动清，防无限长大
 AFFINITY = {}

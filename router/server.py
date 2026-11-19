@@ -478,6 +478,7 @@ class Handler(BaseHTTPRequestHandler):
         chains = CONFIG.get("chains") or {}
         provs = CONFIG.get("providers") or {}
         health = HEALTH.snapshot()
+        conc = concur_snapshot()
         groups = []
         active = []          # 真正会参与请求的 (组, 成员)
         off_total = 0
@@ -491,12 +492,18 @@ class Handler(BaseHTTPRequestHandler):
                     off_total += 1
                 else:
                     active.append(m)
+                cc = conc.get(m) or {}
                 rows.append({"id": m, "left": int(h.get("left") or 0),
                              "fails": int(h.get("fails") or 0),
                              "kind": h.get("kind") or "",
                              "last": h.get("last") or "",
                              "ok_at": h.get("ok_at") or 0,
-                             "disabled": is_off})
+                             "disabled": is_off,
+                             # 并发：cap=0 表示不限；src 说明这个数是人填的还是自己学的
+                             "concur": {"cap": int(cc.get("cap") or 0),
+                                        "src": cc.get("src") or "none",
+                                        "inflight": int(cc.get("inflight") or 0),
+                                        "why": cc.get("why") or ""}})
             groups.append({"name": name, "members": rows})
         with LOG_LOCK:
             total = len(LOG)
@@ -533,6 +540,8 @@ class Handler(BaseHTTPRequestHandler):
             "logs": logs,
             "logs_total": total,
             "pins": pins_snapshot(),
+            # 并发上限总表：成员行上标「2/3（自动）」，设置页列自学值
+            "concur": concur_snapshot(),
             # 测速读数：排序时看它，比"感觉这家快"靠谱
             "speed": speed_snapshot(),
         })
@@ -698,6 +707,22 @@ class Handler(BaseHTTPRequestHandler):
         log("已用上一份备份覆盖 config.json")
         return self.send_json(200, {"ok": True})
 
+    def forget_concur_route(self):
+        """「忘掉学到的并发上限」。传 member 就只忘那一个，不传就全忘。
+        手填的值不在这张表里，忘不掉，也不用忘。"""
+        try:
+            body = json.loads((getattr(self, "body_raw", b"") or b"{}").decode("utf-8") or "{}")
+        except Exception as e:
+            return self.send_json(400, {"ok": False, "errors": ["请求体不是合法 JSON：%s" % e]})
+        if not isinstance(body, dict):
+            return self.send_json(400, {"ok": False, "errors": ["请求体要是一个 JSON 对象"]})
+        member = str(body.get("member") or "").strip()
+        n = forget_concur(member or None)
+        return self.send_json(200, {
+            "ok": True, "forgot": n,
+            "msg": ("已忘掉 %d 个自学值，之后重新学" % n if n
+                    else "没有可忘的自学值（手填的不算）")})
+
     def pin_member(self):
         """
         页面上的「置顶 N 分钟」。只写内存里的一张表，不动 config.json：
@@ -798,6 +823,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
             return self.pin_member()
+        if path == "/_concur":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            return self.forget_concur_route()
         if path == "/_speed":
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
@@ -901,16 +930,21 @@ class Handler(BaseHTTPRequestHandler):
                                 "reason": "整组已超过 %s，剩下的没测" % human_left(total)})
                 break
             tok = HEALTH.acquire(member, force=True)
-            if tok is None:     # force 下不会发生，留着兜底
-                results.append({"member": member, "ok": False, "cooling": True,
-                                "ms": 0, "reason": HEALTH.block_reason(member) or "正在冷却"})
+            if tok is None:
+                # 现在有两种原因：还在冷却（force 本来就能绕过），或者并发已满
+                # （force 也挡——它正被占着，这会儿测出来的"不通"是假的）
+                why = HEALTH.block_reason(member) or "正在冷却"
+                results.append({"member": member, "ok": False,
+                                "cooling": "冷却" in why, "busy": "占着" in why,
+                                "ms": 0, "reason": why})
                 continue
+            inf0 = HEALTH.inflight_of(member)
             t1 = time.time()
             try:
                 ok, reason, kind = self.try_plain(member, body, deliver=False)
                 ms = int((time.time() - t1) * 1000)
                 HEALTH.settle(member, ok, "" if ok else (kind or "other"), reason, tok, cfg=cfg,
-                              manual=True)
+                              manual=True, inflight=inf0)
                 results.append({"member": member, "ok": bool(ok), "ms": ms,
                                 "text": (self.last_text or "").strip()[:60] if ok else "",
                                 "reason": "" if ok else (reason or "")[:500],
@@ -919,7 +953,8 @@ class Handler(BaseHTTPRequestHandler):
                     first_ok = member
             except Exception as e:
                 kind, _ = classify_exc(e)
-                HEALTH.settle(member, False, kind, explain(e), tok, cfg=cfg, manual=True)
+                HEALTH.settle(member, False, kind, explain(e), tok, cfg=cfg,
+                                  manual=True, inflight=inf0)
                 results.append({"member": member, "ok": False,
                                 "ms": int((time.time() - t1) * 1000),
                                 "reason": explain(e)[:150],
@@ -1012,20 +1047,22 @@ class Handler(BaseHTTPRequestHandler):
                     out[m] = {"err": "这个成员已经不在任何组里了"}
                     continue
                 tok = HEALTH.acquire(m, force=True)
-                if tok is None:     # force 下不会发生，留着兜底
-                    why = HEALTH.block_reason(m)
+                if tok is None:
+                    why = HEALTH.block_reason(m) or "正在冷却"
                     out[m] = {"err": why}
                     fails.append("%s（%s）" % (m, why))
                     continue
+                inf0 = HEALTH.inflight_of(m)
                 try:
                     row = measure_member(m, cfg)
                     # 先 settle 再 release（与 run_test 同序）：release 先会把
                     # force 凭证 retire 掉，之后 settle 的探针去重就认不出这次
                     # settle 是谁的了，会误把并发的自动探针标记抹掉
                     if row.get("err") and row.get("kind") != "measure":
-                        HEALTH.settle(m, False, row.get("kind") or "other", row["err"], tok, cfg=cfg)
+                        HEALTH.settle(m, False, row.get("kind") or "other", row["err"], tok,
+                                      cfg=cfg, inflight=inf0)
                     elif not row.get("err"):
-                        HEALTH.settle(m, True, tok=tok, cfg=cfg, manual=True)
+                        HEALTH.settle(m, True, tok=tok, cfg=cfg, manual=True, inflight=inf0)
                 finally:
                     HEALTH.release(m, tok)
                 if row.get("err"):
@@ -1184,8 +1221,13 @@ class Handler(BaseHTTPRequestHandler):
                 tok = HEALTH.acquire(member)
                 if tok is None:
                     st = HEALTH.snapshot().get(member, {})
+                    cap = concur_cap(member)
+                    inf = HEALTH.inflight_of(member)
                     if st.get("left", 0) > 0:
                         why = "冷却中，还要 %s" % human_left(st["left"])
+                    elif cap and inf >= cap:
+                        # 满负荷不等于坏了：直接换下一个，不在这里排队等
+                        why = "并发已满（%d/%d 在跑）" % (inf, cap)
                     else:
                         why = "刚到期，别的会话正在试"
                     tried.append("%s（%s）" % (member, why))
@@ -1193,6 +1235,9 @@ class Handler(BaseHTTPRequestHandler):
                                           "skip": True, "kind": "", "why": why,
                                           "ms": 0})
                     continue
+                # 出发那一刻的角色：「我这一票在不在」的拥挤程度。settle 时
+                # 自己的名额还没还，现数会把它自己算成「有人陪着」。
+                inf0 = HEALTH.inflight_of(member)
                 fired += 1
                 self.tries += 1
                 self.last_member = member      # 失败时也要能告诉客户端"最后试的是谁"
@@ -1209,7 +1254,8 @@ class Handler(BaseHTTPRequestHandler):
                             skind = getattr(self, "stream_error_kind", "") or "transient"
                             sreason = ((self.stream_error or {}).get("message")
                                        or "流式中途断开")[:120]
-                            HEALTH.settle(member, False, skind, sreason, tok, cfg=self.cfg)
+                            HEALTH.settle(member, False, skind, sreason, tok,
+                                          cfg=self.cfg, inflight=inf0)
                             self.attempts.append({"member": member, "ok": False,
                                                   "kind": skind, "why": sreason,
                                                   "ms": int((time.time() - t0) * 1000)})
@@ -1218,7 +1264,7 @@ class Handler(BaseHTTPRequestHandler):
                                       "ms": int((time.time() - t0) * 1000), "ask": ask,
                                       "ok": False, "attempts": self.attempts})
                             return
-                        HEALTH.settle(member, True, tok=tok, cfg=self.cfg)
+                        HEALTH.settle(member, True, tok=tok, cfg=self.cfg, inflight=inf0)
                         record_affinity(sess + "\x00" + group, member)
                         self.attempts.append({"member": member, "ok": True,
                                               "kind": "", "why": "",
@@ -1235,7 +1281,7 @@ class Handler(BaseHTTPRequestHandler):
                         remember(row_ok)
                         return
                     last_kind = kind or "other"
-                    HEALTH.settle(member, False, kind or "other", reason, tok)
+                    HEALTH.settle(member, False, kind or "other", reason, tok, inflight=inf0)
                     tried.append("%s（%s）" % (member, reason))
                     self.attempts.append({"member": member, "ok": False,
                                           "kind": kind or "other", "why": reason,
@@ -1267,7 +1313,8 @@ class Handler(BaseHTTPRequestHandler):
                         # 以前 if ra: 会把 0 当成"没给"，回退去走指数表。
                         HEALTH.hold(member, max(1, ra), kind, reason, tok=tok)
                     else:
-                        HEALTH.settle(member, False, kind, reason, tok, cfg=self.cfg)
+                        HEALTH.settle(member, False, kind, reason, tok,
+                                      cfg=self.cfg, inflight=inf0)
                     if isinstance(e, urllib.error.HTTPError):
                         try:
                             e.close()      # 不关的话，每失败一次漏一个 socket
@@ -1304,7 +1351,11 @@ class Handler(BaseHTTPRequestHandler):
             # （窗口不够的成员裁剪后可能就过了）。只跑一轮：trim 只做一次，
             # body 不再变，第三轮对同一成员是逐字节相同的请求，纯白打
             retrim = trimmed and not timed_out and fired and retrim_round < 1
-            if (fired == 0 and not timed_out and rounds < 1 and HEALTH.busy(members)) or retrim:
+            # 全组都因为「并发满了」被挡回来：等最先空出来的那个，别直接抛给
+            # 客户端。等待受整组 deadline 约束——真等到超时就照常报错。
+            wait_busy = (fired == 0 and not timed_out and HEALTH.saturated(members))
+            if (fired == 0 and not timed_out and rounds < 1
+                    and (HEALTH.busy(members) or wait_busy)) or retrim:
                 if retrim:
                     retrim_round += 1
                 else:
@@ -1312,10 +1363,18 @@ class Handler(BaseHTTPRequestHandler):
                 if not retrim:
                     # 只等一小会儿。等的时候并发名额还占着（SLOTS 在外面），
                     # 等太久会把别的组的正常请求排到超时，得不偿失。
-                    give_up = time.time() + 1.5
+                    # 占满的情况例外：等的是别的请求自己跑完，它们结束得比
+                    # 1.5 秒慢是常态，所以这里放宽到 deadline（封顶 20 秒），
+                    # 一旦有空位马上重跑整轮。
+                    give_up = time.time() + (20.0 if wait_busy else 1.5)
                     if self.deadline:
                         give_up = min(give_up, self.deadline)
-                    while time.time() < give_up and HEALTH.busy(members):
+                    while time.time() < give_up:
+                        if wait_busy:
+                            if not HEALTH.saturated(members):
+                                break
+                        elif not HEALTH.busy(members):
+                            break
                         time.sleep(0.05)
                 tried = []
                 continue
@@ -1323,8 +1382,11 @@ class Handler(BaseHTTPRequestHandler):
 
         left = HEALTH.soonest(members)
         probing = HEALTH.busy(members)
+        sat = HEALTH.saturated(members)
         remember({"time": time.strftime("%H:%M:%S"), "group": group, "member": "",
-                  "result": "全部冷却" if left else ("恢复中" if probing else "全部失败"),
+                  "result": ("全部冷却" if left else
+                             ("恢复中" if probing else
+                              ("全部占满" if sat else "全部失败"))),
                   "ms": int((time.time() - t_start) * 1000), "ask": ask,
                   "ok": False, "attempts": list(self.attempts)})
         # 这一轮真的打过上游（fired>0）却全挂了：要把它真实的原因告诉客户端。
@@ -2156,6 +2218,7 @@ def main():
     load_speed()          # 上次测出来的速度接着用，不用每次开服务都重测一遍
     migrate_speed_keys()   # 停机期间改过供应商名的话，把测速读数跟着搬过去
     load_calls()          # 调用记录也接着用：概览能往前翻，自动测速不用重新攒样本
+    load_concur()         # 自己学到的并发上限也读回来：重启不该忘掉撞过的车
 
     SLOTS.reset(int(CONFIG.get("max_concurrency") or 64))
     port = int(CONFIG.get("listen_port") or 18800)

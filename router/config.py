@@ -328,6 +328,31 @@ def normalize(cfg):
                 else:
                     log("cooldown_by_member.%s 的值看不懂，已忽略" % m)
             cfg["cooldown_by_member"] = clean
+    cc = cfg.get("concurrency_by_member")
+    if cc is not None:
+        if not isinstance(cc, dict):
+            log("concurrency_by_member 要写成 {供应商/模型: 数字} 的对象，已忽略")
+            cfg.pop("concurrency_by_member", None)
+        else:
+            clean = {}
+            for m, v in cc.items():
+                if not isinstance(m, str) or "/" not in m:
+                    log("concurrency_by_member 的键 %r 要写成 供应商/模型，已忽略" % (m,))
+                    continue
+                if isinstance(v, float) and not math.isfinite(v):
+                    log("concurrency_by_member.%s 是 NaN/Infinity，已忽略" % m)
+                    continue
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    # 1~64：跟全局 max_concurrency 同量级，写 0 或负数等于「不让它跑」，
+                    # 这种手滑直接当没填（不限），不然那个模型永远进不去。
+                    n = int(v)
+                    if n >= 1:
+                        clean[m] = min(n, 64)
+                    else:
+                        log("concurrency_by_member.%s 是 %s，小于 1 当没填（不限）" % (m, n))
+                else:
+                    log("concurrency_by_member.%s 的值看不懂，已忽略" % m)
+            cfg["concurrency_by_member"] = clean
     ft = cfg.get("fail_threshold")
     if ft is not None:
         try:
@@ -445,7 +470,7 @@ UI_KEYS = ("listen_port", "listen_key", "providers", "chains", "aliases",
            "split_embedded_think", "listen_key_auto", "reasoning_field",
            "drop_thinking", "keep_reasoning_in_history", "merge_reasoning_content",
            "thinking_mode", "dsml_wakeup",
-           "disabled", "cooldown", "cooldown_by_member",
+           "disabled", "cooldown", "cooldown_by_member", "concurrency_by_member",
            "fail_threshold", "heal_on_success", "speed_max_tokens",
            "speed_think_headroom", "session_affinity")
 
@@ -524,6 +549,7 @@ def public_config():
         # 下发"合并后的实际生效值"，页面上看到的就是真的在用的
         "cooldown": cooldown_table(CONFIG),
         "cooldown_by_member": dict(CONFIG.get("cooldown_by_member") or {}),
+        "concurrency_by_member": dict(CONFIG.get("concurrency_by_member") or {}),
         "fail_threshold": fail_threshold(CONFIG),
         "heal_on_success": CONFIG.get("heal_on_success") or "step",
         "speed_max_tokens": speed_max_tokens(CONFIG),
@@ -869,6 +895,37 @@ def config_from_ui(raw, old):
             ovs[m] = sec
     if ovs:
         cfg["cooldown_by_member"] = ovs
+
+    # 单独给某个模型设并发上限：几个请求同时打它。1 就是「一次只跑一个」。
+    # 自学值不在这里，单独存 concurrency.json——人填的是约束，系统学的是观察，
+    # 混在一个文件里，保存时会互相踩。
+    ccs = {}
+    cc_in = raw.get("concurrency_by_member")
+    if cc_in is None:
+        cc_in = old.get("concurrency_by_member") or {}
+    if isinstance(cc_in, dict):
+        live = {m for ms in (cfg.get("chains") or {}).values() for m in ms}
+        for m, v in cc_in.items():
+            m = str(m or "").strip()
+            if m not in live:
+                warns.append("并发上限里的「%s」不在任何组里，已忽略" % m)
+                continue
+            if isinstance(v, dict):
+                v = v.get("cap")
+            try:
+                n = int(float(v))
+            except Exception:
+                errs.append("「%s」的并发上限要填整数" % m)
+                continue
+            if not (1 <= n <= 64):
+                errs.append("「%s」的并发上限要在 1 ~ 64 之间" % m)
+                continue
+            ccs[m] = n
+    if ccs:
+        cfg["concurrency_by_member"] = ccs
+    elif raw.get("concurrency_by_member") is not None:
+        # 页面主动把整张表清空了，别让磁盘上的旧值复活
+        cfg.pop("concurrency_by_member", None)
 
     thr_in = raw.get("fail_threshold")
     if thr_in is None or thr_in == "":

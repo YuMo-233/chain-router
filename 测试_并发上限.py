@@ -1,0 +1,185 @@
+"""并发上限（忙 vs 坏）单元测试。
+
+只测路由自己的记账逻辑，不真的打上游。验证这几件事：
+- 撞车（inflight>=2 的限流/超时）不记错、不冷却，并把自学上限降下来
+- 只有自己在跑还收到限流：只避让几秒，不降上限
+- 连续报忙到上限：认输，按真失败正常冷却
+- 成功后自学上限逐级放宽，到顶就丢弃
+- 手填值优先，且系统不去改手填值
+- acquire 到上限就挡（含 force），release 会归还名额
+- 重启后自学值还在（concurrency.json）
+
+跑法：python -I 测试_并发上限.py
+"""
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, ROOT)
+
+fails = []
+
+
+def check(label, cond, extra=""):
+    print(("ok   " if cond else "FAIL ") + label + (("  " + str(extra)) if extra else ""),
+          flush=True)
+    if not cond:
+        fails.append(label)
+
+
+# 隔离：让 concurrency.json 落到临时目录，别动真的那个
+tmp = os.path.join(tempfile.gettempdir(), "crt_concur")
+shutil.rmtree(tmp, ignore_errors=True)
+os.makedirs(tmp)
+
+import router.state as S     # noqa: E402
+import router.health as H    # noqa: E402
+
+S.CONCUR_PATH = os.path.join(tmp, "concurrency.json")
+H.CONCUR_PATH = S.CONCUR_PATH
+
+CFG = {"chains": {"g": ["fake/m1", "fake/m2"]}, "concurrency_by_member": {}}
+H.CONFIG = CFG            # health 内部很多函数读 CONFIG
+
+
+def reset():
+    """每个场景前清空全局状态，免得互相污染。"""
+    S.CONCUR.clear()
+    H.HEALTH.state.clear()
+    H.HEALTH.force_tok.clear()
+    try:
+        os.remove(S.CONCUR_PATH)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- 1 自学降档
+reset()
+h = H.HEALTH
+tok = h.acquire("fake/m1")
+check("acquire 拿到凭证", tok is not None, tok)
+check("inflight 变 1", h.inflight_of("fake/m1") == 1, h.inflight_of("fake/m1"))
+inf0 = h.inflight_of("fake/m1")
+# 模拟撞车：另一个会话也在跑（inflight 到 2）
+h.acquire("fake/m1")
+check("第二个请求也进来了（还没上限）", h.inflight_of("fake/m1") == 2,
+      h.inflight_of("fake/m1"))
+# 第一个请求带回「to many requests」类错误，出发时 inf0 只是 1，但我们这里
+# 直接按撞车场景给 inflight=2
+h.settle("fake/m1", False, "transient", "429 rate limit reached for RPM", tok, cfg=CFG,
+         inflight=2)
+check("撞车后没进冷却", h.snapshot()["fake/m1"]["left"] == 0,
+      h.snapshot()["fake/m1"])
+check("撞车后没记失败次数", h.snapshot()["fake/m1"]["fails"] == 0,
+      h.snapshot()["fake/m1"])
+check("学到了上限 1", H.concur_cap("fake/m1") == 1, H.concur_cap("fake/m1"))
+check("自学值落盘了", os.path.exists(S.CONCUR_PATH))
+check("来源是自动", H.concur_snapshot(CFG)["fake/m1"]["src"] == "auto",
+      H.concur_snapshot(CFG)["fake/m1"])
+
+# ---------------------------------------------------------------- 2 上限生效
+h.release("fake/m1", tok)
+check("release 归还一个名额", h.inflight_of("fake/m1") == 1, h.inflight_of("fake/m1"))
+# 现在上限是 1，inflight 已经 1，再 acquire 应该被挡
+check("到上限就挡回去", h.acquire("fake/m1") is None)
+check("force 也被挡（满时不测）", h.acquire("fake/m1", force=True) is None)
+check("block_reason 说的是被占着", "占着" in h.block_reason("fake/m1"),
+      h.block_reason("fake/m1"))
+
+# ---------------------------------------------------------------- 3 单飞限流只避让
+reset()
+tok = h.acquire("fake/m2")
+inf0 = h.inflight_of("fake/m2")
+check("只有自己的 inflight 是 1", inf0 == 1, inf0)
+h.settle("fake/m2", False, "transient", "429 rate limit reached for TPM", tok, cfg=CFG,
+         inflight=inf0)
+snap = h.snapshot()["fake/m2"]
+check("单飞限流：短暂避让（有冷却时间）", snap["left"] > 0, snap)
+check("单飞限流：没记失败次数", snap["fails"] == 0, snap)
+check("单飞限流：不降上限", H.concur_cap("fake/m2") == 0, H.concur_cap("fake/m2"))
+
+# ---------------------------------------------------------------- 4 连续报忙认输
+reset()
+for i in range(H.BUSY_STREAK):
+    tok = h.acquire("fake/m2")
+    if tok is None:
+        # 避让期间挡住了，清掉 until 再继续模拟
+        with h.lock:
+            st = h._get("fake/m2")
+            st["until"] = 0.0
+            st["cooling"] = False
+        tok = h.acquire("fake/m2")
+    inf = h.inflight_of("fake/m2")
+    h.settle("fake/m2", False, "transient", "429 rate limit reached for RPM", tok, cfg=CFG,
+             inflight=inf)
+    h.release("fake/m2", tok)
+snap = h.snapshot()["fake/m2"]
+check("连续报忙到上限后按真失败冷却", snap["left"] > 0, snap)
+check("连续报忙到上限后记了失败次数", snap["fails"] >= 1, snap)
+
+# ---------------------------------------------------------------- 5 成功逐级放宽
+reset()
+S.CONCUR["fake/m1"] = {"cap": 2, "at": 0, "ok": 0, "why": "测试"}
+H._concur_save()
+for i in range(H.CAP_HEAL_EVERY):
+    tok = h.acquire("fake/m1")
+    h.settle("fake/m1", True, tok=tok, cfg=CFG, inflight=h.inflight_of("fake/m1"))
+    h.release("fake/m1", tok)
+check("连续成功 5 次把上限放宽到 3", H.concur_cap("fake/m1") == 3, H.concur_cap("fake/m1"))
+
+# 到顶丢弃
+S.CONCUR["fake/m1"] = {"cap": H.CAP_MAX - 1, "at": 0, "ok": 0, "why": "测试"}
+H._concur_save()
+for i in range(H.CAP_HEAL_EVERY):
+    tok = h.acquire("fake/m1")
+    h.settle("fake/m1", True, tok=tok, cfg=CFG, inflight=h.inflight_of("fake/m1"))
+    h.release("fake/m1", tok)
+check("到顶后自学值丢弃（回到不限）", H.concur_cap("fake/m1") == 0, H.concur_cap("fake/m1"))
+
+# ---------------------------------------------------------------- 6 手填优先且不改
+reset()
+CFG["concurrency_by_member"] = {"fake/m1": 3}
+check("手填值优先", H.concur_cap("fake/m1") == 3, H.concur_cap("fake/m1"))
+tok = h.acquire("fake/m1")
+h.settle("fake/m1", False, "transient", "429 rate limit for RPM", tok, cfg=CFG, inflight=2)
+check("撞车也不改手填值", H.concur_cap("fake/m1") == 3, H.concur_cap("fake/m1"))
+check("撞车不写自学表", "fake/m1" not in S.CONCUR, S.CONCUR)
+check("来源标成 manual", H.concur_snapshot(CFG)["fake/m1"]["src"] == "manual",
+      H.concur_snapshot(CFG)["fake/m1"])
+CFG["concurrency_by_member"] = {}
+
+# ---------------------------------------------------------------- 7 重启读回
+reset()
+S.CONCUR["fake/m2"] = {"cap": 2, "at": 123, "ok": 3, "why": "撞过一次"}
+H._concur_save()
+S.CONCUR.clear()
+H.load_concur()
+check("重启后自学值读回来了", H.concur_cap("fake/m2") == 2, H.concur_cap("fake/m2"))
+check("原因也读回来了", (S.CONCUR.get("fake/m2") or {}).get("why") == "撞过一次",
+      S.CONCUR.get("fake/m2"))
+
+# 坏文件不炸
+with open(S.CONCUR_PATH, "w", encoding="utf-8") as f:
+    f.write("{这不是 json")
+S.CONCUR["x/y"] = {"cap": 1, "at": 0, "ok": 0, "why": ""}
+H.load_concur()
+check("坏文件当没有，不崩", H.concur_cap("x/y") == 0, H.concur_cap("x/y"))
+
+# ---------------------------------------------------------------- 8 全组占满
+reset()
+S.CONCUR["fake/m1"] = {"cap": 1, "at": 0, "ok": 0, "why": ""}
+H._concur_save()
+h.acquire("fake/m1")       # m1 占满
+check("m1 满了但 m2 没满：不算全组饱和", not h.saturated(["fake/m1", "fake/m2"]))
+S.CONCUR["fake/m2"] = {"cap": 1, "at": 0, "ok": 0, "why": ""}
+h.acquire("fake/m2")       # m2 也占满
+check("两个都满：全组饱和", h.saturated(["fake/m1", "fake/m2"]))
+
+print("\n失败 %d 项" % len(fails))
+sys.exit(1 if fails else 0)

@@ -824,6 +824,7 @@ function viewOverview(){
         (m.disabled
           ? '<span class="tag plain" title="保存后不再参与这个组，但没被删掉">已停用</span>'
           : healthTag(m)+ (m.last&&m.last!=="正常"?'<span class="why" title="'+esc(m.last)+'">'+esc(m.last)+'</span>':''))+
+        concurTag(m.id)+
         spdHtml(m.id)+
         '</div>';
     }).join("");
@@ -921,6 +922,7 @@ function viewChains(){
         '<span class="tag brand ptag" title="只影响新的请求，不动配置里的顺序"'+(pn?'':' style="display:none"')+'>'+esc(pinTxt)+'</span>'+
         (isOff?'<span class="tag plain" title="保存后不再参与这个组">已停用</span>'
               :(hmap[m]?healthTag(hmap[m]):''))+
+        concurTag(m)+
         spdHtml(m)+
         '<span class="ops">'+
           '<button class="btn op" title="单独测这一个：发一个最小请求看通不通（停用的也能测，冷却中的也能测；测通了冷却直接解除）" data-act="test-one" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测试 '+esc(m)+'">测试</button>'+
@@ -1162,6 +1164,39 @@ function viewSettings(){
       '</div>'+
     '</div></div>';
 
+  var ccs=c.concurrency_by_member||{};
+  h+='<div class="card"><div class="card-h"><b>并发上限</b>'+
+      '<span class="grow"></span><span class="dim2" style="font-size:11.5px">同时有几个请求能打同一个模型</span></div>'+
+    '<div class="card-b">'+
+      '<div class="hint" style="margin-bottom:10px">有些模型（尤其免费额度那几家）不支持同时跑两个请求，'+
+        '两个一起打就报限流或超时——但模型本身其实是好的。这里填了上限，路由就会<b>排队换人</b>，'+
+        '而不是把撞车当故障把它冻起来。<b>空着＝不限</b>，路由也会自己观察：'+
+        '撞过一次就自动学一个上限，之后连续跑通几次再慢慢放宽。</div>'+
+      '<div class="flexrow" style="flex-wrap:wrap">'+
+        '<select class="inp cdsel" id="ccsel">'+
+          allm.map(function(m){ return '<option value="'+esc(m)+'">'+esc(m)+'</option>'; }).join("")+
+        '</select>'+
+        '<div class="numwrap"><input class="inp" id="ccnum" type="number" min="1" max="64" placeholder="例如 1">'+
+          '<span class="unit">个</span></div>'+
+        '<button class="btn" data-act="add-cc">添加</button>'+
+      '</div>'+
+      (Object.keys(ccs).length?'<div style="margin-top:10px">'+Object.keys(ccs).map(function(m){
+        return '<span class="chip" style="cursor:default">'+esc(m)+' → 同时最多 '+esc(ccs[m])+' 个'+
+          '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-cc" data-member="'+esc(m)+'" title="删掉这条手填上限，改回不限（自己学到的值不受影响）">删除</button></span>';
+      }).join("")+'</div>':'')+
+      (S.state&&S.state.concur&&Object.keys(S.state.concur).length?
+        '<div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--line2)">'+
+        '<div class="hint" style="margin-bottom:6px">路由自己学到的（观察撞车得来，不进配置文件）：</div>'+
+        Object.keys(S.state.concur).map(function(m){
+          var v=S.state.concur[m];
+          if(v.src!=="auto") return "";
+          return '<span class="chip" style="cursor:default" title="'+esc(v.why||"")+'">'+esc(m)+' → '+v.cap+'（自动）'+
+            ' <button class="btn sm" style="height:20px;padding:0 6px;margin-left:2px" data-act="forget-cc" data-member="'+esc(m)+'" title="忘掉这个自学值，让它重新观察">忘掉</button></span>';
+        }).join("")+
+        ' <button class="btn sm" data-act="forget-cc" data-member="" title="把所有自学值清掉，从零开始学">全部忘掉</button>'+
+        '</div>':'')+
+    '</div></div>';
+
   h+='<div class="card"><div class="card-h"><b>测速</b><span class="grow"></span>'+
       '<span class="dim2" style="font-size:11.5px">量「整轮耗时 ÷ 输出 token」</span></div>'+
     '<div class="card-b">'+
@@ -1344,6 +1379,18 @@ function autoSpdTitle(a){
   s+="这个读数来自平时真实对话，不额外发请求；没凑满 "+n+" 次时不显示";
   if(a.at) s+="\n"+agoText(a.at)+"更新";
   return s;
+}
+function concurTag(m){
+  var all=(S.state&&S.state.concur)||{};
+  var v=all[m];
+  if(!v||!v.cap) return "";
+  var inf=v.inflight||0;
+  var label=(v.src==="auto"?"并发 ":"并发 ")+inf+"/"+v.cap+(v.src==="auto"?"（自动）":"（手填）");
+  var cls=(inf>=v.cap)?"tag warn":"tag plain";
+  var tip="同时最多允许 "+v.cap+" 个请求打它，现在 "+inf+" 个在跑。";
+  if(v.src==="auto") tip+="这是路由自己学到的上限（观察撞车得来，不进配置文件）。";
+  if(v.why) tip+="\n学到它的原因："+v.why;
+  return '<span class="'+cls+'" title="'+esc(tip)+'">'+esc(label)+'</span>';
 }
 function spdHtml(m){
   var v=speedOf(m);
@@ -2212,6 +2259,34 @@ document.addEventListener("click", async function(ev){
   if(act==="del-cd"){
     if(c.cooldown_by_member) delete c.cooldown_by_member[b.dataset.member];
     touch(); render(); return;
+  }
+  if(act==="add-cc"){
+    var csel=$("#ccsel"), cnumEl=$("#ccnum");
+    var cm=csel?csel.value:"";
+    var cn=parseInt(cnumEl?cnumEl.value:"",10);
+    if(!cm){ toast("先选一个模型","bad"); return; }
+    if(!(cn>=1&&cn<=64)){ toast("填 1 ~ 64 之间的个数","bad"); if(cnumEl) cnumEl.focus(); return; }
+    if(!c.concurrency_by_member) c.concurrency_by_member={};
+    c.concurrency_by_member[cm]=cn;
+    touch(); render();
+    toast("已给 "+cm+" 设成同时最多 "+cn+" 个请求 · 保存后生效","ok");
+    return;
+  }
+  if(act==="del-cc"){
+    if(c.concurrency_by_member) delete c.concurrency_by_member[b.dataset.member];
+    touch(); render(); return;
+  }
+  if(act==="forget-cc"){
+    var fm=b.dataset.member||"";
+    fetch("/_concur",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(fm?{member:fm}:{})})
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        toast(j&&j.msg?j.msg:"已忘掉", j&&j.ok?"ok":"bad");
+        if(j&&j.ok) loadState();
+      })
+      .catch(function(e){ toast("没连上服务："+e,"bad"); });
+    return;
   }
   if(act==="add-chain"){
     var i=1, name="新组"+i;

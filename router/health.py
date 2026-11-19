@@ -98,6 +98,166 @@ def left_seconds(sec):
     return max(0, int(math.ceil(sec)))
 
 
+# ------------------------------------------------------------ 并发上限（忙 vs 坏）
+
+# 这整套东西只解决一个问题：上游明明没坏，只是「同时跑的人太多」，却被
+# 记成故障冷却掉——一个能用的模型被自己的两个会话撞进黑名单。
+#
+# 判据是「出现错误的那一刻，本机有几个请求正在打它」：
+#   inflight >= 2 且错误像是拥挤导致的  → 忙，不记错，必要时降并发上限
+#   inflight == 1 且是限流 429          → 别处也在用这把 key，短暂避让，不降上限
+#   连续 BUSY_STREAK 次都报忙、中间没成功 → 兜底当真失败，正常冷却
+#
+# 「像是拥挤导致的」= 429 带 rpm/tpm 字样，或者 (inflight>=2 且 超时/5xx/断流)。
+BUSY_STREAK = 3          # 连续几次报忙就改按真失败处理（防真限流被无限重试）
+BUSY_AVOID = 4           # inflight==1 收到限流时避让几秒（别处占用，不是我们的锅）
+CAP_MAX = 8              # 自学上限的天花板：再往上加没有意义，不如不限
+CAP_HEAL_EVERY = 5       # 连续成功几次把上限放宽一格
+CAP_MIN = 1
+
+# 这些类别在「多个请求同时在跑」时才可能是拥挤造成的。auth/missing/request
+# 跟拥挤没关系，任何时候都是真故障。
+BUSY_KINDS = ("transient", "other")
+
+
+def busy_error(kind, reason, inflight):
+    """这次错误能不能解释成「挤」而不是「坏」。返回 True 就该当忙处理。"""
+    if inflight < 1:
+        return False
+    low = (reason or "").lower()
+    throttled = any(w in low for w in ("rpm", "tpm", "per minute", "per-min",
+                                       "每分钟", "rate limit", "too many requests"))
+    if kind == "quota" and throttled:
+        # 429 额度/频率：带限流字样就是「此刻太挤」，不带才是「真没额度」。
+        # classify_exc 已经把带 rpm/tpm 的归 transient 了，这里兜剩下没认出来的
+        return True
+    if kind == "transient" and throttled:
+        # 带限流字样的 429（rpm/tpm）本身就是「挤」，哪怕只有自己在跑——
+        # 说明同一把 key 在别处也被用了。这时只短暂避让，不降上限。
+        return True
+    if kind == "transient" and inflight >= 2:
+        # 不带限流字样的超时 / 5xx / 断流：只有一个请求在跑就是它自己的毛病，
+        # 两个以上同时在跑才有理由怀疑是撞车
+        return True
+    if kind == "other" and inflight >= 2 and throttled:
+        return True
+    return False
+
+
+def concur_cap_manual(member, cfg=None):
+    """人写死在 config.json 里的并发上限；没写返回 0。"""
+    cfg = cfg if cfg is not None else CONFIG
+    ov = (cfg.get("concurrency_by_member") or {}).get(member)
+    if isinstance(ov, (int, float)) and not isinstance(ov, bool):
+        try:
+            n = int(ov)
+        except Exception:
+            n = 0
+        if n >= 1:
+            return n
+    return 0
+
+
+def concur_cap(member, cfg=None):
+    """这个成员同时允许几个请求。手填优先，其次自学的，都没有返回 0 表示不限。"""
+    n = concur_cap_manual(member, cfg)
+    if n:
+        return n
+    with CONCUR_LOCK:
+        learned = CONCUR.get(member)
+    if isinstance(learned, dict):
+        c = learned.get("cap")
+        if isinstance(c, int) and c >= 1:
+            return c
+    return 0
+
+
+def _concur_save():
+    """原子写。学到的值丢了不算事，写坏文件才是事。"""
+    with CONCUR_LOCK:
+        data = json.dumps(CONCUR, ensure_ascii=False, indent=2) + "\n"
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".concur-", suffix=".tmp",
+                                   dir=os.path.dirname(CONCUR_PATH) or ".")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(data)
+        json.loads(data)
+        os.replace(tmp, CONCUR_PATH)
+        tmp = None
+    except Exception as e:
+        log("并发上限没存下来（不影响使用）：%s" % e)
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+
+
+def load_concur():
+    """启动读回自学值。坏文件当没有——自学的值本来就可以重新学。"""
+    try:
+        with open(CONCUR_PATH, "r", encoding="utf-8") as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        return
+    except Exception as e:
+        log("concurrency.json 读不出来（%s），自学的并发上限清空，重新学" % e)
+        with CONCUR_LOCK:
+            CONCUR.clear()      # 说着「清空」就得真清，不然旧值还挂在内存里
+        return
+    with CONCUR_LOCK:
+        CONCUR.clear()
+        if isinstance(d, dict):
+            for k, v in d.items():
+                if not isinstance(k, str) or "/" not in k or not isinstance(v, dict):
+                    continue
+                cap = v.get("cap")
+                if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
+                    continue
+                CONCUR[k] = {"cap": min(cap, CAP_MAX), "at": v.get("at") or 0,
+                             "ok": v.get("ok") or 0, "why": str(v.get("why") or "")[:120]}
+
+
+def concur_snapshot(cfg=None):
+    """给页面看：每个成员现在允许几个、是谁定的、现在几个在跑。"""
+    cfg = cfg if cfg is not None else CONFIG
+    out = {}
+    with HEALTH.lock:
+        live = {m for ms in (cfg.get("chains") or {}).values() for m in ms}
+        for m in live:
+            st = HEALTH.state.get(m)
+            inf = st.get("inflight", 0) if st else 0
+            ov = (cfg.get("concurrency_by_member") or {}).get(m)
+            manual = isinstance(ov, (int, float)) and not isinstance(ov, bool) and int(ov) >= 1
+            with CONCUR_LOCK:
+                learned = CONCUR.get(m) if isinstance(CONCUR.get(m), dict) else None
+            if manual:
+                out[m] = {"cap": int(ov), "src": "manual", "inflight": inf}
+            elif learned:
+                out[m] = {"cap": int(learned["cap"]), "src": "auto", "inflight": inf,
+                          "why": learned.get("why") or "",
+                          "at": learned.get("at") or 0,
+                          "ok": learned.get("ok") or 0}
+            else:
+                out[m] = {"cap": 0, "src": "none", "inflight": inf}
+    return out
+
+
+def forget_concur(member=None):
+    """忘掉学到的值。member 为空就全忘。返回忘了几个。"""
+    with CONCUR_LOCK:
+        if member:
+            n = 1 if CONCUR.pop(member, None) is not None else 0
+        else:
+            n = len(CONCUR)
+            CONCUR.clear()
+    if n:
+        _concur_save()
+    return n
+
+
 class Health(object):
     def __init__(self):
         self.lock = threading.Lock()
@@ -113,7 +273,10 @@ class Health(object):
             # cooling：这一次失败链是否已经进过冷却。用来区分
             # "记着失败次数但还没到阈值"（不该限流）和"刚从冷却里出来"（只放一个探针）。
             st = {"fails": 0, "until": 0.0, "kind": "", "probing": False,
-                  "gen": 0, "last": "", "ok_at": 0.0, "cooling": False}
+                  "gen": 0, "last": "", "ok_at": 0.0, "cooling": False,
+                  # inflight：此刻本机有几个请求正在打它。判断「忙 vs 坏」的唯一依据。
+                  # busy_streak：连续几次报忙。到 BUSY_STREAK 就认输，改成真失败冷却。
+                  "inflight": 0, "busy_streak": 0}
             self.state[member] = st
         return st
 
@@ -129,15 +292,21 @@ class Health(object):
     def acquire(self, member, force=False):
         """
         能不能去试这个成员。返回一个「代际号」当作凭证，返回 None 表示别去。
+
         为什么要凭证：一个健康期发起的长请求，可能横跨「成员被别的会话打挂 →
         进入冷却 → 冷却到期 → 另一个会话抢到探针」整段。等它回来 release 时，
         无条件把 probing 清掉，就会把别人正在跑的探针标记抹掉，闸门又漏了。
         所以只认自己那一代的凭证。
+
         force=True 是给页面上手动测试/测速用的：冷却不放人这点对自动调度是对的，
         但人主动点「测试」就是想现在知道它行不行，拦着没意义；测通了直接解冻。
         注意 force 不能推进代际号：冷却到期时自动探针可能正拿着当前代际在飞，
         force 一推进，探针回来凭证对不上，probing 就永远清不掉，闸门从此卡死。
         返回当前代际号当凭证——探针和手动测试同代，谁后回来谁清 probing，无害。
+
+        并发上限（concurrency_by_member / 自学值）在这里挡：到上限返回 None，
+        调用方用 block_reason 区分「在冷却」还是「被别人占着」——两者处理不同，
+        冷却要等，占着直接换人。
         """
         now = time.time()
         with self.lock:
@@ -145,16 +314,30 @@ class Health(object):
                 return None
             st = self._get(member)
             if force:
+                # 手动测试也不越过并发上限：它已经在满负荷跑了，再塞一个进去
+                # 测出来的「不通」是假的（明明是挤的）。满就直接挡回来，页面
+                # 提示「它正被占着」，比给个误导性的红叉强。
+                cap = concur_cap(member)
+                if cap and st.get("inflight", 0) >= cap:
+                    return None
                 g = st["gen"]
                 self.force_tok[(member, g)] = self.force_tok.get((member, g), 0) + 1
+                st["inflight"] = st.get("inflight", 0) + 1
                 return g
             if st["until"] > now:
+                return None
+            cap = concur_cap(member)
+            if cap and st.get("inflight", 0) >= cap:
+                # 到上限不是「坏了」，也不推进任何健康计数——直接换下一个成员。
+                # 必须放在 probing 之前：先占探针再被并发挡回去，probing 会永远
+                # 挂着（没人 release），闸门从此只放一个探针之后全卡死。
                 return None
             if st["cooling"] and st["fails"] > 0:
                 if st["probing"]:
                     return None
                 st["probing"] = True
                 st["gen"] += 1
+            st["inflight"] = st.get("inflight", 0) + 1
             return st["gen"]
 
     def _retire_force(self, member, tok):
@@ -176,12 +359,28 @@ class Health(object):
             if not self._known(member):
                 return
             st = self._get(member)
+            # inflight 先减：不管凭证是什么代际都算还了一个名额。clamp 到 0 是
+            # 防同一次请求被重复 release —— 多减一次会让「还有几个在跑」偏低，
+            # 并发上限就形同虚设。
+            st["inflight"] = max(0, st.get("inflight", 0) - 1)
             if tok is not None and self._retire_force(member, tok):
                 return
             if tok is None or st["gen"] == tok:
                 st["probing"] = False
 
-    def settle(self, member, ok, kind="", reason="", tok=None, cfg=None, manual=False):
+    def inflight_of(self, member):
+        """此刻有几个请求正在打它。acquire 成功但还没 release 的数量。"""
+        with self.lock:
+            return self._get(member).get("inflight", 0)
+
+    def settle(self, member, ok, kind="", reason="", tok=None, cfg=None, manual=False,
+               inflight=None):
+        """
+        inflight：调用方在 acquire 之后立刻取的「此刻本机有几个请求在跑它」，
+        **含自己这一票**。为什么不在这里现数：settle 回来时自己的名额还没
+        release，现数也是含自己；但更关键的是要的是「我出发那会儿挤不挤」，
+        中途别人走了走了都不该改变这次失败的归因。所以由调用方取一次带回来。
+        """
         cfg = cfg if cfg is not None else CONFIG
         now = time.time()
         msg = ""
@@ -198,6 +397,10 @@ class Health(object):
             elif tok is None or st["gen"] == tok:
                 st["probing"] = False
             if ok:
+                st["busy_streak"] = 0     # 成功一次就重置「连续报忙」计数
+                learned = self._cap_heal(member, cfg)
+                if learned:
+                    st["last"] = learned
                 if manual:
                     # 人手动点「测试」点通了，就是真通了：冷却直接解除，
                     # 失败计数也清零（自动调度的 heal 策略不掺和进来）。
@@ -224,32 +427,66 @@ class Health(object):
                 else:
                     st.update({"until": 0.0, "kind": "", "last": "正常", "cooling": False})
                 return
-            # 并发风暴：第一个失败已经把 until 推到未来，同一瞬间进来的其他会话
-            # 会陆续带回同样的错误。这时候再累加 fails，就等于"N 个并发把 60 秒
-            # 冷却撞成半小时"——自己吓自己，还会把本来能用很久的恢复时间拖爆。
-            # 所以同一个冷却窗口内只算一次故障。
-            if st["until"] > now:
-                if manual:
-                    # 手动测试失败、且本来就在冷却里：冷却维持原样。
-                    # 别拿测试报错把原来的冷却原因盖掉——页面徽标的 tooltip
-                    # 还指着它解释「为什么在冷却」。
+            # ---- 忙 vs 坏：错误像是「挤」造成的，就不记错 ----
+            # 用调用方出发时看到的 inflight。没传（老调用点）就现数：settle 时
+            # 自己这一票还没还，所以要减 1 才是「别人」的数量。
+            inf = (st.get("inflight", 0) if inflight is None else max(0, int(inflight)))
+            if inflight is None:
+                inf = max(0, inf - 1)
+            busy_stop = False
+            if busy_error(kind, reason, inf):
+                st["busy_streak"] = st.get("busy_streak", 0) + 1
+                if st["busy_streak"] < BUSY_STREAK:
+                    busy_stop = True
+                    if inf >= 2:
+                        # 有别人同时跑：撞车。降并发上限，让它别再把两个请求同时
+                        # 放进这个只能单飞的模型。取「当时并发数 - 1」——两个撞了
+                        # 就是 1 个，三个撞了就是 2 个。
+                        msg = self._cap_drop(member, max(CAP_MIN, inf - 1), reason, cfg)
+                    else:
+                        # 只有自己在跑还是限流：别处也在用这把 key。不降上限，
+                        # 只短暂避让，这期间 acquire 会挡着，请求自然换人。
+                        # 按最轻的 transient 记（不走冷却倍数表，不会越避让越久）。
+                        st["until"] = now + BUSY_AVOID
+                        st["cooling"] = False
+                        st["fails"] = 0
+                        st["kind"] = "transient"
+                        st["last"] = "别处也在用（限流），先避让 %d 秒：%s" % (
+                            BUSY_AVOID, (reason or "")[:80])
+                else:
+                    # 连续报忙到上限：认输。真限流的模型不能无限重试白烧额度，
+                    # 落到下面按真失败正常冷却一次
+                    st["last"] = "连续 %d 次都说忙，按真失败处理：%s" % (
+                        st["busy_streak"], (reason or "")[:80])
+            else:
+                st["busy_streak"] = 0
+            if not busy_stop:
+                # 并发风暴：第一个失败已经把 until 推到未来，同一瞬间进来的其他会话
+                # 会陆续带回同样的错误。这时候再累加 fails，就等于"N 个并发把 60 秒
+                # 冷却撞成半小时"——自己吓自己，还会把本来能用很久的恢复时间拖爆。
+                # 所以同一个冷却窗口内只算一次故障。
+                if st["until"] > now:
+                    if manual:
+                        # 手动测试失败、且本来就在冷却里：冷却维持原样。
+                        # 别拿测试报错把原来的冷却原因盖掉——页面徽标的 tooltip
+                        # 还指着它解释「为什么在冷却」。
+                        return
+                    st["last"] = (reason or "")[:120]
                     return
+                st["fails"] += 1
+                thr = fail_threshold(cfg)
+                if st["fails"] < thr:
+                    # 还没到阈值：只记账、不冷却，下一个请求照常可以试它。
+                    # 以前这里是"失败一次立刻冷却"，对偶发抖动的线路太狠了。
+                    st["last"] = ("第 %d 次失败（连续 %d 次才冷却）：%s"
+                                  % (st["fails"], thr, (reason or "")[:80]))
+                    return
+                wait = cooldown_wait(cfg, member, kind, st["fails"])
+                st["until"] = now + wait
+                st["cooling"] = True
+                st["kind"] = kind or "other"
                 st["last"] = (reason or "")[:120]
-                return
-            st["fails"] += 1
-            thr = fail_threshold(cfg)
-            if st["fails"] < thr:
-                # 还没到阈值：只记账、不冷却，下一个请求照常可以试它。
-                # 以前这里是"失败一次立刻冷却"，对偶发抖动的线路太狠了。
-                st["last"] = ("第 %d 次失败（连续 %d 次才冷却）：%s"
-                              % (st["fails"], thr, (reason or "")[:80]))
-                return
-            wait = cooldown_wait(cfg, member, kind, st["fails"])
-            st["until"] = now + wait
-            st["cooling"] = True
-            st["kind"] = kind or "other"
-            st["last"] = (reason or "")[:120]
-            msg = "%s 冷却 %ds（%s，连续第 %d 次失败）" % (member, wait, st["kind"], st["fails"])
+                msg = "%s 冷却 %ds（%s，连续第 %d 次失败）" % (member, wait, st["kind"], st["fails"])
         # 日志放到锁外面打。Windows 控制台被鼠标选中（QuickEdit）时 print 会卡住，
         # 卡在锁里等于整个健康表一起停摆，所有请求跟着假死。
         if msg:
@@ -293,12 +530,16 @@ class Health(object):
         return left_seconds(min(lefts)) if lefts else 0
 
     def block_reason(self, member):
-        """acquire 会拒绝的两种情形，各自给人话。空串表示没被挡。"""
+        """acquire 会拒绝的几种情形，各自给人话。空串表示没被挡。"""
         now = time.time()
         with self.lock:
             st = self._get(member)
             if st["until"] > now:
                 return "正在冷却，等它解冻再测（还剩 %d 秒）" % left_seconds(st["until"] - now)
+            cap = concur_cap(member)
+            inf = st.get("inflight", 0)
+            if cap and inf >= cap:
+                return "它正被占着（%d/%d 在跑），这会儿别测" % (inf, cap)
             if st["cooling"] and st["fails"] > 0 and st["probing"]:
                 return "冷却刚到期，另一个请求正在探它，稍后再测"
         return ""
@@ -309,6 +550,81 @@ class Health(object):
         with self.lock:
             return sum(1 for m in members
                        if self._get(m)["probing"] and self._get(m)["until"] <= now)
+
+    def saturated(self, members):
+        """这组成员是不是全被并发上限占满了（一个都挤不进去）。"""
+        with self.lock:
+            for m in members:
+                st = self._get(m)
+                cap = concur_cap(m)
+                if not cap or st.get("inflight", 0) < cap:
+                    return False
+            return bool(members)
+
+    def _cap_drop(self, member, cap, reason, cfg=None):
+        """
+        「撞车了」→ 记一条自学上限，下次别再同时放这么多请求进来。
+        手填值不在这里改：人写死多少就是多少，系统只学自己的那一份。
+        返回一句日志（锁内调用时 msg 由 settle 统一在锁外打）。
+        """
+        manual = concur_cap_manual(member, cfg)
+        if manual:
+            # 人已经写死了，就别偷偷学——否则页面上会出现「手填 4，实际 1」
+            # 这种自相矛盾的读数，没人看得懂。
+            return ""
+        why = (reason or "")[:120]
+        with CONCUR_LOCK:
+            cur = CONCUR.get(member) or {}
+            old = int(cur.get("cap") or 0)
+            if old and cap >= old:
+                # 不比现在更严就不重写上限，只把「连续成功」计数归零、更新原因。
+                CONCUR[member] = {"cap": old, "at": int(time.time()), "ok": 0, "why": why}
+                new = old
+                msg = ""
+            else:
+                new = max(CAP_MIN, min(CAP_MAX, int(cap)))
+                CONCUR[member] = {"cap": new, "at": int(time.time()), "ok": 0, "why": why}
+                msg = ("%s 并发上限再降到 %d（同时有几个在跑撞上了）" % (member, new)
+                       if old else
+                       "%s 学到并发上限 %d（同时跑两个就报错，以后一个一个来）" % (member, new))
+        if new != old or msg:
+            _concur_save()
+        return msg
+
+    def _cap_heal(self, member, cfg=None):
+        """
+        成功一次就给自学上限加一分，攒够 CAP_HEAL_EVERY 分放宽 1。
+        只对自学值生效；到了 CAP_MAX 或已经超过手填值，就把自学值丢掉
+        （让手填值接管，页面上也少一条噪音）。
+        """
+        if concur_cap_manual(member, cfg):
+            return ""
+        changed = False
+        msg = ""
+        with CONCUR_LOCK:
+            cur = CONCUR.get(member)
+            if cur:
+                cap = int(cur.get("cap") or 0)
+                if cap <= 0:
+                    CONCUR.pop(member, None)
+                    changed = True
+                else:
+                    okv = int(cur.get("ok") or 0) + 1
+                    if okv < CAP_HEAL_EVERY:
+                        cur["ok"] = okv
+                    else:
+                        new = cap + 1
+                        if new >= CAP_MAX:
+                            CONCUR.pop(member, None)
+                            msg = "%s 连续跑通，并发上限放宽到顶（%d），自学值丢弃" % (member, cap)
+                        else:
+                            cur.update({"cap": new, "ok": 0, "at": int(time.time())})
+                            msg = "%s 连续跑通 %d 次，并发上限放宽到 %d" % (
+                                member, CAP_HEAL_EVERY, new)
+                        changed = True
+        if changed:
+            _concur_save()
+        return msg
 
 
 HEALTH = Health()
