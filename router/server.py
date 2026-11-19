@@ -1,0 +1,2060 @@
+"""server：HTTP Handler（全部端点 + chat 链路）、Server、模型列举、
+pin 管理、main 入口。"""
+import hashlib
+import http.client
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import socket
+import tempfile
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unicodedata import east_asian_width
+
+from .state import *
+from . import state
+from .core import *
+from .thinking import *
+from .thinking import _tag_prefix_len, _tag_prefix_len_any
+from .health import *
+from .speed import *
+from .config import *
+from .page import *
+
+def set_pin(group, member, minutes):
+    """把某个成员临时提到最前。minutes<=0 表示取消。"""
+    with PINS_LOCK:
+        if not member or minutes <= 0:
+            PINS.pop(group, None)
+            return 0.0
+        until = time.time() + max(1, minutes) * 60
+        PINS[group] = {"member": member, "until": until}
+        return until
+
+
+def pins_snapshot():
+    """给页面看的置顶表。active 表示这条置顶现在是否真的起作用：
+    成员被删、被停用之后，置顶还留在内存里但已经匹配不上，页面要能说清楚。"""
+    now = time.time()
+    with PINS_LOCK:
+        for g in [g for g, p in PINS.items() if p["until"] <= now]:
+            PINS.pop(g, None)
+        snap = {g: {"member": p["member"], "left": left_seconds(p["until"] - now)}
+                for g, p in PINS.items()}
+    chains = CONFIG.get("chains") or {}
+    for g, p in snap.items():
+        ms = chains.get(g) or []
+        p["active"] = p["member"] in ms and p["member"] not in disabled_of(CONFIG, g)
+        if not p["active"]:
+            p["why"] = "这个成员已停用" if p["member"] in ms else "这个成员已不在组里"
+    return snap
+
+
+def apply_pin(group, members):
+    """置顶只改这一次请求的尝试顺序，不动配置文件，也不动别组。"""
+    now = time.time()
+    with PINS_LOCK:
+        p = PINS.get(group)
+        if not p:
+            return members
+        if p["until"] <= now:
+            PINS.pop(group, None)
+            return members
+        m = p["member"]
+    if m in members:
+        return [m] + [x for x in members if x != m]
+    return members
+
+
+def migrate_member_keys(old_cfg, new_cfg):
+    """
+    供应商改名后，测速记录（SPEED）和健康记录（HEALTH）的键还挂在旧成员名上，
+    save_speed 会按"在组里"过滤掉旧键——不搬的话读数清零、健康从零开始重算。
+    按「模型名相同、只是前缀换了」来认：恰好一对一才迁移，认不出就留在原地。
+    """
+    old_m = {m for ms in (old_cfg.get("chains") or {}).values() for m in ms}
+    new_m = {m for ms in (new_cfg.get("chains") or {}).values() for m in ms}
+    mapping = {}
+    used = set()
+    for nm in new_m - old_m:
+        prov, _, model = nm.partition("/")
+        cands = [om for om in old_m - new_m
+                 if om.partition("/")[2] == model
+                 and om.partition("/")[0] != prov
+                 and om not in used]
+        if len(cands) == 1:
+            mapping[cands[0]] = nm
+            used.add(cands[0])
+    if not mapping:
+        return
+    moved = False
+    with SPEED_LOCK:
+        for om, nm in mapping.items():
+            if om in SPEED:
+                SPEED[nm] = SPEED.pop(om)
+                moved = True
+    if moved:
+        try:
+            save_speed()
+        except Exception:
+            pass
+    with HEALTH.lock:
+        for om, nm in mapping.items():
+            if om in HEALTH.state:
+                HEALTH.state[nm] = HEALTH.state.pop(om)
+    for om, nm in mapping.items():
+        log("成员改名 %s → %s，测速/健康记录已跟着搬" % (om, nm))
+
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "chain-router/1.2"
+
+    def handle(self):
+        # 客户端休眠、强杀、拔网线，都会留下半开连接。一个连接一个线程，
+        # 没有读超时的话这些线程会永远卡在 readline 上，跑几天就攒一堆。
+        try:
+            self.connection.settimeout(180)
+        except Exception:
+            pass
+        try:
+            super().handle()
+        except (socket.timeout, TimeoutError):
+            self.close_connection = True
+        except (ConnectionError, OSError):
+            self.close_connection = True
+        except ClientGone:
+            # 管理端点（状态页轮询等）写响应时客户端断开也会抛这个：
+            # 不接住的话一路穿到 socketserver，每次断开刷一屏 traceback
+            self.close_connection = True
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def write(self, data):
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+            raise ClientGone()
+
+    def send_bytes(self, code, ctype, raw, close=False, headers=None):
+        try:
+            # /v1 是给网页客户端（LobeChat、Open WebUI）用的，必须让浏览器读得到响应。
+            # 管理接口不走这里做 CORS —— 它们只允许同源，见 same_origin_ok。
+            if self.path.startswith("/v1/"):
+                headers = dict(headers or {})
+                headers.setdefault("Access-Control-Allow-Origin", "*")
+                headers.setdefault("Access-Control-Expose-Headers",
+                                   "x-router-used, x-router-tries, x-router-chain, "
+                                   "x-router-error-kind, Retry-After")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+            raise ClientGone()
+
+    def send_json(self, code, obj, headers=None):
+        self.send_bytes(code, "application/json; charset=utf-8",
+                        json.dumps(obj, ensure_ascii=False).encode("utf-8"), headers=headers)
+
+    def trace_headers(self, member):
+        """
+        告诉调用方"这次真正是谁答的、一共试了几个"。
+        加在响应头里，不改 body，所以对任何 OpenAI 客户端都无副作用。
+        抓包或者在客户端日志里能看到，排查时不用翻服务端控制台。
+        """
+        from urllib.parse import quote
+        return {
+            "x-router-used": quote(member, safe="/:@"),
+            "x-router-tries": str(getattr(self, "tries", 1)),
+            "x-router-chain": quote(getattr(self, "group", ""), safe=""),
+        }
+
+    def budget(self):
+        """留给"当前这一个成员"的秒数 = 整组总预算 - 已经花掉的。"""
+        cfg = self.cfg or CONFIG
+        total = float(cfg.get("chain_timeout") or 0)
+        if total <= 0:
+            return None
+        left = getattr(self, "deadline", 0) - time.time()
+        return max(3.0, left) if left > 0 else 3.0
+
+    def fail(self, code, msg, tried=None, extra=None, kind=""):
+        text = msg if not tried else msg + " | 试过：" + "；".join(tried)
+        etype = KIND_TO_TYPE.get(kind or "", "upstream_error")
+        # 关键：给客户端一个它认识的形状。
+        # 客户端把错误染成红字、决定要不要退避，看的是状态码 + error.type 这个
+        # 枚举，不是正文里写了什么。这里替上游把"一团乱麻的文本"翻译成标准枚举。
+        if kind:
+            code = KIND_TO_CODE.get(kind, code)
+        body = {"error": {"message": text, "type": etype,
+                          "code": etype if etype != "upstream_error" else None}}
+        headers = {"x-router-error-kind": kind or "upstream"}
+        # 失败时也告诉客户端"试了谁、试了几个"：以前只有成功响应带这些头，
+        # 出问题时反而看不到，等于最需要的时候没有。
+        if getattr(self, "tries", 0):
+            headers.update(self.trace_headers(getattr(self, "last_member", "") or ""))
+        if extra:
+            body["error"].update(extra)
+            # OpenAI 的 SDK 只认 Retry-After 响应头来决定退避，塞在 body 里它看不见，
+            # 于是明明说了"60 秒后再来"，客户端还是立刻重试。
+            if extra.get("retry_after"):
+                headers["Retry-After"] = str(int(extra["retry_after"]))
+        self.send_json(code, body, headers=headers)
+
+    def authed(self):
+        want = (CONFIG.get("listen_key") or "").strip()
+        if not want:
+            return True
+        # 只剥一层 "Bearer "。以前 replace 全部出现，"Bearer Bearer sk-x" 也能过，
+        # 客户端 SDK 拼错两层前缀时不报错，人就一直不知道自己拼错了。
+        given = (self.headers.get("Authorization") or "").strip()
+        if given[:7].lower() == "bearer ":
+            given = given[7:].strip()
+        import hmac as _hmac
+        return (_hmac.compare_digest(given.encode(), want.encode())
+                or _hmac.compare_digest((self.headers.get("x-api-key") or "").strip().encode(), want.encode()))
+
+    # ---- GET ----
+    def clean_path(self):
+        """
+        把 //v1/v1//chat/completions 这种写法归一。
+        原因很朴素：填 base_url 的时候多写一层 /v1、或者结尾多一个斜杠，
+        拼出来的路径就是 /v1/v1/... 或者 //v1/...，客户端只会看到 404，
+        然后怀疑人生。这里替它擦掉。
+        """
+        path = self.path.split("?")[0]
+        while "//" in path:
+            path = path.replace("//", "/")
+        while path.startswith("/v1/v1"):
+            path = path[3:]
+        return path.rstrip("/") or "/"
+
+    def drain_body(self):
+        """GET/HEAD 带 body 的情况把 body 读干净。以前只有 POST 读，
+        残留字节会被当成 keep-alive 连接上的下一个请求行，
+        连接池里的后续请求全部报 501（'helloGET' 这种请求行就是这么来的）。"""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return
+        if length <= 0:
+            return
+        try:
+            self.connection.settimeout(5)
+            if length <= self.MAX_BODY:
+                self.rfile.read(length)
+            else:
+                self.rfile.read(self.MAX_BODY)
+                self.close_connection = True   # 读不完就别复用这条连接
+        except Exception:
+            self.close_connection = True
+
+    def do_OPTIONS(self):
+        """浏览器的预检请求。不加这个，LobeChat / Open WebUI 这类网页端直接连不上。"""
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Max-Age", "86400")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_HEAD(self):
+        self.drain_body()
+        """有些客户端先发 HEAD 探活，回 501 会让它以为服务没起来。"""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1", "")
+
+    def same_origin_ok(self):
+        """
+        管理接口（保存配置 / 测试 / 置顶 / 导出）只给本服务自己的页面用。
+
+        光看 Host 不够：浏览器发跨站请求时 Host 照样是目标地址。
+        光看 Origin 的 hostname 也不够：本机随便一个 8888 端口的页面
+        （webpack dev server、Jupyter、别的本地工具）都是 127.0.0.1，
+        但它不是"我的页面"，照样能改配置、置顶、诱导下载明文配置。
+        所以这里要求 Origin 的 scheme+host+端口与本服务完全一致。
+        """
+        from urllib.parse import urlparse
+
+        def split_host(h):
+            h = (h or "").strip()
+            if h.startswith("["):                      # [::1]:18800
+                host, _, rest = h[1:].partition("]")
+                port = rest[1:] if rest.startswith(":") else ""
+                return host.lower(), port
+            if ":" in h:
+                host, _, port = h.rpartition(":")
+                return host.lower(), port
+            return h.lower(), ""
+
+        host, hport = split_host(self.headers.get("Host"))
+        if host not in self.LOCAL_HOSTS:
+            return False
+        my_port = hport or str(state.ACTUAL_PORT)
+
+        # 浏览器自己标的来源类型最省事：same-origin 才是"同一个页面"；
+        # same-site 只是"同一个站点"（本机任意端口都算），不能放行。
+        site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if site and site not in ("same-origin", "none"):
+            return False
+
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            # 没有 Origin 的都是非浏览器调用（curl / 脚本 / 本机 SDK），
+            # 这类请求拿不到浏览器里的 cookie，也没有"被别的网页借用"的问题。
+            return True
+        if origin == "null":                            # file:// 页面
+            return False
+        u = urlparse(origin)
+        if u.scheme not in ("http", "https"):
+            return False
+        if (u.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+            return False
+        oport = u.port or (443 if u.scheme == "https" else 80)
+        return str(oport) == str(my_port)
+
+    MAX_BODY = 8 * 1024 * 1024
+
+    def read_body(self):
+        """
+        先把请求体读干净，再决定怎么响应。
+        以前 401/404/501 这些早退分支直接返回，body 留在 keep-alive 连接里，
+        下一个请求的请求行就会变成 "POST /v1/chat/completions HTTP/1.1{...}"。
+        客户端复用连接池时，鉴权失败后的下一次请求必坏。
+        返回 (raw, None) 或 (None, (提示, 状态码))。
+        """
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            return None, ("不支持分块传输（Transfer-Encoding: chunked），请带上 Content-Length", 411)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return None, ("Content-Length 不是数字", 400)
+        if length < 0:
+            return None, ("Content-Length 不能是负数（收到 %d）" % length, 400)
+        if length > self.MAX_BODY:
+            return None, ("请求体太大（上限 %d MB）" % (self.MAX_BODY // 1024 // 1024), 413)
+        if length == 0:
+            return b"", None
+        old = None
+        try:
+            old = self.connection.gettimeout()
+            # 只读 body 的时候用短超时：对端说"我有 1000 字节"却只发 22 字节时，
+            # 不该把这个线程挂满 180 秒。
+            self.connection.settimeout(15)
+            raw = self.rfile.read(length)
+        except socket.timeout:
+            return None, ("请求体没发完（等了 15 秒）", 400)
+        finally:
+            if old is not None:
+                try:
+                    self.connection.settimeout(old)
+                except Exception:
+                    pass
+        if len(raw) < length:
+            return None, ("请求体不完整：声明 %d 字节，只收到 %d" % (length, len(raw)), 400)
+        return raw, None
+
+    def do_GET(self):
+        self.drain_body()
+        path = self.clean_path()
+        reload_config()          # 先热重载：改完配置刷新页面就该看到新的，
+        if path == "/":          # 而不是必须先发一次对话
+            return self.page()
+        if path == "/v1/models":
+            # 和 /v1/chat/completions 一样要密钥：不然任意网页都能把你的组名
+            # 和别名枚举出来（虽然信息量不大，但没理由白送）。
+            if not self.authed():
+                return self.fail(401, "密钥不对（config.json 里的 listen_key）",
+                                 None, None, "auth")
+            rows = []
+            # 组名就是模型名，客户端里直接填这个。别名另外列一份，
+            # 这样只认固定模型名（gpt-4o 之类）的客户端也能选到你的组。
+            for n in chain_names():
+                rows.append({"id": n, "object": "model", "owned_by": "chain-router",
+                             "created": 0})
+            for alias, target in (CONFIG.get("aliases") or {}).items():
+                if target in (CONFIG.get("chains") or {}) and alias not in (CONFIG.get("chains") or {}):
+                    rows.append({"id": alias, "object": "model", "owned_by": "chain-router",
+                                 "created": 0})
+            return self.send_json(200, {"object": "list", "data": rows})
+        if path == "/_state":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            return self.state_json()
+        if path == "/_config":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            return self.get_config()
+        if path == "/_export":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            return self.export_config()
+        if path == "/_models":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(self.path).query)
+            pname = (q.get("provider") or [""])[0]
+            return self.listing(pname)
+        if path == "/_secret":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(self.path).query)
+            pname = (q.get("name") or [""])[0]
+            return self.get_secret(pname)
+        if path == "/favicon.ico":
+            return self.send_bytes(204, "image/x-icon", b"")
+        if path == "/healthz":
+            return self.send_json(200, {"ok": True})
+        return self.fail(404, "no route for GET " + self.path)
+
+    def get_secret(self, pname):
+        """页面点「显示」时取完整密钥。name=_listen 取接口口令。"""
+        if pname == "_listen":
+            return self.send_json(200, {"ok": True, "key": (CONFIG.get("listen_key") or "").strip()})
+        c = (CONFIG.get("providers") or {}).get(pname)
+        if not isinstance(c, dict):
+            return self.fail(400, "config.json 里没有这个供应商：%s" % pname)
+        return self.send_json(200, {"ok": True, "key": c.get("key") or ""})
+
+    def listing(self, pname):
+        """去问上游：这个供应商有哪些模型。结果缓存 5 分钟。"""
+        providers = CONFIG.get("providers") or {}
+        if pname not in providers:
+            return self.fail(400, "config.json 里没有这个供应商：%s" % pname, None, None, "request")
+        conf = providers[pname]
+        # 缓存键里带上地址和密钥：改完 key 还显示旧清单，会让人以为改没生效
+        key = (pname, str(conf.get("base") or ""), str(conf.get("key") or ""))
+        now = time.time()
+        with LIST_LOCK:
+            cached = LIST_CACHE.get(key)
+            if cached and now - cached[0] < 300:
+                return self.send_json(200, {"ok": True, "ids": cached[1], "cached": True})
+        ids, err = fetch_models(conf)
+        if err:
+            return self.send_json(200, {"ok": False, "error": err})
+        with LIST_LOCK:
+            LIST_CACHE[key] = (now, ids)
+        log("%s 拉到 %d 个模型" % (pname, len(ids)))
+        return self.send_json(200, {"ok": True, "ids": ids})
+
+    def page(self):
+        # 页面本身是静态的，数据全走 /_state。这样自动刷新不会把正在填的表单冲掉。
+        # 加两个头挡住 iframe 嵌入：页面里的按钮能改配置、能置顶，
+        # 被别的网站套一层壳做点击劫持就成了"帮你按一下"。
+        self.send_bytes(200, "text/html; charset=utf-8", PAGE_TPL.encode("utf-8"),
+                        headers={"X-Frame-Options": "DENY",
+                                 "Content-Security-Policy": "frame-ancestors 'none'",
+                                 "Referrer-Policy": "no-referrer"})
+
+    def state_json(self):
+        """状态页轮询这一个接口：组、成员健康、最近调用、累计次数。"""
+        chains = CONFIG.get("chains") or {}
+        provs = CONFIG.get("providers") or {}
+        health = HEALTH.snapshot()
+        groups = []
+        active = []          # 真正会参与请求的 (组, 成员)
+        off_total = 0
+        for name, members in chains.items():
+            off = disabled_of(CONFIG, name)
+            rows = []
+            for m in members:
+                h = health.get(m) or {}
+                is_off = m in off
+                if is_off:
+                    off_total += 1
+                else:
+                    active.append(m)
+                rows.append({"id": m, "left": int(h.get("left") or 0),
+                             "fails": int(h.get("fails") or 0),
+                             "kind": h.get("kind") or "",
+                             "last": h.get("last") or "",
+                             "ok_at": h.get("ok_at") or 0,
+                             "disabled": is_off})
+            groups.append({"name": name, "members": rows})
+        with LOG_LOCK:
+            logs = [{"time": x.get("time") or "", "group": x.get("group") or "",
+                     "ask": ask_view(x.get("ask")), "member": x.get("member") or "",
+                     "result": x.get("result") or "", "ms": x.get("ms") or 0}
+                    for x in LOG[:40]]
+        # 停用的成员不该算进"冷却中/还没测过"——它们本来就不参与，
+        # 算进去会让人以为有活要干。active 是"各组里没被停用"的成员。
+        cooling = len({m for m in active if (health.get(m) or {}).get("left")})
+        # 一次都没跑过的成员：不能说它"正常"，只能说"不知道"
+        untested = len([m for m in active
+                        if not (health.get(m) or {}).get("ok_at")
+                        and not (health.get(m) or {}).get("fails")])
+        self.send_json(200, {
+            "ok": True,
+            "port": state.ACTUAL_PORT,
+            "uptime": int(time.time() - STARTED),
+            "stats": {"ok": STATS["ok"], "fail": STATS["fail"],
+                      "chains": len(chains),
+                      "members": sum(len(v) for v in chains.values()),
+                      "disabled": off_total,
+                      "cooling": cooling, "untested": untested},
+            "groups": groups,
+            "providers": [{"name": k, "base": (v or {}).get("base") or "",
+                           "label": (v or {}).get("label") or "",
+                           "key_set": bool((v or {}).get("key"))}
+                          for k, v in provs.items()],
+            "logs": logs,
+            "pins": pins_snapshot(),
+            # 测速读数：排序时看它，比"感觉这家快"靠谱
+            "speed": speed_snapshot(),
+        })
+
+    def _backup_list(self):
+        """列备份。保存线程可能正在轮转删除，所以每个文件都单独 try：
+        列表里少一个备份没关系，整个请求 500 或者直接断连才是问题。"""
+        if not os.path.isdir(BACKUP_DIR):
+            return []
+        found = []
+        try:
+            names = os.listdir(BACKUP_DIR)
+        except OSError:
+            return []
+        for f in names:
+            # 只认 rotate_backup 自己起的名字，子目录/0 字节/别的文件一律不列
+            if not re.fullmatch(r"config-\d{8}-\d{6}(?:-\d+)?\.json", f):
+                continue
+            full = os.path.join(BACKUP_DIR, f)
+            if not os.path.isfile(full):
+                continue
+            try:
+                if os.path.getsize(full) == 0:
+                    continue
+                found.append((os.path.getmtime(full), f))
+            except OSError:
+                continue
+        found.sort(reverse=True)
+        return [f for _, f in found]
+
+    def get_config(self):
+        self.send_json(200, {
+            "ok": True,
+            "config": public_config(),
+            "defaults": DEFAULTS,
+            "path": CONFIG_PATH,
+            "has_backup": os.path.exists(CONFIG_PATH + ".bak"),
+            "backups": self._backup_list()[:10],
+            "version": file_version(),
+            "restart_keys": ["listen_port", "max_concurrency", "open_browser"],
+        })
+
+    def save_config(self):
+        """设置页点保存。校验不过就一个字节都不写，把原因原样带回去。"""
+        raw_bytes = getattr(self, "body_raw", b"") or b""
+        if len(raw_bytes) > 512 * 1024:
+            return self.send_json(413, {"ok": False, "errors": ["提交的内容太大了"]})
+        try:
+            raw = json.loads(raw_bytes.decode("utf-8") or "{}")
+        except Exception as e:
+            return self.send_json(400, {"ok": False, "errors": ["提交的不是合法 JSON：%s" % e]})
+        if not isinstance(raw, dict):
+            return self.send_json(400, {"ok": False, "errors": ["提交的内容不是对象"]})
+        # 整段（读版本 → 校验 → 写盘 → 热加载）串行：两个窗口同时点保存时，
+        # 后一个要么看到前一个的结果，要么被版本冲突挡住，不会交叉写。
+        with SAVE_LOCK:
+            return self._save_config_locked(raw)
+
+    def _save_config_locked(self, raw):
+        # 冲突检测：编辑期间文件被别处改过，就不能默默拿本页覆盖。宁可让人选一次。
+        # 不带 _version 也按冲突处理：脚本绕过页面的保护直接覆盖，
+        # 会把别人编辑到一半的改动无声吞掉。要覆盖就明确带 _force。
+        base = raw.get("_version") or ""
+        if not raw.get("_force") and base != file_version():
+            return self.send_json(200, {
+                "ok": False, "conflict": True, "version": file_version(),
+                "errors": ["磁盘上的 config.json 在你编辑期间被改过了"
+                           "（另一个窗口，或者你手动改了文件）。"]})
+        old = dict(CONFIG)
+        cfg, errs, warns = config_from_ui(raw, old)
+        if errs:
+            return self.send_json(200, {"ok": False, "errors": errs, "warnings": warns})
+        cfg = {k: cfg[k] for k in UI_KEYS if k in cfg}
+        try:
+            write_config(cfg)
+        except Exception as e:
+            return self.send_json(500, {"ok": False,
+                                        "errors": ["写 config.json 失败：%s" % e]})
+        reload_config(force=True)
+        migrate_member_keys(old, CONFIG)     # 供应商改名时测速/健康记录跟着搬
+        restart = [k for k in ("listen_port", "max_concurrency", "open_browser")
+                   if str(old.get(k)) != str(CONFIG.get(k))]
+        log("设置页保存了配置：%d 个组、%d 个供应商"
+            % (len(CONFIG.get("chains") or {}), len(CONFIG.get("providers") or {})))
+        return self.send_json(200, {"ok": True, "restart": restart, "warnings": warns,
+                                    "forced": bool(raw.get("_force"))})
+
+    def restore_backup(self):
+        """
+        改坏了想回退。默认恢复 config.json.bak；带 {"name": "config-xxx.json"}
+        可以恢复 backups/ 里的某一份快照（名字只认我们自己起的格式，
+        别想用这个接口去读 /etc/passwd 之类的路径）。
+        """
+        try:
+            body = json.loads((getattr(self, "body_raw", b"") or b"{}").decode("utf-8") or "{}")
+        except Exception:
+            body = {}
+        name = str(body.get("name") or "") if isinstance(body, dict) else ""
+        if not name:
+            bak_name = "config.json.bak"
+        else:
+            # 白名单：backups/ 里 rotate_backup 起的名字就长这样
+            if not re.fullmatch(r"config-\d{8}-\d{6}(?:-\d+)?\.json", name):
+                return self.send_json(400, {"ok": False,
+                                            "errors": ["备份名不认识：%s" % name[:80]]})
+            bak_name = name
+        bak = os.path.join(os.path.dirname(CONFIG_PATH),
+                           "backups" if bak_name != "config.json.bak" else "", bak_name)
+        if os.path.islink(bak):
+            # 我们从不创建软链接；出现链接说明有人动了这个目录，
+            # 而 /_restore 会把内容覆盖到正式配置上，不能信
+            return self.send_json(500, {"ok": False,
+                                        "errors": ["备份是个软链接（%s），不是程序自己写的，拒绝恢复" % bak_name]})
+        if not os.path.exists(bak):
+            return self.send_json(200, {"ok": False,
+                                        "errors": ["没有叫 %s 的备份——保存过一次之后才会生成" % bak_name]})
+        # 备份本身也可能坏（比如上次保存时正好断电）。先读进来验一遍，
+        # 不合法就一个字节都不动 —— 否则"恢复"会把唯一的正式配置也毁掉。
+        # 大小也要拦：软链到 /dev/zero 这类无限大的文件会把内存吸干。
+        try:
+            if os.path.getsize(bak) > 32 * 1024 * 1024:
+                return self.send_json(500, {"ok": False,
+                                            "errors": ["备份超过 32MB（%s），不像是程序自己写的备份，拒绝恢复" % bak_name]})
+        except OSError as e:
+            return self.send_json(500, {"ok": False, "errors": ["备份读不了：%s" % e]})
+        try:
+            with open(bak, "r", encoding="utf-8") as f:
+                cand = json.load(f)
+        except Exception as e:
+            return self.send_json(500, {"ok": False,
+                                        "errors": ["备份文件本身读不出来（%s），"
+                                                   "没有覆盖当前配置" % e]})
+        cand, bad = normalize(cand)
+        if bad:
+            return self.send_json(500, {"ok": False,
+                                        "errors": ["备份内容有问题，没有覆盖：%s" % bad[0]]})
+        if not (cand.get("chains") or {}):
+            return self.send_json(500, {"ok": False,
+                                        "errors": ["备份里一个路由组都没有，"
+                                                   "恢复过去服务就废了，已放弃"]})
+        with SAVE_LOCK:
+            try:
+                with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                    prev = f.read()
+            except Exception:
+                prev = ""
+            try:
+                # 先给"当前这份"也留个快照：万一这次恢复本身不对，还能退回来
+                rotate_backup()
+                write_config(cand)
+            except Exception as e:
+                return self.send_json(500, {"ok": False, "errors": ["恢复失败：%s" % e]})
+            if not reload_config(force=True):
+                # 写进去了但热加载不认（比如磁盘上被别的进程改过）——退回原样
+                try:
+                    if prev:
+                        write_config(json.loads(prev))
+                        reload_config(force=True)
+                except Exception:
+                    pass
+                return self.send_json(500, {"ok": False,
+                                            "errors": ["恢复后热加载失败，已退回原来的配置"]})
+        log("已用上一份备份覆盖 config.json")
+        return self.send_json(200, {"ok": True})
+
+    def pin_member(self):
+        """
+        页面上的「置顶 N 分钟」。只写内存里的一张表，不动 config.json：
+        它是临时手段（"这家的额度快过期了，先把它用掉"），
+        关掉服务就该忘掉，不然下次开机还压着顺序，人会莫名其妙。
+        """
+        def bad(code, msg):
+            # 前端消费的是 {ok, errors} 形状（同 /_test /_speed）；fail() 的
+            # {"error": …} 形状前端拿不到 errors，服务端写的具体原因全被
+            # 「没成功」吞掉，所以这里统一走 send_json
+            return self.send_json(code, {"ok": False, "errors": [msg]})
+        try:
+            body = json.loads((getattr(self, "body_raw", b"") or b"{}").decode("utf-8") or "{}")
+        except Exception as e:
+            return bad(400, "请求体不是合法 JSON：%s" % e)
+        if not isinstance(body, dict):
+            return bad(400, "请求体要是一个 JSON 对象")
+        group = str(body.get("group") or "").strip()
+        member = str(body.get("member") or "").strip()
+        if not group:
+            return bad(400, "缺少 group（要置顶哪个组）")
+        raw_min = body.get("minutes", 0)
+        # 严格一点：True/False、"30"、30.9 全都当错误，别让人以为设了 30 分钟
+        # 实际只置顶 1 分钟（True 会被 int() 变成 1）。
+        if isinstance(raw_min, bool) or not isinstance(raw_min, (int, float)) \
+                or (isinstance(raw_min, float) and not math.isfinite(raw_min)):
+            return bad(400, "minutes 要填整数分钟数（0 表示取消置顶）")
+        if raw_min != int(raw_min):
+            return bad(400, "minutes 要填整数分钟数，不能带小数")
+        minutes = int(raw_min)
+        chains = CONFIG.get("chains") or {}
+        if group not in chains:
+            return bad(404, "没有叫「%s」的组" % group)
+        if minutes > 0:
+            if member not in chains[group]:
+                return bad(400, "「%s」不在组「%s」里" % (member, group))
+            if member in disabled_of(CONFIG, group):
+                return bad(400, "「%s」在组「%s」里是停用状态，置顶也不会被试到；"
+                                "先点「启用」再置顶" % (member, group))
+            minutes = min(minutes, 1440)      # 最长一天，再长就该改配置而不是置顶了
+        until = set_pin(group, member, minutes)
+        if minutes > 0:
+            log("组「%s」临时置顶 %s，%d 分钟后自动取消" % (group, member, minutes))
+        else:
+            log("组「%s」取消临时置顶" % group)
+        return self.send_json(200, {"ok": True, "until": until, "pins": pins_snapshot()})
+
+    def export_config(self):
+        """把真正的 config.json（含明文密钥）下载走，方便自己留底。"""
+        try:
+            with open(CONFIG_PATH, "rb") as f:
+                raw = f.read()
+        except Exception as e:
+            return self.fail(500, "读不到配置文件：%s" % e)
+        self.send_bytes(200, "application/json; charset=utf-8", raw,
+                        headers={"Content-Disposition":
+                                 'attachment; filename="config.json"',
+                                 # 里面是明文密钥，别让浏览器/中间层缓存下来
+                                 "Cache-Control": "no-store"})
+
+    # ---- POST ----
+    def do_POST(self):
+        path = self.clean_path()
+        reload_config()          # 换过 listen_key 之后第一个请求就该认新的，别先 401 一次
+
+        # 先读 body：后面任何一条早退路径（401/403/404/501）都不会把 body
+        # 留在连接里，keep-alive 复用才安全。
+        raw, bad = self.read_body()
+        if bad:
+            # 这里不能用 fail()：它按 kind 把状态码统一改成 400，
+            # 会把 411（要 Content-Length）和 413（太大）都吞掉。
+            # 而且这几条之前没把 body 读走，同一条 keep-alive 连接上的
+            # 下一个请求会被当成 body 残片，所以干脆关掉连接。
+            msg, code = bad
+            self.send_bytes(code, "application/json; charset=utf-8",
+                            json.dumps({"error": {"message": msg,
+                                                  "type": "invalid_request_error",
+                                                  "code": "invalid_request_error"}},
+                                       ensure_ascii=False).encode("utf-8"),
+                            close=True, headers={"x-router-error-kind": "request"})
+            self.close_connection = True
+            return
+        self.body_raw = raw
+
+        if path == "/_test":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            return self.run_test()
+        if path == "/_config":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            return self.save_config()
+        if path == "/_restore":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            return self.restore_backup()
+        if path == "/_pin":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            return self.pin_member()
+        if path == "/_speed":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            return self.run_speed()
+        if path != "/v1/chat/completions":
+            if path == "/v1/messages" or path == "/v1/responses":
+                # 别让人对着 404 猜是不是地址写错了。/v1/messages 是 Anthropic 的
+                # messages 协议（system 独立字段、content_block_delta 这些事件）；
+                # /v1/responses 是 OpenAI 官方主推的新接口（reasoning item、
+                # previous_response_id）——两个都没实现，只做 OpenAI Chat 那套。
+                return self.fail(501, "这里只实现了 OpenAI 接口（/v1/chat/completions），"
+                                      + ("Anthropic 的 /v1/messages" if path == "/v1/messages"
+                                         else "OpenAI 的 /v1/responses")
+                                      + " 没做。把客户端的接口格式切成 OpenAI Chat Completions 兼容就能用")
+            return self.fail(404, "no route for POST " + self.path, None, None, "missing")
+        if not self.authed():
+            return self.fail(401, "密钥不对（config.json 里的 listen_key）", None, None, "auth")
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except Exception as e:
+            return self.fail(400, "请求体不是合法 JSON：%s" % e, None, None, "request")
+        if not isinstance(body, dict):
+            return self.fail(400, "请求体要是一个 JSON 对象，现在收到的是 %s"
+                             % type(body).__name__, None, None, "request")
+        # 并发满了先排队等，而不是当场拒绝——外面的客户端看到莫名其妙的 503 最难受。
+        # 等太久（默认 30 秒）才认输。
+        if not SLOTS.acquire(timeout=float(CONFIG.get("queue_timeout") or 30)):
+            return self.fail(503, "本机排队超过 %g 秒还没轮到（max_concurrency=%s）"
+                             % (float(CONFIG.get("queue_timeout") or 30),
+                                CONFIG.get("max_concurrency") or 64), None, {"retry_after": 1},
+                             "transient")
+        try:
+            self.chat(body)
+        except ClientGone:
+            self.close_connection = True
+        finally:
+            SLOTS.release()
+
+    def run_test(self):
+        # 页面测试也占并发槽：以前绕过 SLOTS，max_concurrency 满了测试还能
+        # 插队往上游打，等于绕过了用户自己设的并发上限
+        if not SLOTS.acquire(timeout=5):
+            return self.send_json(200, {"ok": False,
+                                        "error": "服务并发已满（max_concurrency），测试也在排队，稍后再试"})
+        try:
+            return self._run_test_inner()
+        finally:
+            SLOTS.release()
+
+    def _run_test_inner(self):
+        """
+        页面上的「测试」按钮打到这里：拿最小请求真的走一遍链路，
+        顺便把结果写进健康记录，所以测完状态页的颜色会立刻变。
+
+        整组测：把启用的成员按顺序每个都试一遍，逐个给结果——
+        以前测到第一个通的就停，后面成员的死活根本不知道；
+        单独测：body 里带 member 就只测那一个（停用的也放行，
+        单独点名测一个，就是想知道它现在到底行不行）。
+        """
+        try:
+            req = json.loads((getattr(self, "body_raw", b"") or b"{}").decode("utf-8") or "{}")
+        except Exception:
+            return self.send_json(400, {"ok": False, "error": "请求不合法"})
+        if not isinstance(req, dict):
+            return self.send_json(400, {"ok": False, "error": "请求格式不对"})
+        reload_config()
+        cfg = CONFIG               # 测试期间也用进入时的这一份
+        self.cfg = cfg
+        group = (req.get("group") or "").strip()
+        only = (req.get("member") or "").strip()
+        chains = cfg.get("chains") or {}
+        members = chains.get(group) or []
+        if not members:
+            return self.send_json(200, {"ok": False, "error": "没有这个组：%s" % group})
+        if only:
+            if only not in members:
+                return self.send_json(400, {"ok": False,
+                                            "error": "「%s」不在组「%s」里" % (only, group)})
+            targets = [only]
+        else:
+            # 测的应该是"请求真正会走的那条路"：停用的成员跳过，
+            # 否则测出来的成功/失败跟实际请求对不上，人会以为链路修好了。
+            off = disabled_of(cfg, group)
+            targets = [m for m in members if m not in off]
+            if not targets:
+                return self.send_json(200, {"ok": False,
+                                            "error": "这个组的模型都被停用了，先去启用一个再测"})
+            targets = apply_pin(group, targets)
+        body = {"model": group,
+                "messages": [{"role": "user", "content": "只回复两个字：正常"}],
+                "max_tokens": 256, "stream": False}
+        t0 = time.time()
+        # 测试也要有整组预算，否则 budget() 会算出个 3 秒，慢模型必然"测不通"
+        total = float(self.cfg.get("chain_timeout") or 0)
+        self.deadline = (t0 + total) if total > 0 else 0
+        results = []
+        first_ok = None
+        for mi, member in enumerate(targets):
+            if self.deadline and time.time() > self.deadline:
+                results.append({"skipped": True,
+                                "reason": "整组已超过 %s，剩下的没测" % human_left(total)})
+                break
+            tok = HEALTH.acquire(member, force=True)
+            if tok is None:     # force 下不会发生，留着兜底
+                results.append({"member": member, "ok": False, "cooling": True,
+                                "ms": 0, "reason": HEALTH.block_reason(member) or "正在冷却"})
+                continue
+            t1 = time.time()
+            try:
+                ok, reason, kind = self.try_plain(member, body, deliver=False)
+                ms = int((time.time() - t1) * 1000)
+                HEALTH.settle(member, ok, "" if ok else (kind or "other"), reason, tok, cfg=cfg,
+                              manual=True)
+                results.append({"member": member, "ok": bool(ok), "ms": ms,
+                                "text": (self.last_text or "").strip()[:60] if ok else "",
+                                "reason": "" if ok else (reason or "")[:500],
+                                "cooling": (not ok) and bool(HEALTH.block_reason(member))})
+                if ok and first_ok is None:
+                    first_ok = member
+            except Exception as e:
+                kind, _ = classify_exc(e)
+                HEALTH.settle(member, False, kind, explain(e), tok, cfg=cfg, manual=True)
+                results.append({"member": member, "ok": False,
+                                "ms": int((time.time() - t1) * 1000),
+                                "reason": explain(e)[:150],
+                                # 前端据此提示「冷却维持原样」
+                                "cooling": bool(HEALTH.block_reason(member))})
+            finally:
+                HEALTH.release(member, tok)
+        total_ms = int((time.time() - t0) * 1000)
+        if only:
+            self.remember_test(group, only,
+                               "成功" if (results and results[0].get("ok")) else "失败", total_ms)
+        else:
+            self.remember_test(group, first_ok or "",
+                               "成功" if first_ok else "全部失败", total_ms)
+        err = ""
+        if not first_ok:
+            bads = ["%s：%s" % (r.get("member"), r.get("reason") or "冷却中")
+                    for r in results if not r.get("ok") and not r.get("skipped")]
+            err = "一个都没通" + (" —— " + "；".join(bads[:3]) if bads else "")
+        return self.send_json(200, {
+            "ok": bool(first_ok),
+            "single": bool(only),
+            "member": first_ok or "",
+            "ms": total_ms,
+            "text": (results[0].get("text") or "") if first_ok and results else "",
+            "results": results,
+            "error": err})
+
+    def remember_test(self, group, member, result, ms):
+        remember({"time": time.strftime("%H:%M:%S"), "group": group, "member": member,
+                  "result": result, "ms": ms, "ask": "（页面测试）"}, count=False)
+
+    def run_speed(self):
+        # 测速同样占并发槽（跟 run_test 一个道理）
+        if not SLOTS.acquire(timeout=5):
+            return self.send_json(200, {"ok": False,
+                                        "error": "服务并发已满（max_concurrency），测速也在排队，稍后再试"})
+        try:
+            return self._run_speed_inner()
+        finally:
+            SLOTS.release()
+
+    def _run_speed_inner(self):
+        """
+        页面上的「测速」按钮打到这里：给指定成员（或整组）发一个极小的请求，
+        量出「整轮总耗时 ÷ 输出 token 数」。
+
+        为什么用这么小的请求体：测速是为了排序时有个参考，不该比正经请求还费额度。
+        默认只要 32 token，价格是正常对话的零头。
+        """
+        try:
+            req = json.loads((getattr(self, "body_raw", b"") or b"{}").decode("utf-8") or "{}")
+        except Exception:
+            return self.send_json(400, {"ok": False, "error": "请求不合法"})
+        if not isinstance(req, dict):
+            return self.send_json(400, {"ok": False, "error": "请求格式不对"})
+        reload_config()
+        cfg = CONFIG
+        self.cfg = cfg
+        member = (req.get("member") or "").strip()
+        group = (req.get("group") or "").strip()
+        if not member and not group:
+            return self.send_json(400, {"ok": False, "error": "要么给 group，要么给 member"})
+        chains = cfg.get("chains") or {}
+        if member:
+            if "/" not in member:
+                return self.send_json(400, {"ok": False, "error": "成员要写成 供应商/模型"})
+            targets = [member]
+        else:
+            members = chains.get(group) or []
+            if not members:
+                return self.send_json(200, {"ok": False, "error": "没有这个组：%s" % group})
+            off = disabled_of(cfg, group)
+            targets = [m for m in members if m not in off]
+            if not targets:
+                return self.send_json(200, {"ok": False,
+                                            "error": "这个组的模型都被停用了，测了也不会被试到"})
+        # 一轮一轮来：两个测速同时跑会互相抢带宽，测出来的数谁都不准
+        if state.SPEED_BUSY:
+            return self.send_json(409, {"ok": False, "error": "已经在测了，等这一轮跑完再点"})
+        with SPEED_LOCK:
+            if state.SPEED_BUSY:          # 双保险：判断和置位必须在同一把锁里
+                return self.send_json(409, {"ok": False, "error": "已经在测了，等这一轮跑完再点"})
+            state.SPEED_BUSY = True
+        try:
+            out = {}
+            fails = []
+            for m in targets:
+                if m not in {x for ms in chains.values() for x in ms}:
+                    out[m] = {"err": "这个成员已经不在任何组里了"}
+                    continue
+                tok = HEALTH.acquire(m, force=True)
+                if tok is None:     # force 下不会发生，留着兜底
+                    why = HEALTH.block_reason(m)
+                    out[m] = {"err": why}
+                    fails.append("%s（%s）" % (m, why))
+                    continue
+                try:
+                    row = measure_member(m, cfg)
+                    # 先 settle 再 release（与 run_test 同序）：release 先会把
+                    # force 凭证 retire 掉，之后 settle 的探针去重就认不出这次
+                    # settle 是谁的了，会误把并发的自动探针标记抹掉
+                    if row.get("err") and row.get("kind") != "measure":
+                        HEALTH.settle(m, False, row.get("kind") or "other", row["err"], tok, cfg=cfg)
+                    elif not row.get("err"):
+                        HEALTH.settle(m, True, tok=tok, cfg=cfg, manual=True)
+                finally:
+                    HEALTH.release(m, tok)
+                if row.get("err"):
+                    if row.get("kind") == "measure":
+                        # 掐断 = 慢，不是坏：不记健康失败，免得一个只是慢的成员
+                        # 被连测几次就测进冷却。读数位还是放失败记录给页面显示
+                        fails.append("%s：%s" % (m, row["err"]))
+                        with SPEED_LOCK:
+                            SPEED[m] = {"err": row["err"], "at": int(time.time())}
+                    else:
+                        fails.append("%s：%s" % (m, row["err"]))
+                        # 失败记录只放内存：页面能显示"测速失败"，但不写进
+                        # speed.json——失败不是测量值，留着只会把文件越养越大
+                        with SPEED_LOCK:
+                            SPEED[m] = {"err": row["err"], "at": int(time.time())}
+                else:
+                    row["at"] = int(time.time())
+                    with SPEED_LOCK:
+                        # 保留最近 3 次（含这次）取中位：单次抖动直接覆盖会牵动排序
+                        old = SPEED.get(m) if isinstance(SPEED.get(m), dict) else {}
+                        hist = [h for h in (old.get("hist") or [])
+                                if isinstance(h, dict) and isinstance(h.get("tps"), (int, float))]
+                        hist.append({"tps": row["tps"], "at": row["at"]})
+                        hist = hist[-3:]
+                        tps_list = sorted(h["tps"] for h in hist)
+                        row["hist"] = hist
+                        if len(tps_list) > 1:
+                            row["tps"] = round(tps_list[len(tps_list) // 2], 1)
+                            row["median_note"] = "近 %d 次测速的中位数" % len(tps_list)
+                        SPEED[m] = dict(row)
+                    row["at_h"] = time.strftime("%H:%M:%S", time.localtime(row["at"]))
+                out[m] = row
+            save_speed()
+            okn = [m for m, v in out.items() if not v.get("err")]
+            return self.send_json(200, {
+                "ok": bool(okn), "results": out, "speed": speed_snapshot(cfg),
+                "error": ("；".join(fails[:3]) if fails and not okn else ""),
+                "note": ("%d 个成员测通了" % len(okn)) if okn else ""})
+        finally:
+            with SPEED_LOCK:
+                state.SPEED_BUSY = False
+
+    def chat(self, body):
+        msgs = body.get("messages")
+        if not isinstance(msgs, list) or not msgs:
+            # 以前这里会拿空 body 去请求默认组，上游心情好就回 200，
+            # 客户端以为自己发对了。宁可当场说清楚缺什么。
+            return self.fail(400, "请求里没有 messages（对话内容）", None, None, "request")
+        # 请求体形状规范化：messages 只留标准字段。客户端回传的历史夹带什么
+        # 私货字段都不管——所有供应商收到的都是同一份干净请求体
+        strip_reasoning_from_history(body)
+        # 请求进入时把配置"冻"住：后面不管谁在页面上保存，这次请求
+        # 全程都用同一份（members 顺序、供应商地址、超时）。
+        # 另一个会话改了顺序，也碰不到我已经开始的这一轮。
+        # 拆分后 CONFIG 是 clear+update 就地更新（from-import 引用要看到新值），
+        # 直接引用会被热重载改到在飞请求——浅拷贝一层，嵌套对象随旧引用冻结。
+        cfg = dict(CONFIG)
+        self.cfg = cfg
+        raw_model = body.get("model")
+        if raw_model is None or raw_model == "":
+            wanted = ""                      # 没写 model：走默认组，这是允许的简写
+        elif not isinstance(raw_model, str):
+            # 以前 0 / False 会被 str() 成 "0"/"False" 悄悄走默认组，看着像成功
+            return self.fail(400, "model 要是一个字符串（组名或别名），现在收到的是 %s"
+                             % type(raw_model).__name__, None, None, "request")
+        else:
+            wanted = raw_model.strip()
+        if len(wanted) > 200:
+            return self.fail(400, "model 太长了（%d 个字符），组名不该有这么长"
+                             % len(wanted), None, None, "request")
+        try:
+            group, _ = resolve_group(wanted)
+        except AmbiguousGroup as e:
+            return self.fail(400, "「%s」同时对得上好几个组：%s。请写全名"
+                             % (e.name, "、".join(e.names)), None, None, "request")
+
+        self.group = group
+        # 返回给客户端的 model 字段要还原成它请求的那个名字。
+        # 否则客户端会显示成上游的真实模型名（比如 ok-2），让人以为请求串了。
+        self.requested_model = wanted or group
+        self.tries = 0
+        self.truncated = False
+        self.stream_error = None   # 上游在流里报的错，原样转给客户端
+        self.stream_error_kind = ""  # keep-alive 下 Handler 实例跨请求复用，不重置会把上一请求的记账类型带过来
+        members = (cfg.get("chains") or {}).get(group) or []
+        # 拷贝一份：后面的停用过滤/置顶/亲和都要就地改顺序，cfg 是浅快照，
+        # 嵌套的成员列表和 live CONFIG 是同一个 list，直接改会篡改全局配置
+        members = list(members)
+        if not members:
+            # 直接写 供应商/模型 也可以，绕过组，方便临时试某个具体模型
+            head = group.split("/", 1)[0]
+            if "/" in group and head in (cfg.get("providers") or {}):
+                members = [group]
+            elif not chain_names():
+                return self.fail(400, "config.json 里还没配置任何路由组", None, None, "request")
+            else:
+                # 组名打错是最常见的事，与其回一句"缺少 model"，不如直接告诉他有哪些
+                return self.fail(404, "没有叫「%s」的组。%s"
+                                 % (group or "(空)", suggest_group(group)), None, None, "missing")
+        # 停用的成员直接跳过（配置里留着，随时能启用回来）。
+        # 按组算：同一个模型在别的组里可能还开着。
+        off = disabled_of(cfg, group)
+        if off:
+            members = [m for m in members if m not in off]
+            if not members:
+                return self.fail(400, "组「%s」里的模型都被停用了，去页面启用一个"
+                                 % group, None, None, "request")
+        # 临时置顶：只影响接下来的请求，已经跑着的那次不受影响
+        members = apply_pin(group, members)
+        # 会话亲和：这个会话最近跑通的成员还健康就提到最前——同会话连打同一个
+        # 成员，上游的隐式提示缓存才能命中（漂来漂去等于每轮全价重付 prompt）。
+        # 只影响顺序，不改变换人/冷却逻辑：亲和的成员挂了照常往后换。
+        sess = session_hash(body)
+        # 手动置顶时亲和让位：用户点了「置顶」却在带亲和的会话上被悄悄挤到
+        # 后面，等于置顶失效——有 pin 就不提亲和
+        with PINS_LOCK:
+            has_pin = group in PINS
+        if sess and not has_pin and cfg.get("session_affinity", True):
+            warm = take_affinity(sess + "\x00" + group, members, HEALTH)
+            if warm:
+                members.remove(warm)
+                members.insert(0, warm)
+                log("会话亲和：优先 %s（近 %d 分钟跑过）"
+                    % (warm, state.AFFINITY_TTL // 60))
+
+        stream = bool(body.get("stream"))
+        tried = []
+        t_start = time.time()
+        total = float(cfg.get("chain_timeout") or 0)
+        self.deadline = (t_start + total) if total > 0 else 0
+        ask = first_ask(body)
+
+        rounds = 0
+        fired = 0          # 这一轮真的打出去几次（决定要不要重来）
+        timed_out = False
+        trimmed = False        # 超长裁剪重试只做一次
+        retrim_round = 0       # 裁剪后的重跑计数（独立于探路等待的 rounds，
+                               # 两者共用会把探路等待永久挤掉）
+        last_request = None    # 上游说"你这个请求本身不行"时记下来，最后再透给客户端
+        last_kind = ""         # 最后一次失败的类别，决定最后回给客户端的错误形状
+        while True:
+            fired = 0
+            for i, member in enumerate(members):
+                # 不用 i+1 计数：前面几个成员可能在冷却里被跳过，
+                # 那样 x-router-tries 会报"试了 3 个"，其实只打了 1 个。
+                if self.deadline and time.time() > self.deadline:
+                    tried.append("整组已超过 %s，不再继续" % human_left(total))
+                    log("整组超时，停止回退")
+                    timed_out = True
+                    break
+                tok = HEALTH.acquire(member)
+                if tok is None:
+                    st = HEALTH.snapshot().get(member, {})
+                    if st.get("left", 0) > 0:
+                        tried.append("%s（冷却中，还要 %s）"
+                                     % (member, human_left(st["left"])))
+                    else:
+                        tried.append("%s（刚到期，别的会话正在试）" % member)
+                    continue
+                fired += 1
+                self.tries += 1
+                self.last_member = member      # 失败时也要能告诉客户端"最后试的是谁"
+                t0 = time.time()
+                try:
+                    ok, reason, kind = (self.try_stream(member, body) if stream
+                                        else self.try_plain(member, body))
+                    if ok:
+                        if self.truncated:
+                            # 内容发出去了，但只发了一半（或以错误帧收场）。这一次没法
+                            # 重来（响应头已发），但得让这个成员背个记号，下次优先换别人。
+                            # 冷却类别尽量跟着错误的真实类型走：quota 就按 quota 算，
+                            # 别一律按 transient 给个短冷却把真故障放跑了
+                            skind = getattr(self, "stream_error_kind", "") or "transient"
+                            sreason = ((self.stream_error or {}).get("message")
+                                       or "流式中途断开")[:120]
+                            HEALTH.settle(member, False, skind, sreason, tok, cfg=self.cfg)
+                            remember({"time": time.strftime("%H:%M:%S"), "group": group,
+                                      "member": member, "result": "截断",
+                                      "ms": int((time.time() - t0) * 1000), "ask": ask})
+                            return
+                        HEALTH.settle(member, True, tok=tok, cfg=self.cfg)
+                        record_affinity(sess + "\x00" + group, member)
+                        remember({"time": time.strftime("%H:%M:%S"), "group": group,
+                                  "member": member,
+                                  "result": "成功（已裁剪重试）" if trimmed else "成功",
+                                  "ms": int((time.time() - t0) * 1000), "ask": ask})
+                        return
+                    last_kind = kind or "other"
+                    HEALTH.settle(member, False, kind or "other", reason, tok)
+                    tried.append("%s（%s）" % (member, reason))
+                    log("%s 不能用：%s" % (member, reason))
+                    if kind == "context" and not trimmed:
+                        # 超长：裁历史降级重试（LiteLLM trim_messages 同思路）。
+                        # system 与尾部工具链保留，中段从头丢。裁一次就够——
+                        # 再超就是真放不下，别无限裁
+                        nb = trim_messages_to_budget(body)
+                        if nb is not None:
+                            body = nb
+                            trimmed = True
+                            log("上下文超长：已裁剪历史到 %.0f%%，后续成员按裁剪版重试"
+                                % (TRIM_RATIO * 100))
+                except ClientGone:
+                    # 客户端走了，我们不知道上游到底行不行——只松开探针，
+                    # 绝不能记"成功"，否则一次断线就把刚踩到的坑抹平了。
+                    HEALTH.release(member, tok)
+                    log("客户端断开，%s 的结果未知" % member)
+                    raise
+                except Exception as e:
+                    kind, _ = classify_exc(e)
+                    last_kind = kind or "other"
+                    reason = explain(e)
+                    ra = retry_after_of(e)
+                    if ra is not None and ra >= 0:
+                        # Retry-After: 0 的意思是"马上可以再试"，按 1 秒放行；
+                        # 以前 if ra: 会把 0 当成"没给"，回退去走指数表。
+                        HEALTH.hold(member, max(1, ra), kind, reason, tok=tok)
+                    else:
+                        HEALTH.settle(member, False, kind, reason, tok, cfg=self.cfg)
+                    if isinstance(e, urllib.error.HTTPError):
+                        try:
+                            e.close()      # 不关的话，每失败一次漏一个 socket
+                        except Exception:
+                            pass
+                    tried.append("%s（%s）" % (member, reason))
+                    log("%s 失败：%s" % (member, reason))
+                    if kind == "context" and not trimmed:
+                        # 超长：裁历史降级重试（LiteLLM trim_messages 同思路）。
+                        # system 与尾部工具链保留，中段从头丢。裁一次就够——
+                        # 再超就是真放不下，别无限裁
+                        nb = trim_messages_to_budget(body)
+                        if nb is not None:
+                            body = nb
+                            trimmed = True
+                            log("上下文超长：已裁剪历史到 %.0f%%，后续重试按裁剪版"
+                                % (TRIM_RATIO * 100))
+                    if kind == "request":
+                        # 400/422 也可能只是「这个模型不吃这个参数」「上下文超长」，
+                        # 换一个成员还有救。以前这里直接掐断整组，结果组里那个
+                        # 128k 的模型永远轮不到。先记下，全组都不行再把它透出去。
+                        last_request = (getattr(e, "code", 400), reason)
+                        remember({"time": time.strftime("%H:%M:%S"), "group": group,
+                                  "member": member, "result": "请求被拒",
+                                  "ms": int((time.time() - t0) * 1000), "ask": ask})
+                finally:
+                    HEALTH.release(member, tok)
+
+            # 超长裁剪过且打过上游：允许再跑一轮——已试成员用裁剪版重试
+            # （窗口不够的成员裁剪后可能就过了）。只跑一轮：trim 只做一次，
+            # body 不再变，第三轮对同一成员是逐字节相同的请求，纯白打
+            retrim = trimmed and not timed_out and fired and retrim_round < 1
+            if (fired == 0 and not timed_out and rounds < 1 and HEALTH.busy(members)) or retrim:
+                if retrim:
+                    retrim_round += 1
+                else:
+                    rounds += 1
+                if not retrim:
+                    # 只等一小会儿。等的时候并发名额还占着（SLOTS 在外面），
+                    # 等太久会把别的组的正常请求排到超时，得不偿失。
+                    give_up = time.time() + 1.5
+                    if self.deadline:
+                        give_up = min(give_up, self.deadline)
+                    while time.time() < give_up and HEALTH.busy(members):
+                        time.sleep(0.05)
+                tried = []
+                continue
+            break
+
+        left = HEALTH.soonest(members)
+        probing = HEALTH.busy(members)
+        remember({"time": time.strftime("%H:%M:%S"), "group": group, "member": "",
+                  "result": "全部冷却" if left else ("恢复中" if probing else "全部失败"),
+                  "ms": int((time.time() - t_start) * 1000), "ask": ask})
+        # 这一轮真的打过上游（fired>0）却全挂了：要把它真实的原因告诉客户端。
+        # 额度用尽就回 429，key 错了就回 401——正是它们刚才把成员打进冷却的。
+        # 如果此时先判「全在冷却」，客户端只会收到一句 503「服务器错误」，
+        # 既不知道该改 key 还是该等，SDK 也不会退避。
+        agg = worst_kind(members, last_kind)
+        if fired and agg:
+            extra = None
+            if agg == "quota":
+                # 有人在冷却就按真实剩余时间；一个都没冷却（比如设了"连续挂两次
+                # 才冷却"）就别吓客户等一分钟——给个 5 秒，让它尽快再试一次。
+                extra = {"retry_after": HEALTH.soonest(members) or 5}
+            return self.fail(KIND_TO_CODE.get(agg, 502),
+                             "组 %s 里所有模型都失败了" % group, tried, extra, agg)
+        if left:
+            # 冷却原因一致时用真实类别：额度用尽就回 429，key 错就回 401。
+            # 否则同一时刻同一组，先到的客户端收到 429、后到的收到 503，
+            # 一个会退避、一个会立刻重试，行为莫名其妙。
+            return self.fail(503, "组 %s 全在冷却，最快 %s 后恢复" % (group, human_left(left)),
+                             tried, {"retry_after": left}, agg or "transient")
+        if probing:
+            return self.fail(503, "组 %s 正在恢复（别的会话在试），2 秒后再来" % group,
+                             tried, {"retry_after": 2}, "transient")
+        if last_request:
+            return self.fail(last_request[0], "上游拒绝了这个请求：" + last_request[1],
+                             tried, None, "request")
+        return self.fail(502, "组 %s 里所有模型都失败了" % group, tried, None, last_kind or "other")
+
+    # ---- 非流式 ----
+    def sample_speed(self, member, tok, ms, est):
+        """真实请求成功 → 喂一个样本给自动测速，并节流落盘（凑满 N 次立即写）。
+        采样失败绝不能影响正常请求，所以整个包裹在 try 里。"""
+        try:
+            newly_full = record_auto_sample(member, tok, ms, est)
+            flush_auto_speed(force=bool(newly_full))
+        except Exception:
+            pass
+
+    def try_plain(self, member, body, deliver=True):
+        log("试 %s" % member)
+        cfg = self.cfg or CONFIG
+        t0 = time.time()          # 自动测速：请求真正发出的时刻
+        with upstream(member, body, False,
+                      budget=self.budget(), cfg=cfg) as resp:
+            ctype = resp.headers.get("Content-Type") or ""
+            # 非流式是一口气把整个回答吐出来的，生成期间上游一个字节都不发是正常的
+            # （尤其是思考型模型）。所以等首字节要宽容，但也不能无限——连上之后
+            # 一声不吭，基本就是卡死了，早切下一个比让用户干等两分钟强。
+            first_wait = int(cfg.get("plain_first_timeout") or 90)
+            b = self.budget()          # 整组快没时间了，就别让这一个成员独占
+            if b:
+                first_wait = int(max(2, min(first_wait, b)))
+            read_timeout(resp, first_wait)
+            first = resp.read(1)
+            if not first:
+                return False, "连上了但一个字都没返回", "transient"
+            # 续读也要看整组 deadline：以前只看 request_timeout，单个成员能把
+            # 整组总时限拖爆（实测限 5 秒的组跑了 12 秒），后面的请求全在排队陪等
+            wait = float(cfg.get("request_timeout") or 180)
+            if self.deadline:
+                left = self.deadline - time.time()
+                if left <= 2:
+                    return False, "整组时间不够读完这个成员的返回", "transient"
+                wait = min(wait, left)
+            read_timeout(resp, wait)
+            raw = first + resp.read()
+        try:
+            data = json.loads(raw.decode("utf-8", "ignore"))
+        except Exception:
+            snippet = raw[:120].decode("utf-8", "ignore").replace("\n", " ")
+            return (False, "返回的不是 JSON（%s）%s"
+                    % (ctype.split(";")[0] or "无类型", snippet), "transient")
+        ok, kind, reason = judge(data)
+        if not ok:
+            return False, reason, kind
+        # 自动测速采样：在字段规范化之前抓原始 usage / 文本（规范化会剥思考）。
+        # tok 优先上游明报的 completion_tokens；没有就读正文+思考原文估算。
+        auto_tok, auto_est = 0, True
+        try:
+            u = data.get("usage") or {}
+            ct = u.get("completion_tokens")
+            if isinstance(ct, (int, float)) and ct > 0:
+                auto_tok, auto_est = int(ct), False
+        except Exception:
+            pass
+        if not auto_tok:
+            try:
+                ch0u = (data.get("choices") or [{}])[0]
+                msg0u = ch0u.get("message") or {}
+                if isinstance(msg0u, dict):
+                    raw_txt = (msg0u.get("content") or "") + (msg0u.get("reasoning_content")
+                                                              or msg0u.get("reasoning") or "")
+                    auto_tok = est_tokens(raw_txt) if isinstance(raw_txt, str) and raw_txt.strip() else 0
+            except Exception:
+                pass
+        # 字段规范化（形状收敛，与供应商无关）：message.reasoning → reasoning_content
+        try:
+            ch0 = (data.get("choices") or [{}])[0]
+            msg0 = ch0.get("message") or {}
+            if isinstance(msg0, dict) and "reasoning" in msg0 and "reasoning_content" not in msg0:
+                msg0["reasoning_content"] = msg0.pop("reasoning")
+                ch0["message"] = msg0
+        except Exception:
+            pass
+        split_embedded_think(data)      # <think> 内嵌正文 → reasoning_content
+        if merge_reasoning_on():
+            merge_thinking_into_content(data)   # 反向合并：思考包进 content（替代 fill）
+        else:
+            fill_thinking(data)
+        # 思考字段单选收敛（形状收敛，与供应商无关）：分离/规范化后统一收敛到
+        # 设置页选定的字段名（reasoning_content 默认 / reasoning），绝不双发——
+        # 「思考不下发」打开时两个思考字段都剥掉，思考就地消化。
+        try:
+            ch0 = (data.get("choices") or [{}])[0]
+            msg0 = ch0.get("message") or {}
+            if isinstance(msg0, dict):
+                want = (CONFIG.get("reasoning_field") or "reasoning_content")
+                other = "reasoning_content" if want == "reasoning" else "reasoning"
+                changed = False
+                if want in msg0 and other in msg0:
+                    msg0.pop(other, None)
+                    changed = True
+                elif other in msg0 and want not in msg0:
+                    msg0[want] = msg0.pop(other)   # 只带对方字段：改名到选定字段
+                    changed = True
+                if CONFIG.get("drop_thinking"):
+                    for k in ("reasoning_content", "reasoning"):
+                        if k in msg0:
+                            msg0.pop(k, None)
+                            changed = True
+                if changed:
+                    ch0["message"] = msg0
+        except Exception:
+            pass
+        data["model"] = getattr(self, "requested_model", data.get("model"))
+        try:
+            self.last_text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        except Exception:
+            self.last_text = ""
+        if deliver:
+            self.send_json(200, data, headers=self.trace_headers(member))
+        if auto_tok > 0:
+            self.sample_speed(member, auto_tok, int((time.time() - t0) * 1000), auto_est)
+        return True, "", ""
+
+    # ---- 流式 ----
+    def try_stream(self, member, body):
+        log("试 %s（流式）" % member)
+        cfg = self.cfg or CONFIG
+        silent = cfg.get("silent_timeout", 45)
+        total = cfg.get("request_timeout", 180)
+        t0 = time.time()          # 自动测速：请求真正发出的时刻
+        started, buf = False, []
+        saw_content, think_buf, filled = False, [], False
+        saw_tool = False         # 本轮出现过工具调用：工具调用也是「有输出」，不补正文
+        auto_text, auto_think = [], []   # 自动测速：累计正文/思考原文（规范化前）
+        auto_usage = 0                   # 上游若在流末发 usage，用它更准
+        saw_finish = False
+        rep_last, rep_n = "", 0     # 复读检测：上一块内容 / 连续相同计数
+        # <think> 分离状态机：s_tail 扣着可能被切半的标签、s_in_think 在标签里、
+        # s_split_any = 已经分离出过思考（补正文的兜底就别再掺和，免得思考重复）
+        s_tail, s_in_think, s_split_any = "", False, False
+        s_think_out = ""        # 分离出的思考（独立缓冲，不与上游结构化思考混流）
+        # 反向合并（LiteLLM 同款）：思考包进 content——首帧前缀 <think>，
+        # 首个正文帧前补 </think>，全程没正文就流末补闭合。状态只有两个
+        merge_mode = merge_reasoning_on()
+        mst = {"open": False, "body": False}   # <think> 已开 / </think> 已补
+        model_name = getattr(self, "requested_model", "")
+
+        def think_out_frame(text):
+            """分离思考该发的帧：drop→None；merge→包进 content（首帧加 <think>）；
+            单选→think_frame_bytes。"""
+            if not isinstance(text, str) or not text.strip():
+                return None
+            if not thinking_forwardable():
+                return None
+            if merge_mode:
+                if mst["open"] and mst["body"]:
+                    # 正文已闭合后又来一段思考（上游穿插输出）：重开一段 <think>，
+                    # 不能裸拼进正文——否则思考文本没标签直接混在答案中间
+                    prefix = "<think>"
+                    mst["body"] = False     # 新段未闭合，后续正文帧会再补 </think>
+                elif mst["open"]:
+                    prefix = ""             # 本段还没闭合，继续写
+                else:
+                    prefix = "<think>"
+                mst["open"] = True
+                return b"data: " + json.dumps(
+                    {"id": "chatcmpl-chain", "object": "chat.completion.chunk",
+                     "model": model_name,
+                     "choices": [{"index": 0, "delta": {"content": prefix + text},
+                                  "finish_reason": None}]},
+                    ensure_ascii=False).encode("utf-8") + b"\n\n"
+            return think_frame_bytes(text, model_name)
+
+        def body_tail_frame(text):
+            """尾巴正文帧：merge 模式下思考还开着就补 </think> 前缀。"""
+            txt = text
+            if merge_mode and mst["open"] and not mst["body"]:
+                txt = "</think>" + txt
+                mst["body"] = True
+            return b"data: " + json.dumps(
+                {"id": "chatcmpl-chain", "object": "chat.completion.chunk",
+                 "model": model_name,
+                 "choices": [{"index": 0, "delta": {"content": txt},
+                              "finish_reason": None}]},
+                ensure_ascii=False).encode("utf-8") + b"\n\n"
+        # 首字等待也受整组 deadline 约束：组只剩 3 秒，就别让成员用满 45 秒静默额
+        # deadline 不够时在 upstream() 之前就退出——先建连再检查会把已经发出
+        # 请求的连接整个漏掉（旧版就栽在这，try_plain 用 with 是成对的）
+        wait0 = float(silent)
+        if self.deadline:
+            left = self.deadline - time.time()
+            if left <= 2:
+                return False, "整组时间不够等这个成员出字", "transient"
+            wait0 = max(2.0, min(wait0, left))
+        resp = upstream(member, body, True, budget=self.budget(), cfg=cfg)
+        read_timeout(resp, wait0)
+        t_conn = time.time()
+        try:
+            while True:
+                try:
+                    line = resp.readline()
+                except (TimeoutError, socket.timeout):
+                    # 读超时：注意 http.client 的坑——socket 一旦超时，这条连接就废了，
+                    # 再读只会抛 OSError「cannot read from timed out object」，
+                    # 所以这里没有「再等等」的余地。没出过字就换人；出过字就按
+                    # 断流收尾（下面的收尾逻辑会补截断错误帧 + [DONE]）
+                    if not started:
+                        return False, "静默 %ds 没出字" % silent, "transient"
+                    log("流式读超时，连接不可再读，按断流收尾")
+                    break
+                if not line:
+                    break
+                if not line.startswith(b"data:"):
+                    continue
+                chunk = line[5:].strip()
+                if chunk == b"[DONE]":
+                    saw_finish = True
+                    # 有的上游不发 finish_reason 帧直接 [DONE]：分离缓冲里扣着的
+                    # 尾巴（可能正好是半个标签前缀，比如正文以 "<th" 结尾）要在这
+                    # 里冲出去，不然正文的最后几个字就悄悄丢了
+                    if s_tail:
+                        if s_in_think:
+                            s_think_out += s_tail
+                            s_split_any = True     # 分离过思考：drop 时不发帧也不许 fill 补正文
+                            if s_think_out.strip():
+                                tf = think_out_frame(s_think_out)
+                                if tf:
+                                    if started:
+                                        self.write(tf)
+                                    else:
+                                        buf.append(tf)
+                            s_think_out = ""
+                        elif s_tail.strip():
+                            cf = body_tail_frame(s_tail)
+                            saw_content = True
+                            if started:
+                                self.write(cf)
+                            else:
+                                buf.append(cf)
+                        s_tail, s_in_think = "", False
+                    break
+                # 帧与帧的分隔是「空行」。上游发的是 "data: {...}\n\n"，而 readline
+                # 只读到前一段，那个空行会被下面的 startswith 判断丢掉。要是原样转发，
+                # 客户端会把这些 data 行当成同一个事件拼在一起，json.loads 直接失败，
+                # 整段流就废了（按 SSE 规范，多行 data 是拼接而不是分帧）。
+                # 所以这里自己把空行补回来，顺便统一掉上游可能用的 \r\n。
+                line = b"data: " + chunk + b"\n\n"
+                try:
+                    obj = json.loads(chunk)
+                except Exception:
+                    log("上游有一帧不是合法 JSON，已跳过：%s" % chunk[:60])
+                    continue
+                # 流里塞 error：这是上游明确说自己错了，比任何文本猜测都可靠
+                if isinstance(obj, dict) and obj.get("error"):
+                    err = obj["error"]
+                    msg = str(err.get("message") if isinstance(err, dict) else err)[:150]
+                    sk = kind_from_error_obj(err)
+                    # 流内 error 也可能是超长（枚举表把它归 request）：
+                    # 认出来才能走裁剪重试，别跟 HTTPError 头部路径行为分裂
+                    if (not sk or sk == "request") and is_context_exceeded(msg):
+                        sk = "context"
+                    if not started:
+                        return False, msg, sk or classify_text(msg)
+                    # 已经发过 200、字也吐出去了，换不了人。但能把上游的原话
+                    # 按标准错误帧转过去——客户端会显示成红色的错误，而不是
+                    # 让你以为它只是话说完了。
+                    self.stream_error = {"message": msg,
+                                         "type": KIND_TO_TYPE.get(sk or "transient", "server_error"),
+                                         "code": sk or "upstream_error"}
+                    log("上游在流里报错：%s" % msg)
+                    self.stream_error_kind = sk or "transient"    # 健康记账用（truncated 分支取它）
+                    break
+                delta = ((obj.get("choices") or [{}])[0] or {}).get("delta") or {}
+                # 自动测速：在字段规范化之前累计原始 usage / 正文 / 思考。
+                # usage 走流末帧（completion_tokens），没有就靠文本估。
+                try:
+                    u = obj.get("usage") or {}
+                    ct = u.get("completion_tokens")
+                    if isinstance(ct, (int, float)) and ct > 0:
+                        auto_usage = int(ct)
+                except Exception:
+                    pass
+                if isinstance(delta, dict):
+                    pc = delta.get("content")
+                    if isinstance(pc, str) and pc:
+                        auto_text.append(pc)
+                    th = thinking_text(delta)
+                    if th:
+                        auto_think.append(th)
+                fr_now = ((obj.get("choices") or [{}])[0] or {}).get("finish_reason")
+                if fr_now:
+                    saw_finish = True
+                    if fr_now == "tool_calls":
+                        saw_tool = True
+                # 复读检测（LiteLLM raise_on_model_repetition 同思路）：上游
+                # 进入复读循环时，正文会以同一块内容无限重复。等到流耗尽或
+                # 客户断开才发现就晚了——连续 N 个相同 chunk 直接按断流收尾
+                # （错误帧 + 截断记账换人），别让客户端刷一屏重复垃圾。
+                rep_c = delta.get("content")
+                if isinstance(rep_c, str) and len(rep_c) > 2:
+                    if rep_c == rep_last:
+                        rep_n += 1
+                    else:
+                        rep_last, rep_n = rep_c, 1
+                    if rep_n >= 100 and not self.stream_error:
+                        log("上游疑似复读循环（连续 %d 个相同 chunk），掐断" % rep_n)
+                        self.stream_error = {"message": "上游复读循环，内容已截断",
+                                             "type": "server_error",
+                                             "code": "upstream_repetition"}
+                        self.stream_error_kind = "other"
+                        break
+                # 不带正文的帧（role/finish/usage/空 delta）不清零：上游夹
+                # keep-alive 帧时复读计数不该丢，不然永远凑不满阈值
+                # 先捕获思考（merge 模式下面字段会被删掉，包装进 content）
+                think = thinking_text(delta)
+                # 工具调用也算「这一轮有输出」：模型想完直接调工具、不写正文时，
+                # 绝不能把思考当正文补发——客户端正文里会原样重复一遍思考
+                if isinstance(delta, dict) and delta.get("tool_calls"):
+                    saw_tool = True
+                # 字段规范化：①单选收敛——统一到设置页选定的字段名，对方字段
+                # 剥掉，绝不双发；②「思考不下发」与「反向合并」都是两个思考
+                # 字段都剥（drop 是就地消化；merge 是换到 content，见下方注入）
+                changed = False
+                if isinstance(delta, dict):
+                    rc, r = delta.get("reasoning_content"), delta.get("reasoning")
+                    if rc is not None or r is not None:
+                        if merge_mode or CONFIG.get("drop_thinking"):
+                            delta.pop("reasoning_content", None)
+                            delta.pop("reasoning", None)
+                        else:
+                            want = (CONFIG.get("reasoning_field") or "reasoning_content")
+                            other = "reasoning_content" if want == "reasoning" else "reasoning"
+                            if delta.get(other) is not None:
+                                delta.pop(other, None)
+                            val = (delta.get(want) if want in delta else None)
+                            if val is None:
+                                delta[want] = (rc if rc is not None else r)
+                        changed = True
+                    if changed:
+                        obj["choices"][0]["delta"] = delta
+                        line = b"data: " + json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n\n"
+                # merge 模式：思考已开、正文还没出现，这是首个正文帧——前面补
+                # </think> 收口（此后正文帧原样透传）
+                if (merge_mode and mst["open"] and not mst["body"]
+                        and isinstance(delta, dict)
+                        and isinstance(delta.get("content"), str) and delta.get("content")):
+                    delta["content"] = "</think>" + delta["content"]
+                    mst["body"] = True
+                    obj["choices"][0]["delta"] = delta
+                    line = b"data: " + json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n\n"
+                piece = delta.get("content")
+                # <think> 内嵌标签分离：正文 piece 先过状态机，
+                # 思考部分以 reasoning_content 帧发给客户端（标准 DeepSeek 形状）
+                think_frame = None
+                if isinstance(piece, str) and piece:
+                    out = []
+                    s_buf = s_tail + piece
+                    # 快路径：中间没有完整标签、尾部也不是被切半的标签前缀，
+                    # 直接整段透传（s_tail 非空时必含 "<thi"，那时走不到这里）
+                    if (not s_in_think and not THINK_OPEN.search(s_buf)
+                            and _tag_prefix_len_any(s_buf) == 0):
+                        s_tail = ""
+                        text_piece = s_buf
+                    else:
+                        while s_buf:
+                            if s_in_think:
+                                m = THINK_CLOSE.search(s_buf)
+                                if m:
+                                    s_think_out += s_buf[:m.start()]
+                                    s_buf = s_buf[m.end():]
+                                    s_in_think = False
+                                else:
+                                    k = _tag_prefix_len_any(s_buf, closing=True)
+                                    if k:
+                                        s_think_out += s_buf[:-k]
+                                        s_buf = s_buf[-k:]
+                                    else:
+                                        s_think_out += s_buf
+                                        s_buf = ""
+                                    break       # 整段都是思考（或留尾巴等下一帧）
+                            else:
+                                m = THINK_OPEN.search(s_buf)
+                                if m:
+                                    out.append(s_buf[:m.start()])
+                                    s_buf = s_buf[m.end():]
+                                    s_in_think = True
+                                else:
+                                    k = _tag_prefix_len_any(s_buf)
+                                    if k:
+                                        out.append(s_buf[:-k])
+                                        s_buf = s_buf[-k:]
+                                    else:
+                                        out.append(s_buf)
+                                        s_buf = ""
+                                    break
+                        s_tail = s_buf
+                        text_piece = "".join(out)
+                    if text_piece != piece:
+                        if text_piece:
+                            # merge 模式下思考可能是在本帧内刚分离出来的：open 要么
+                            # 已置 True（前帧分离），要么本帧就有 s_think_out（马上
+                            # 会走 think_out_frame 置 True、且思考帧写在正文帧之前）——
+                            # 两种都要给首段正文补 </think>，否则正文被客户端吞进思考区
+                            if merge_mode and (mst["open"] or s_think_out) and not mst["body"]:
+                                text_piece = "</think>" + text_piece
+                                mst["body"] = True
+                            delta["content"] = text_piece
+                        else:
+                            delta.pop("content", None)
+                        line = b"data: " + json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n\n"
+                    if s_think_out:
+                        s_split_any = True     # 分离过思考：drop 时不发帧也不许 fill 补正文
+                        tf = think_out_frame(s_think_out)
+                        if tf:
+                            think_frame = tf
+                        s_think_out = ""
+                if isinstance(piece, str) and piece.strip():
+                    saw_content = True
+                if think:
+                    if merge_mode:
+                        # 反向合并：上游结构化思考也包进 content（首帧 <think>、
+                        # 流末统一补 </think>），不再进 fill 缓冲
+                        tfm = think_out_frame(think)
+                        if tfm:
+                            think_frame = tfm if not think_frame else think_frame + tfm
+                        saw_content = True     # 已合并成正文，本帧算正文
+                    else:
+                        think_buf.append(think)
+                # 流式每一帧的 model 也统一成客户端请求的名字，
+                # 否则界面上会看到模型名变成了上游的真名，像请求串了一样
+                want = getattr(self, "requested_model", "")
+                if want and obj.get("model") and obj["model"] != want:
+                    obj["model"] = want
+                    line = b"data: " + json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n\n"
+                if think_frame:
+                    if started:
+                        self.write(think_frame)   # 已经开始出字就直接写
+                    else:
+                        buf.append(think_frame)   # 还没开始就排进首帧缓冲
+                buf.append(line)
+                if not started and (think_frame
+                                    or (delta.get("content") or "").strip()
+                                    or delta.get("tool_calls")
+                                    or delta.get("reasoning")
+                                    or delta.get("reasoning_content")):
+                    started = True
+                    log("%s 开始出字，锁定" % member)
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Connection", "close")
+                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self.send_header("Access-Control-Expose-Headers",
+                                         "x-router-used, x-router-tries, x-router-chain")
+                        for k, v in self.trace_headers(member).items():
+                            self.send_header(k, v)
+                        self.end_headers()
+                        self.close_connection = True
+                        for b in buf:
+                            self.write(b)
+                    except ClientGone:
+                        raise
+                    except (BrokenPipeError, ConnectionResetError, socket.timeout) as e:
+                        # 客户端偏偏在响应头这会儿断开：这是客户端的锅，
+                        # 不能按异常落进主循环把健康成员记一笔失败
+                        raise ClientGone("客户端在响应头阶段断开（%s）" % e.__class__.__name__)
+                    buf = []
+                elif started:
+                    # 结束帧之前把思考内容补成正文。
+                    # 必须插在 finish_reason 之前——有些客户端收到 finish 就不读了。
+                    # 已经分离过 <think>（s_split_any）就不补：思考已作为
+                    # reasoning_content 发过，再补一遍就在正文里重复了。
+                    fr = ((obj.get("choices") or [{}])[0] or {}).get("finish_reason")
+                    # 结束帧前冲掉分离缓冲里扣着的标签残余
+                    if fr and s_tail:
+                        if s_in_think:
+                            s_think_out += s_tail
+                            s_split_any = True     # 分离过思考：drop 时不发帧也不许 fill 补正文
+                            if s_think_out.strip():
+                                tf = think_out_frame(s_think_out)
+                                if tf:
+                                    self.write(tf)
+                            s_think_out = ""
+                        elif s_tail.strip():
+                            piece2 = body_tail_frame(s_tail)
+                            saw_content = True
+                            self.write(piece2)
+                        s_tail, s_in_think = "", False
+                    if (fr and not saw_content and not saw_tool and think_buf and not filled
+                            and not s_split_any and cfg.get("thinking_as_content", True)
+                            and thinking_forwardable()):
+                        filled = True
+                        text = "".join(think_buf).strip()
+                        if text:
+                            payload = {"id": "chatcmpl-chain",
+                                       "object": "chat.completion.chunk",
+                                       "model": getattr(self, "requested_model", ""),
+                                       "choices": [{"index": 0, "delta": {"content": text},
+                                                    "finish_reason": None}]}
+                            self.write(b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n")
+                            log("整段只有思考内容，已补成正文（在结束帧之前）")
+                    self.write(line)
+        finally:
+            resp.close()
+        if started:
+            # 整段只有思考、没有一个字正文：补一帧，别让客户端显示空白
+            # （分离过的除外：思考已经以 reasoning_content 发出去了）
+            if (not saw_content and not saw_tool and not filled and not s_split_any
+                    and think_buf and cfg.get("thinking_as_content", True)
+                    and thinking_forwardable()):
+                text = "".join(think_buf).strip()
+                if text:
+                    payload = {"id": "chatcmpl-chain", "object": "chat.completion.chunk",
+                               "model": getattr(self, "requested_model", ""),
+                               "choices": [{"index": 0, "delta": {"content": text},
+                                            "finish_reason": None}]}
+                    try:
+                        self.write(b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n")
+                    except ClientGone:
+                        raise
+                    log("整段只有思考内容，已补成正文发给客户端")
+            # 上游没发 finish 就断流：分离缓冲里扣着的尾巴（可能是半个标签）
+            # 在这里冲出去，别让最后几个字跟着断流一起丢
+            if s_tail:
+                if s_in_think:
+                    s_think_out += s_tail
+                    s_split_any = True     # 分离过思考：drop 时不发帧也不许 fill 补正文
+                    if s_think_out.strip():
+                        tf = think_out_frame(s_think_out)
+                        if tf:
+                            try:
+                                self.write(tf)
+                            except ClientGone:
+                                raise
+                    s_think_out = ""
+                elif s_tail.strip():
+                    try:
+                        self.write(body_tail_frame(s_tail))
+                    except ClientGone:
+                        raise
+                    saw_content = True
+                s_tail, s_in_think = "", False
+                s_think_out = ""
+            # merge 模式收尾：思考开了但全程没正文——补 </think> 闭合帧，
+            # 保证客户端拿到的是完整闭合的标签（回传历史时请求侧清洗能剥）
+            if merge_mode and mst["open"] and not mst["body"]:
+                try:
+                    self.write(body_tail_frame(""))
+                except ClientGone:
+                    raise
+                mst["body"] = True
+            if not saw_finish or self.stream_error:
+                # 两种情况都要给客户端一帧明确的错误：①上游把连接掐了（半截内容）；
+                # ②上游发完 finish 帧之后又补了个 error 对象——看着说完了其实是故障
+                #   收尾，以前这帧被 saw_finish 拦掉，客户端什么都看不到，成员还被记账成功。
+                # 此时没法学非流式那样悄悄换模型——响应头早发出去了。
+                self.truncated = True
+                if self.stream_error:
+                    log("流式以错误收场：%s" % self.stream_error.get("message", ""))
+                    payload = {"error": self.stream_error}
+                else:
+                    log("上游中途断开，已发出的内容可能不完整")
+                    payload = {"error": {
+                        "message": "上游中途断开，以上内容可能不完整",
+                        "type": "server_error", "code": "upstream_truncated"}}
+                try:
+                    self.write(b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n")
+                except ClientGone:
+                    raise
+            try:
+                self.write(b"data: [DONE]\n\n")
+            except ClientGone:
+                raise
+            # 自动测速：只在真正跑完整轮时采样；截断/流内错误的轮不算（ distort）
+            if not self.truncated:
+                stoks = auto_usage
+                est = False
+                if not stoks:
+                    raw = "".join(auto_text) + "".join(auto_think)
+                    stoks = est_tokens(raw) if raw.strip() else 0
+                    est = True
+                if stoks > 0:
+                    self.sample_speed(member, stoks, int((time.time() - t0) * 1000), est)
+            return True, "", ""
+        return False, "一帧内容都没出", "transient"
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 256      # 默认只有 5，并发一上来就 RST
+    timeout = 1                   # 让主循环能响应 Ctrl+C
+
+
+def fetch_models(conf):
+    """问一个上游要模型列表。返回 (ids, 错误说明)。"""
+    url = join_url(conf.get("base"), "/v1/models")
+    key = conf.get("key") or ""
+    req = urllib.request.Request(url, method="GET", headers={
+        "Authorization": "Bearer " + key, "x-api-key": key,
+        "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            raw = r.read()
+    except urllib.error.HTTPError as e:
+        return [], "上游返回 HTTP %d（地址或密钥不对？）" % e.code
+    except Exception as e:
+        return [], "连不上 %s：%s" % (url, e)
+    try:
+        data = json.loads(raw.decode("utf-8", "ignore"))
+    except Exception:
+        return [], "返回的不是 JSON：" + raw[:80].decode("utf-8", "ignore")
+    rows = data.get("data") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        return [], "这个地址没有返回模型列表"
+    out = []
+    for it in rows:
+        if isinstance(it, dict) and it.get("id"):
+            out.append(str(it["id"]))
+        elif isinstance(it, str):
+            out.append(it)
+    out.sort()
+    return out, ""
+
+
+def print_models(keyword=""):
+    """命令行模式：把供应商的模型列出来，方便复制到 config.json。"""
+    conf = load_config()
+    if conf is None:
+        return
+    provs = conf.get("providers") or {}
+    if not provs:
+        print("config.json 里还没有 providers")
+        return
+    total = 0
+    for name, c in provs.items():
+        print("\n== %s   %s" % (name, (c or {}).get("base")))
+        ids, err = fetch_models(c or {})
+        if err:
+            print("   拉不到：%s" % err)
+            continue
+        hit = [i for i in ids if not keyword or keyword.lower() in (name + "/" + i).lower()]
+        for mid in hit:
+            print("   %s/%s" % (name, mid))
+        total += len(hit)
+        if keyword and not hit:
+            print("   （这个供应商里没有名字带「%s」的，共 %d 个）" % (keyword, len(ids)))
+    if keyword:
+        print("\n匹配「%s」的共 %d 个。把任意一行原样粘到 config.json 的 chains 里就行。" % (keyword, total))
+    else:
+        print("\n共 %d 个。太多了？加个关键词只挑你想要的，例如：" % total)
+        print("   python chain_router.py --models nemotron")
+
+
+def main():
+    try:                                    # Windows 控制台默认不是 UTF-8，中文/log 会炸
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+    if "--models" in sys.argv or "-m" in sys.argv:
+        flag = "--models" if "--models" in sys.argv else "-m"
+        i = sys.argv.index(flag)
+        kw = sys.argv[i + 1] if len(sys.argv) > i + 1 and not sys.argv[i + 1].startswith("-") else ""
+        return print_models(kw)
+
+    if not os.path.exists(CONFIG_PATH):
+        demo = dict(DEMO_CONFIG)
+        # 示例里的口令也用随机的：占位值（sk-my-router）人人都能猜到，等于没设
+        demo["listen_key"] = random_listen_key()
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(demo, f, ensure_ascii=False, indent=2)
+        print("已生成配置文件：%s" % CONFIG_PATH)
+        print("打开它，把 providers 里的 base / key 填好，再运行一次。")
+        print("接口口令已经替你随机生成了一个，客户端接入时用它（也可以自己改）。")
+        print("")
+        print("  小技巧：填好 base/key 之后运行  python chain_router.py --models")
+        print("         它会把这个供应商的所有模型列出来，直接复制粘贴，不用手打。")
+        return
+
+    _cfg0 = load_config()
+    if _cfg0 is None:
+        return
+    set_config(_cfg0)
+    ensure_listen_key()       # 从没设过口令就补一个随机的；设过（含清空）不碰
+    load_speed()          # 上次测出来的速度接着用，不用每次开服务都重测一遍
+    migrate_speed_keys()   # 停机期间改过供应商名的话，把测速读数跟着搬过去
+
+    SLOTS.reset(int(CONFIG.get("max_concurrency") or 64))
+    port = int(CONFIG.get("listen_port") or 18800)
+    state.ACTUAL_PORT = port
+    print("=" * 62)
+    print(" 路由组服务已启动")
+    for name, members in (CONFIG.get("chains") or {}).items():
+        # 中文占两格，%-20s 会把列对歪，这里按显示宽度补空格
+        w = sum(2 if east_asian_width(ch) in "WF" else 1 for ch in name)
+        print("   %s %d 个成员" % (name + " " * max(1, 20 - w), len(members)))
+        for i, m in enumerate(members, 1):
+            print("        %d. %s" % (i, m))
+    if not CONFIG.get("chains"):
+        print("   （还没有配置路由组，去 config.json 的 chains 里写一条）")
+    print(" 接口    http://127.0.0.1:%d/v1" % port)
+    print(" 模型名  就是上面那些组名，客户端里直接填（老的 combo:组名 也还认）")
+    print(" 状态页  http://127.0.0.1:%d/" % port)
+    print(" 并发    %s（排队最多等 %s 秒）"
+          % (CONFIG.get("max_concurrency", 64), CONFIG.get("queue_timeout", 30)))
+    print(" 超时    流式 %s 秒没出字算死 / 非流式 %s 秒没回算死 / 整组 %s 秒"
+          % (CONFIG.get("silent_timeout", 45),
+             CONFIG.get("plain_first_timeout", 90),
+             CONFIG.get("chain_timeout", 120)))
+    print(" 提示    改完 config.json 会自动生效，不用重启")
+    print("=" * 62, flush=True)
+
+    try:
+        srv = Server(("127.0.0.1", port), Handler)
+    except OSError as e:
+        if e.errno in (48, 98, 10048):
+            print("")
+            print("端口 %d 已经被占用了。" % port)
+            print("  最可能：这个程序已经开着一个，直接打开 http://127.0.0.1:%d/ 看看" % port)
+            print("  如果确认没开：可能是上次关窗口没退干净，等 10 秒再试，")
+            print("  或者把 config.json 里的 listen_port 改成 18801 之类的别的数字。")
+        else:
+            print("启动失败：%s" % e)
+        return
+
+    if CONFIG.get("open_browser", True):
+        def _open():
+            time.sleep(1.0)
+            try:
+                import webbrowser
+                webbrowser.open("http://127.0.0.1:%d/" % port)
+            except Exception:
+                pass
+        threading.Thread(target=_open, daemon=True).start()
+
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止")
+
+
+if __name__ == "__main__":
+    main()

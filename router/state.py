@@ -1,0 +1,96 @@
+"""state：全部跨模块全局态的单一定义点。可变容器（CONFIG/SPEED）只就地
+更新不重绑定；需要重绑定的（ACTUAL_PORT）用 state.属性 显式引用。"""
+import hashlib
+import http.client
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import socket
+import tempfile
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unicodedata import east_asian_width
+
+# 项目根 = 入口文件所在目录（router/ 的上级）。config.json / speed.json /
+# backups 都放在那里，跟用户看到的启动文件同级
+APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_PATH = os.path.join(APP_ROOT, "config.json")
+CONFIG_GONE_WARNED = False
+
+
+CONFIG = {}
+LOG = []
+LOG_LOCK = threading.Lock()
+SLOTS = None
+LIST_CACHE = {}      # (供应商, 地址, 密钥) -> (时间, [模型 id])，缓存 5 分钟
+LIST_LOCK = threading.Lock()
+STARTED = time.time()
+ACTUAL_PORT = 18800     # 真正在监听的端口。改了 listen_port 但没重启时，这两个值会不一样
+STATS = {"ok": 0, "fail": 0}   # 页面上的"本次启动一共跑了多少次"，重启清零
+PINS = {}            # 组名 -> {"member": "供应商/模型", "until": 时间戳}；只影响新请求
+PINS_LOCK = threading.Lock()
+# 写 config.json 的整段流程要串行：两个线程各写各的临时文件再互相 os.replace，
+# 会把正式文件写成"旧 JSON + 新 JSON 尾巴"。用 RLock 是因为 write_config 会被
+# save_config / restore_backup 在已持锁的情况下再调一次。
+SAVE_LOCK = threading.RLock()
+
+
+
+# ---- 就地更新帮助函数：CONFIG/SPEED 必须保持同一个 dict 对象，
+# from-import 拿到引用的模块才能看到更新（重绑定会让人拿旧值）
+def set_config(new):
+    CONFIG.clear()
+    CONFIG.update(new)
+    # STATS 不在这清：它是「本次启动一共跑了多少次，重启清零」的语义，
+    # 热重载（页面保存/手改 config.json）不该把计数假归零（拆分时误带入，已纠）
+
+
+# ---- 测速全局态：speed.json 是测量值不是配置；Handler（run_speed）也要
+# 改 SPEED_BUSY，所以统一放全局态单点，speed.py 从这里 import
+SPEED = {}
+SPEED_LOCK = threading.Lock()
+SPEED_GATE = threading.Lock()
+SPEED_BUSY = False
+
+# ---- 会话亲和表：会话内容 hash → 最近跑通的成员 + 时间戳。
+# 纯内存（重启即忘，跟 pins 一个思路），TTL 到期自动清，防无限长大
+AFFINITY = {}
+AFFINITY_TTL = 600          # 秒。上游提示缓存一般几分钟到十几分钟，10 分钟够吃
+AFFINITY_LOCK = threading.Lock()   # take/record/清理都要包锁：并发迭代 dict 会炸
+
+# ---- 自动测速（真实请求采样）：凑够 N 次才出读数，减少短请求的抖动误差
+AUTO_SPEED_N = 10           # 滑动窗口大小；不满这个数页面不显示自动读数
+SPEED_PROMPT = "Count from 1 to 20. Output only the numbers, separated by spaces."
+SPEED_TOTAL_CAP = 90
+
+
+def set_speed(d):
+    SPEED.clear()
+    SPEED.update(d)
+
+
+class _Slots(object):
+    """并发槽：信号量本身不可重绑（跨模块引用会失效），包一层可 reset 的壳"""
+
+    def __init__(self, n=64):
+        self._sem = threading.BoundedSemaphore(int(n))
+
+    def reset(self, n):
+        self._sem = threading.BoundedSemaphore(int(n))
+
+    def acquire(self, timeout=None):
+        return self._sem.acquire(timeout=timeout)
+
+    def release(self):
+        self._sem.release()
+
+
+SLOTS = _Slots()
+

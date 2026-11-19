@@ -1,0 +1,2305 @@
+"""page：状态页前端（单页 HTML，纯字符串常量）。"""
+PAGE_TPL = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>路由组 · 控制台</title>
+<style>
+:root{
+  --bg:#f5f6f8; --card:#fff; --line:#e5e7eb; --line2:#f0f1f3;
+  --txt:#181c22; --dim:#5b6472; --dim2:#5b6472;
+  --brand:#4f46e5; --brand-soft:#eef2ff; --brand-line:#c7d2fe;
+  --ok:#15803d; --ok-soft:#e8f5ec;
+  --warn:#b45309; --warn-soft:#fff7e6;
+  --bad:#b91c1c; --bad-soft:#fdecec;
+  --radius:12px;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{background:var(--bg);color:var(--txt);
+  font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif;
+  -webkit-font-smoothing:antialiased}
+button{font:inherit}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace}
+
+/* ---------- 布局 ---------- */
+.app{display:flex;min-height:100vh}
+.side{width:216px;flex:none;background:#fff;border-right:1px solid var(--line);
+  position:sticky;top:0;height:100vh;display:flex;flex-direction:column;padding:18px 12px}
+.brand{display:flex;align-items:center;gap:10px;padding:4px 8px 18px}
+.brand .mark{width:30px;height:30px;border-radius:9px;background:var(--brand);
+  display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:15px;flex:none}
+.brand b{display:block;font-size:14.5px;line-height:1.3}
+.brand small{display:block;color:var(--dim2);font-size:11.5px;line-height:1.4}
+.nav{display:flex;flex-direction:column;gap:2px}
+.nav button{display:flex;align-items:center;gap:9px;border:0;background:none;text-align:left;
+  padding:8px 10px;border-radius:8px;color:#374151;cursor:pointer;font-size:13.5px}
+.nav button:hover{background:#f3f4f6}
+.nav button.on{background:var(--brand-soft);color:var(--brand);font-weight:600}
+.nav .ico{width:16px;text-align:center;font-size:13px;opacity:.9}
+.sidefoot{margin-top:auto;padding:10px 10px 2px;border-top:1px solid var(--line2);
+  font-size:11.5px;color:var(--dim2);display:flex;align-items:center;gap:7px}
+.sidefoot .dot{width:7px;height:7px;border-radius:50%;background:#22c55e;flex:none}
+
+.main{flex:1;min-width:0}
+.topbar{position:sticky;top:0;z-index:20;background:rgba(245,246,248,.86);
+  backdrop-filter:blur(8px);border-bottom:1px solid var(--line);
+  padding:16px 34px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.topbar h1{font-size:18px;margin:0;font-weight:650;letter-spacing:.2px}
+.topbar p{margin:2px 0 0;color:var(--dim);font-size:12.5px}
+.topbar .grow{flex:1}
+.wrap{max-width:1000px;padding:22px 34px 140px}
+
+/* ---------- 通用元件 ---------- */
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+  margin-bottom:14px;overflow:hidden}
+.card-h{display:flex;align-items:center;gap:10px;padding:13px 18px;border-bottom:1px solid var(--line2);flex-wrap:wrap}
+.card-h .grow{flex:1}
+.card-h b{font-size:14px}
+/* 长组名/长供应商名会把头部按钮挤到第二行：截断显示，悬停 title 里有全名 */
+.card-h b{min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card-h b.mid{font-family:ui-monospace,Consolas,monospace;font-size:13.5px;letter-spacing:0}
+.card-b{padding:16px 18px}
+.card-b.tight{padding:6px 0}
+.dim{color:var(--dim)}
+.dim2{color:var(--dim2)}
+.mono{font-size:12.5px;word-break:break-all}
+.grow{flex:1}
+
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  height:34px;padding:0 13px;border:1px solid #d5d9df;background:#fff;color:#374151;
+  border-radius:8px;cursor:pointer;font-size:13px;white-space:nowrap;transition:.12s}
+.btn:hover{background:#f9fafb;border-color:#b8bec7}
+.btn:active{transform:translateY(.5px)}
+.btn:disabled{opacity:.55;cursor:default;transform:none}
+.btn.primary{background:var(--brand);border-color:var(--brand);color:#fff;font-weight:600}
+.btn.primary:hover{background:#4338ca;border-color:#4338ca}
+.btn.ghost{border-color:transparent;background:transparent;color:var(--dim)}
+.btn.ghost:hover{background:#eef0f3;color:#374151}
+.btn.danger{color:var(--bad);border-color:#f1cfcf}
+.btn.danger:hover{background:var(--bad-soft)}
+.btn.sm{height:28px;padding:0 9px;font-size:12px;border-radius:7px}
+.btn.icon{width:28px;height:28px;padding:0;font-size:14px;color:var(--dim)}
+.btn.icon:hover{color:var(--txt)}
+
+.tag{display:inline-flex;align-items:center;gap:5px;font-size:12px;padding:1px 8px;border-radius:20px;white-space:nowrap}
+/* 冷却徽标每秒跳数字：不给最小宽度，个位↔两位↔「X 分 X 秒」来回换，宽度一抖一抖的 */
+.tag[data-coolleft]{min-width:92px;justify-content:center}
+.tag.ok{background:var(--ok-soft);color:var(--ok)}
+.tag.warn{background:var(--warn-soft);color:var(--warn)}
+.tag.bad{background:var(--bad-soft);color:var(--bad)}
+.tag.plain{background:#f3f4f6;color:#4b5563}
+.tag.brand{background:var(--brand-soft);color:var(--brand)}
+/* 测速读数：没有数据就整个不占位，别让每行都留一个空盒子 */
+.spd{display:inline-flex;align-items:center;font-size:11.5px;padding:1px 7px;border-radius:20px;cursor:help;
+  white-space:nowrap;font-variant-numeric:tabular-nums;
+  background:#f3f4f6;color:#4b5563;cursor:help}
+.spd.none{display:none}
+.spd.fast{background:var(--ok-soft);color:#166534}
+.spd.slow{background:var(--warn-soft);color:var(--warn)}
+.spd.bad{background:var(--bad-soft);color:var(--bad)}
+.spd.weak{background:#f3f4f6;color:#4b5563;border:1px dashed #d1d5db}
+/* 自动测速读数：跟手动读数并列，靛蓝色系 + "自动"前缀，和手动的灰/绿/红一眼分开 */
+.spd.auto{background:#eef2ff;color:#4338ca}
+.spd.auto.fast{background:#e0e7ff;color:#3730a3}
+.spd.auto.slow{background:#fef3c7;color:#92400e}
+.spd.auto.est{border:1px dashed #a5b4fc}
+.spd.auto .autolbl{font-size:10px;opacity:.72;margin-right:3px}
+.chip{display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border:1px solid var(--line);
+  background:#fff;border-radius:6px;font-size:12px;color:#374151;cursor:pointer;max-width:100%;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:top}
+.chip:hover{background:var(--brand-soft);border-color:var(--brand-line);color:var(--brand)}
+
+.field{margin-bottom:14px}
+.field:last-child{margin-bottom:0}
+.field label{display:block;font-size:12.5px;color:#374151;font-weight:600;margin-bottom:5px}
+.field .hint{font-size:11.5px;color:var(--dim2);margin-top:5px;line-height:1.5}
+.inp{width:100%;height:36px;padding:0 10px;border:1px solid #d7dbe0;border-radius:8px;
+  background:#fff;color:var(--txt);font:inherit;font-size:13.5px;transition:.12s}
+.inp:focus{outline:0;border-color:var(--brand);box-shadow:0 0 0 3px rgba(79,70,229,.12)}
+.inp.bad{border-color:#dc2626;box-shadow:0 0 0 3px rgba(220,38,38,.12)}
+.inp.dirty-key{border-color:#d97706;box-shadow:0 0 0 3px rgba(217,119,6,.12)}
+.inp::placeholder{color:#b6bcc5}
+select.inp{appearance:none;background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'><path d='M2.5 4.5L6 8l3.5-3.5' fill='none' stroke='%236b7280' stroke-width='1.4' stroke-linecap='round'/></svg>");
+  background-repeat:no-repeat;background-position:right 10px center;padding-right:28px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.flexrow{display:flex;gap:8px;align-items:center}
+.flexrow .btn{height:36px;flex:none}
+.numwrap{position:relative;flex:1}
+.numwrap .inp{padding-right:40px}
+.numwrap .unit{position:absolute;right:10px;top:50%;transform:translateY(-50%);
+  font-size:12px;color:var(--dim2);pointer-events:none}
+.prow .btn.icon{width:36px;height:36px;font-size:14px}
+.cdrow{display:flex;align-items:center;gap:12px;padding:9px 0;border-bottom:1px solid var(--line2);flex-wrap:wrap}
+.cdrow:last-child{border-bottom:0}
+.cdrow .cdname{width:150px;font-size:12.5px;font-weight:600;line-height:1.35}
+.cdrow .cdname span{display:block;font-weight:400;font-size:11px;color:var(--dim2);margin-top:2px}
+.cdcell{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dim)}
+.cdcell .numwrap{width:104px;flex:none}
+.cdcell .inp{width:100%;height:32px;font-size:13px;padding:0 28px 0 8px}
+.cdcell .unit{right:9px;font-size:11px}
+.cdsel{width:220px;flex:none}
+.cdsecwrap{max-width:150px;flex:1;min-width:0}
+@media (max-width:640px){
+  /* 窄屏：名字独占一行，三个格子各占一列（标签在上、输入在下），
+     硬塞成"标签+输入"横排会把"起始"压成两行、数字挤没 */
+  .cdrow{gap:8px}
+  .cdrow .cdname{width:100%}
+  .cdcell{flex:1 1 0;min-width:0;flex-direction:column;align-items:stretch;
+    gap:3px;white-space:nowrap;font-size:11.5px}
+  .cdcell .numwrap{width:100%;flex:1 1 auto;min-width:0}
+  .cdcell .inp{height:34px;padding:0 23px 0 8px}
+  .cdcell .unit{right:7px;font-size:10.5px}
+  /* 数字框自带的上下箭头在这么窄的格子里会把数字挤掉 */
+  .cdcell .inp::-webkit-outer-spin-button,.cdcell .inp::-webkit-inner-spin-button{
+    -webkit-appearance:none;margin:0}
+  .cdcell .inp{-moz-appearance:textfield}
+  .cdsel{width:100%;flex:1 1 100%}
+  .cdsecwrap{max-width:none;flex:1 1 0}
+}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+
+/* 开关 */
+.sw{position:relative;display:inline-block;width:42px;height:24px;flex:none;cursor:pointer}
+.sw input{position:absolute;opacity:0;width:0;height:0}
+.sw i{position:absolute;inset:0;background:#d1d5db;border-radius:20px;transition:.18s}
+.sw i:after{content:"";position:absolute;left:3px;top:3px;width:18px;height:18px;border-radius:50%;
+  background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.2);transition:.18s}
+.sw input:checked + i{background:var(--brand)}
+.sw input:checked + i:after{transform:translateX(18px)}
+/* 键盘焦点可见：开关本身 opacity:0，Tab 走到上面没有任何提示等于盲改 */
+.sw input:focus + i{box-shadow:0 0 0 3px rgba(59,130,246,.4)}
+.swrow{display:flex;align-items:flex-start;gap:12px;padding:12px 0;border-bottom:1px solid var(--line2)}
+.swrow:last-child{border-bottom:0}
+.swrow .txt{flex:1}
+.swrow .txt b{display:block;font-size:13px;font-weight:600}
+.swrow .txt span{font-size:11.5px;color:var(--dim2)}
+
+/* 分段 */
+.seg{display:inline-flex;background:#f1f2f5;padding:3px;border-radius:9px;gap:2px}
+.seg button{border:0;background:none;padding:5px 12px;border-radius:7px;font-size:12.5px;color:var(--dim);cursor:pointer}
+.seg button.on{background:#fff;color:var(--txt);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+
+/* 统计 */
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}
+.stat{background:#fff;border:1px solid var(--line);border-radius:12px;padding:13px 16px}
+.stat b{display:block;font-size:23px;line-height:1.2;font-weight:650;letter-spacing:-.2px}
+.stat span{font-size:12px;color:var(--dim)}
+.stat .sub{font-size:11.5px;color:var(--dim2);margin-top:2px}
+
+/* 成员行 */
+.mem{display:flex;align-items:center;gap:10px;padding:9px 18px;border-bottom:1px solid var(--line2);flex-wrap:wrap}
+.mem:last-child{border-bottom:0}
+.mem:hover{background:#fafbfc}
+.mem .idx{width:20px;height:20px;border-radius:50%;background:#f3f4f6;color:var(--dim);
+  font-size:11px;display:flex;align-items:center;justify-content:center;flex:none}
+.mem .name{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;flex:1;min-width:180px;word-break:break-all}
+.mem .why{font-size:11.5px;color:var(--dim2);max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mem .ops{display:flex;gap:1px;opacity:.8;transition:.12s;flex-wrap:wrap;justify-content:flex-end}
+.mem:hover .ops{opacity:1}
+/* 逐个测试的结果列表 */
+.tlist{margin:8px 0 10px;border:1px solid var(--line);border-radius:9px;overflow:hidden}
+.trow{display:flex;align-items:center;gap:8px;padding:7px 12px;font-size:12.5px;
+  border-bottom:1px solid var(--line2);flex-wrap:wrap}
+.trow:last-child{border-bottom:0}
+.trow:nth-child(odd){background:#fafbfc}
+.trow .why{color:var(--dim2);font-size:11.5px;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;max-width:420px}
+.trow.tdim{color:var(--dim2);font-size:11.5px}
+
+/* 模型选择下拉：自绘的，datalist 在手机上几乎没法用，而且加入一个后
+   列表就"消失"了，得重新拉。这里自己画：点输入框展开，打字过滤，
+   加入后焦点回去列表自动还在 */
+.mwrap{position:relative;flex:1;min-width:170px;display:flex}
+.mwrap .inp{width:100%}
+.mdrop{position:absolute;top:calc(100% + 4px);left:0;right:0;z-index:60;background:#fff;
+  border:1px solid var(--line);border-radius:9px;box-shadow:0 10px 28px rgba(15,23,42,.14);
+  max-height:232px;overflow:auto}
+.mdrop .mhead{padding:6px 10px;font-size:11px;color:var(--dim2);
+  position:sticky;top:0;background:#fafbfc;border-bottom:1px solid var(--line2);z-index:1}
+.mdrop .mi{display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:6px 10px;font-size:12.5px;cursor:pointer}
+.mdrop .mi:hover,.mdrop .mi.on{background:var(--brand-soft)}
+.mdrop .mi.dup .mono{color:var(--dim2)}
+.mdrop .mh{padding:10px;font-size:12px;color:var(--dim2);display:flex;align-items:center;gap:8px}
+
+/* 操作按钮用词语而不是单字："速/顶/停"这种让人猜的按钮不如多占几个字 */
+.mem .ops .btn.op{height:28px;padding:0 9px;font-size:12px;background:#f3f4f6;border-radius:7px;
+  color:#4b5563;border-color:transparent}
+.mem .ops .btn.op:hover{background:#e5e7eb;color:#111827;border-color:transparent}
+.mem .ops .btn.op:disabled{opacity:.4;background:transparent}
+.mem .ops .btn.op.pinon{background:var(--brand-soft);color:var(--brand)}
+/* 置顶中的「取消置顶」染成品牌色：这是"正在生效"的状态，不该跟旁边灰按钮混在一起 */
+
+/* 停用的成员：变灰、位置留着。删掉再想加回来还得重新填模型名，停用一下更省事 */
+.mem.off{background:#f7f7f9}
+.mem.off .name{color:#6b7280}   /* 之前是 #9ca3af，对比度只有 2.4:1，灰得看不清 */
+.mem.off .idx{opacity:.5}
+.card.flash{box-shadow:0 0 0 3px rgba(220,38,38,.35);transition:box-shadow .2s}
+.note.pin{background:var(--brand-soft);color:#3730a3;border-color:var(--brand-line)}
+.note.pin a{color:#3730a3;font-weight:600;text-decoration:underline}
+
+/* 空状态 */
+.empty{padding:30px 18px;text-align:center;color:var(--dim2);font-size:13px}
+
+/* 提示条 */
+.note{display:flex;gap:9px;padding:10px 12px;border-radius:9px;font-size:12.5px;line-height:1.55;
+  background:#f8f9fb;color:#4b5563;border:1px solid var(--line2)}
+.note.warn{background:var(--warn-soft);color:#8a4b06;border-color:#f3dfbc}
+.note.bad{background:var(--bad-soft);color:#9b1c1c;border-color:#f3cdcd}
+.note b{font-weight:600}
+.note span{word-break:break-word}
+
+/* 参数行 */
+.prow{display:grid;grid-template-columns:1fr 170px;gap:16px;align-items:start;
+  padding:14px 0;border-bottom:1px solid var(--line2)}
+.prow:last-child{border-bottom:0}
+.prow .t b{display:block;font-size:13px;font-weight:600}
+.prow .t span{font-size:11.5px;color:var(--dim2);display:block;margin-top:2px;line-height:1.5}
+
+/* 表格 */
+table{width:100%;border-collapse:collapse}
+.tw{overflow-x:auto;-webkit-overflow-scrolling:touch}
+th{text-align:left;font-size:11.5px;color:var(--dim);font-weight:600;padding:7px 12px;
+  background:#fafbfc;border-bottom:1px solid var(--line2);white-space:nowrap}
+td{padding:8px 12px;border-bottom:1px solid var(--line2);font-size:13px;vertical-align:middle}
+tr:last-child td{border-bottom:0}
+
+/* 保存条 */
+.savebar{position:fixed;left:0;right:0;bottom:0;z-index:50;display:none;align-items:center;gap:12px;
+  padding:12px 26px;background:#1f2937;color:#fff;box-shadow:0 -6px 20px rgba(15,23,42,.18)}
+.savebar.on{display:flex}
+.savebar.on ~ #toasts{bottom:104px}
+.savebar b{font-size:13px;font-weight:600}
+.savebar .dotwarn{width:8px;height:8px;border-radius:50%;background:#fbbf24;flex:none}
+.savebar .btn.ghost{color:#d1d5db}
+.savebar .btn.ghost:hover{background:#374151;color:#fff}
+
+/* 弹层 */
+.mask{position:fixed;inset:0;z-index:80;background:rgba(17,24,39,.45);display:none;
+  align-items:center;justify-content:center;padding:20px}
+.mask.on{display:flex}
+.dialog{background:#fff;border-radius:14px;width:420px;max-width:100%;
+  box-shadow:0 24px 60px rgba(0,0,0,.25);overflow:hidden;animation:pop .14s ease-out}
+@keyframes pop{from{transform:scale(.97);opacity:0}to{transform:scale(1);opacity:1}}
+.dialog .dh{padding:16px 20px 6px;font-size:15px;font-weight:650}
+.dhint{display:none;color:#b91c1c;font-size:12px;margin-top:7px;line-height:1.5}
+.dialog .db{padding:6px 20px 16px}
+.dialog .df{padding:12px 20px;background:#fafbfc;border-top:1px solid var(--line2);
+  display:flex;justify-content:flex-end;gap:8px}
+
+/* toast */
+#toasts{position:fixed;right:22px;bottom:84px;z-index:90;display:flex;flex-direction:column;gap:8px;align-items:flex-end}
+.toast{background:#1f2937;color:#fff;padding:9px 14px;border-radius:9px;font-size:12.5px;
+  max-width:420px;box-shadow:0 8px 24px rgba(0,0,0,.2);animation:pop .16s ease-out;line-height:1.5;
+  overflow-wrap:anywhere}
+.toast.ok{background:#166534}
+.toast.bad{background:#991b1b}
+.toast.warn{background:#92400e}
+.toast .tact{margin-left:10px;background:#fff;color:#111827;border:0;border-radius:6px;
+  padding:3px 9px;font-size:12px;font-weight:600;cursor:pointer}
+.toast .tact:hover{background:#e5e7eb}
+
+/* 错误面板 */
+.errbox{background:var(--bad-soft);border:1px solid #f3cdcd;color:#9b1c1c;border-radius:11px;
+  padding:12px 16px;margin-bottom:14px;font-size:12.5px}
+/* 错误详情：等宽、可滚动、点一下全选——复制给 AI 诊断用 */
+.dlgpre{background:#f8fafc;border:1px solid var(--line);border-radius:9px;padding:10px 12px;
+  max-height:300px;overflow:auto;font-family:ui-monospace,Consolas,monospace;font-size:12px;
+  line-height:1.55;white-space:pre-wrap;word-break:break-all;margin:0 0 4px;color:#111827;
+  user-select:all;cursor:text}
+.errbox b{display:block;margin-bottom:4px;font-size:13px}
+.errbox ul{margin:0;padding-left:18px}
+.errbox li{margin:2px 0}
+
+@media(max-width:860px){
+  .hs{display:none}
+  .tw table{min-width:500px}
+  .tw{position:relative}
+  .tw:after{content:"";position:absolute;top:0;right:0;bottom:0;width:22px;
+    background:linear-gradient(to right,rgba(255,255,255,0),#fff);pointer-events:none}
+  .mem .why{display:none}
+  .app{flex-direction:column}
+  .side{width:auto;height:auto;position:sticky;top:0;z-index:30;border-right:0;border-bottom:1px solid var(--line);
+    padding:10px 12px;flex-direction:row;align-items:center;gap:10px;overflow-x:auto}
+  .brand{padding:0 8px 0 0;flex:none}
+  .brand small{display:none}
+  .nav{flex-direction:row;gap:4px}
+  .nav button{white-space:nowrap;padding:6px 10px}
+  .nav .ico{display:none}
+  .sidefoot{display:none}
+  .wrap{padding:16px 14px 130px}
+  .topbar{padding:12px 14px}
+  .stats{grid-template-columns:1fr 1fr}
+  .grid2,.grid3{grid-template-columns:1fr}
+  .prow{grid-template-columns:1fr;gap:8px}
+  .savebar{padding:10px 14px;gap:8px}
+  .savebar b{font-size:12px}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <div class="mark">R</div>
+      <div><b>路由组</b><small>坏了自动换下一个</small></div>
+    </div>
+    <nav class="nav" id="nav">
+      <button data-act="tab" data-tab="overview" class="on"><span class="ico">◱</span>概览</button>
+      <button data-act="tab" data-tab="chains"><span class="ico">⇄</span>路由组</button>
+      <button data-act="tab" data-tab="providers"><span class="ico">☁</span>供应商</button>
+      <button data-act="tab" data-tab="aliases"><span class="ico">⌁</span>别名与默认</button>
+      <button data-act="tab" data-tab="settings"><span class="ico">⚙</span>运行参数</button>
+      <button data-act="tab" data-tab="data"><span class="ico">⇩</span>数据与备份</button>
+    </nav>
+    <div class="sidefoot"><span class="dot" id="livedot"></span><span id="sideaddr">127.0.0.1</span></div>
+  </aside>
+  <main class="main">
+    <div class="topbar">
+      <div>
+        <h1 id="ttl">概览</h1>
+        <p id="sub">正在加载…</p>
+      </div>
+      <div class="grow"></div>
+      <span id="livetime" class="dim2" style="font-size:11.5px"></span>
+      <span class="tag plain" id="uptimeTag" style="display:none" title=""></span>
+      <button class="btn ghost sm" id="errbtn" data-act="show-err" style="display:none;color:#9b1c1c;border-color:#f3cdcd" title="最近一次报错的完整信息，可以全文复制给别的 AI 诊断">上次错误</button>
+    </div>
+    <div class="wrap" id="view"></div>
+  </main>
+</div>
+
+<div class="savebar" id="savebar">
+  <span class="dotwarn"></span><b>有未保存的改动</b>
+  <span class="grow"></span>
+  <button class="btn ghost" data-act="discard">放弃</button>
+  <button class="btn primary" data-act="save">保存并生效</button>
+</div>
+
+<div class="mask" id="mask"></div>
+<div id="toasts" aria-live="polite"></div>
+
+<script>
+"use strict";
+var S = {tab:"overview", cfg:null, state:null, dirty:false, errors:[], models:{}, lastTest:{},
+         lastProv:{}, busy:false, savedAt:0, lastErr:null};
+
+function $(s){ return document.querySelector(s); }
+function esc(s){
+  return String(s==null?"":s).replace(/[&<>"']/g, function(c){
+    return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];
+  });
+}
+function P(){ return 'data-path="' + esc(JSON.stringify([].slice.call(arguments))) + '"'; }
+function clone(o){ return JSON.parse(JSON.stringify(o)); }
+function num(v,d){ var n=Number(v); return isFinite(n)?n:d; }
+function dur(s){
+  s=Math.max(0,Math.floor(s||0));
+  if(s<60) return s+" 秒";
+  if(s<3600) return Math.floor(s/60)+" 分钟";
+  var h=Math.floor(s/3600), m=Math.floor((s%3600)/60);
+  return h+" 小时"+(m?" "+m+" 分":"");
+}
+function toast(msg, kind, action, ms, full){
+  var box=$("#toasts");
+  while(box.children.length>=3) box.firstChild.remove();
+  // 报错都记下来：吐司几秒就没了，之后还能从顶栏「上次错误」翻出全文复制
+  if(kind==="bad"){
+    S.lastErr={text:String(msg), full:String(full||msg), at:Date.now()};
+    renderErrBtn();
+  }
+  var el=document.createElement("div");
+  el.className="toast "+(kind||"");
+  var t=document.createElement("span"); t.textContent=msg; el.appendChild(t);
+  if(kind==="bad" && full && String(full)!==String(msg)){
+    var db=document.createElement("button");
+    db.className="tact"; db.textContent="详情";
+    db.title="看完整错误信息，可以全文复制";
+    db.onclick=function(){ el.remove(); showErrBox(); };
+    el.appendChild(db);
+  }
+  if(action){
+    var btn=document.createElement("button");
+    btn.className="tact"; btn.textContent=action.label;
+    btn.onclick=function(){ action.fn(); el.remove(); };
+    el.appendChild(btn);
+  }
+  box.appendChild(el);
+  setTimeout(function(){ el.style.transition="opacity .25s"; el.style.opacity="0";
+    setTimeout(function(){ el.remove(); },260); },
+    ms || (kind==="bad" ? 8000 : (action ? 8000 : 3600)));
+}
+
+/* 报错详情弹窗：全文展示 + 一键复制，方便把错误原样贴给别的 AI 帮忙诊断 */
+function showErrBox(){
+  var e=S.lastErr;
+  if(!e) return;
+  S.lastErrSeen=Date.now(); renderErrBtn();   // 看过了，「新错误」的提示就撤掉
+  dialog({
+    title:"最近一次错误（"+new Date(e.at).toLocaleTimeString()+"）",
+    pre:e.full, ok:"关闭", extra:"知道了，清除"
+  }).then(function(v){
+    if(v==="extra"){ S.lastErr=null; renderErrBtn(); }
+  });
+}
+function renderErrBtn(){
+  var el=$("#errbtn");
+  if(!el) return;
+  el.style.display = S.lastErr ? "" : "none";
+  // 刚发生的错误标成「新错误」高亮，跟一小时前的旧账区分开
+  var fresh = S.lastErr && S.lastErr.at > (S.lastErrSeen||0);
+  el.textContent = fresh ? "新错误" : "上次错误";
+  el.style.background = fresh ? "#fee2e2" : "";
+  el.style.fontWeight = fresh ? "700" : "";
+}
+
+function clearToasts(kind){
+  var box=$("#toasts"); if(!box) return;
+  [].slice.call(box.children).forEach(function(el){
+    if(!kind || el.classList.contains(kind)) el.remove();
+  });
+}
+
+/* ---------------- 弹层 ---------------- */
+function dialog(opts){
+  return new Promise(function(resolve){
+    var m=$("#mask");
+    var back=document.activeElement;      // Esc/确定之后把焦点还给点开它的那个按钮
+    m.innerHTML =
+      '<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlgttl">'+
+        '<div class="dh" id="dlgttl">'+esc(opts.title)+'</div>'+
+        '<div class="db">'+
+          (opts.text?'<div style="font-size:13px;color:#4b5563;line-height:1.6;margin-bottom:12px">'+esc(opts.text)+'</div>':'')+
+          (opts.pre?'<pre class="dlgpre">'+esc(opts.pre)+'</pre>':'')+
+          (opts.input!==undefined?'<input class="inp" id="dlginput" inputmode="numeric" aria-label="'+esc(opts.title)+'" value="'+esc(opts.input||"")+'" placeholder="'+esc(opts.placeholder||"")+'">':'')+
+          '<div id="dlgerr" class="dhint"></div>'+
+        '</div>'+
+        '<div class="df">'+
+          '<button class="btn ghost" data-dlg="0">取消</button>'+
+          (opts.pre?'<button class="btn" data-act="copy" data-text="'+esc(opts.pre)+'" title="把完整错误原文复制到剪贴板">复制全文</button>':'')+
+          (opts.extra?'<button class="btn" data-dlg="2">'+esc(opts.extra)+'</button>':'')+
+          '<button class="btn '+(opts.danger?"danger":"primary")+'" data-dlg="1">'+esc(opts.ok||"确定")+'</button>'+
+        '</div>'+
+      '</div>';
+    m.classList.add("on");
+    var opened=Date.now();
+    var inp=$("#dlginput"), err=$("#dlgerr");
+    if(inp){ inp.focus(); inp.select(); }
+    else{ var fb=m.querySelector(".df .btn.primary,.df .btn");
+          if(fb && fb.focus) fb.focus(); }   // 没输入框就把焦点放进弹窗，Tab 才圈得住
+    function bad(msg){
+      if(err){ err.textContent=msg; err.style.display="block"; }
+      if(inp){ inp.classList.add("bad"); inp.focus(); }
+      return false;
+    }
+    function tryOk(){
+      var val = inp ? inp.value.trim() : true;
+      if(opts.validate){
+        var msg=opts.validate(val);
+        if(msg) return bad(msg);
+      }
+      close(val);
+    }
+    function close(val){
+      m.classList.remove("on"); m.innerHTML="";
+      document.removeEventListener("keydown", key);
+      if(back && back.focus) { try{ back.focus(); }catch(_){} }
+      resolve(val);
+    }
+    function key(ev){
+      if(ev.key==="Escape"){ ev.preventDefault(); close(null); return; }
+      if(ev.key==="Enter" && ev.target.tagName==="INPUT"){ ev.preventDefault(); tryOk(); return; }
+      // 焦点锁在弹窗里：以前 Tab 能跑到背景上，把页签都切走，弹窗还挂着
+      if(ev.key==="Tab"){
+        var f=[].slice.call(m.querySelectorAll("button, input")).filter(function(x){
+          return !x.disabled && x.offsetParent!==null;
+        });
+        if(!f.length) return;
+        var i=f.indexOf(document.activeElement);
+        ev.preventDefault();
+        var n = ev.shiftKey ? (i<=0 ? f.length-1 : i-1) : (i===f.length-1 || i<0 ? 0 : i+1);
+        f[n].focus();
+      }
+    }
+    document.addEventListener("keydown", key);
+    m.onclick=function(ev){
+      var b=ev.target.closest("[data-dlg]");
+      if(b){
+        var k=b.dataset.dlg;
+        if(k==="1"){ tryOk(); return; }
+        close(k==="2" ? "extra" : null);
+        return;
+      }
+      // 双击"顶"时第二下正好落在刚出现的遮罩上，会把弹窗直接关掉。
+      // 打开后的前 250ms 忽略遮罩点击。
+      if(ev.target===m && Date.now()-opened>250){ close(null); }
+    };
+    if(inp){ inp.addEventListener("input", function(){ inp.classList.remove("bad"); if(err) err.style.display="none"; }); }
+  });
+}
+function ask(title, text, value, placeholder){
+  return dialog({title:title, text:text, input:value===undefined?"":value, placeholder:placeholder});
+}
+function confirmBox(title, text, ok, danger){
+  return dialog({title:title, text:text, ok:ok||"确定", danger:danger});
+}
+
+/* ---------------- 数据读写 ---------------- */
+function getPath(obj, path){
+  var o=obj;
+  for(var i=0;i<path.length;i++){ if(o==null) return undefined; o=o[path[i]]; }
+  return o;
+}
+function setPath(obj, path, val){
+  var o=obj;
+  for(var i=0;i<path.length-1;i++){
+    if(o[path[i]]==null || typeof o[path[i]]!=="object") o[path[i]]={};
+    o=o[path[i]];
+  }
+  o[path[path.length-1]]=val;
+}
+/* 停用是"按组"的：同一个成员在 A 组停了，B 组还可以用。 */
+function offOf(g){
+  var d=(S.cfg&&S.cfg.disabled)||{};
+  if(Array.isArray(d)) return d;          // 兼容老页面缓存的全局数组
+  return d[g]||[];
+}
+/* 只更新置顶相关的那几小块，不动整页 —— 免得打断正在填的输入框。
+   （以前路由组页整页只在进入时渲染一次，置顶到期后一直显示"剩 59 秒"。） */
+function refreshPins(){
+  var pins=(S.state&&S.state.pins)||{};
+  [].forEach.call(document.querySelectorAll("[data-pinrow]"), function(row){
+    var g=row.dataset.group, m=row.dataset.member;
+    var p=(pins[g]&&pins[g].member===m)?pins[g]:null;
+    var tag=row.querySelector(".ptag");
+    if(tag){
+      if(p){
+        tag.style.display="";
+        tag.textContent="置顶 · 剩 "+dur(p.left)+(p.active===false?"（未生效）":"");
+        tag.title=p.active===false?(p.why||"已失效"):"只影响新的请求，不动配置里的顺序";
+      }else{
+        tag.style.display="none"; tag.textContent="";
+      }
+    }
+    var btn=row.querySelector(".pbtn");
+    if(btn && !btn.disabled){
+      btn.textContent=p?"取消置顶":"置顶";
+      btn.classList.toggle("pinon", !!p);
+      btn.setAttribute("aria-label",(p?"取消置顶 ":"置顶 ")+m);
+      btn.title=p?"取消置顶：恢复配置里原来的顺序"
+                 :"临时置顶：接下来的一段时间，新请求都会先试它，到点自动恢复。只影响请求顺序，不改配置";
+    }
+  });
+}
+function touch(){
+  if(!S.dirty){ S.dirty=true; $("#savebar").classList.add("on"); }
+  syncTestButtons();
+}
+function cleanDirty(){
+  S.dirty=false; $("#savebar").classList.remove("on");
+}
+
+function loadState(){
+  return fetch("/_state",{cache:"no-store"}).then(function(r){ return r.json(); })
+    .then(function(d){ if(d&&d.ok){ S.state=d; $("#sideaddr").textContent="127.0.0.1:"+d.port; } })
+    .catch(function(){ $("#livedot").style.background="#ef4444"; });
+}
+function loadCfg(){
+  return fetch("/_config",{cache:"no-store"}).then(function(r){ return r.json(); })
+    .then(function(d){
+      if(!d||!d.ok) throw new Error("读不到配置");
+      var c=d.config;
+      c.listen_key="";
+      if(!c.disabled || typeof c.disabled!=="object" || Array.isArray(c.disabled)) c.disabled={};
+      Object.keys(c.providers).forEach(function(n){ c.providers[n].key=""; c.providers[n].key_clear=false; });
+      S.cfg=c; S.meta=d; cleanDirty(); S.errors=[];
+    });
+}
+
+/* ---------------- 渲染入口 ---------------- */
+var TITLES={overview:["概览","各组的健康状态和最近调用"],chains:["路由组","一个组就是一条「排队等着试」的模型链"],
+  providers:["供应商","接口地址和密钥"],aliases:["别名与默认","让客户端用熟悉的名字调你的组"],
+  settings:["运行参数","超时、并发、隐私开关"],data:["数据与备份","配置文件、回退、导出"]};
+
+function render(){
+  if(!S.cfg) return;
+  var y=window.scrollY;
+  var t=TITLES[S.tab]||TITLES.overview;
+  $("#ttl").textContent=t[0];
+  $("#sub").textContent=t[1];
+  [].forEach.call(document.querySelectorAll("#nav button"),function(b){
+    b.classList.toggle("on", b.dataset.tab===S.tab);
+  });
+  if(window.innerWidth<=860){
+    var cur=document.querySelector("#nav button.on");
+    if(cur && cur.scrollIntoView) cur.scrollIntoView({inline:"center",block:"nearest"});
+  }
+  var html="";
+  if(S.errors.length){
+    html+='<div class="errbox"><b>还有 '+S.errors.length+' 处要改：</b><ul>';
+    S.errors.forEach(function(e){
+      html+='<li>'+esc(e.msg)+' <a href="#" data-act="goto" data-tab="'+esc(e.tab||"settings")+'"'+
+        (e.path?' data-path="'+esc(JSON.stringify(e.path))+'"':'')+
+        (e.grp?' data-grp="'+esc(e.grp)+'"':'')+
+        ' style="color:#9b1c1c;font-weight:600">去改</a></li>';
+    });
+    html+='</ul></div>';
+  }
+  if(S.tab==="overview") html+=viewOverview();
+  else if(S.tab==="chains") html+=viewChains();
+  else if(S.tab==="providers") html+=viewProviders();
+  else if(S.tab==="aliases") html+=viewAliases();
+  else if(S.tab==="settings") html+=viewSettings();
+  else html+=viewData();
+  $("#view").innerHTML=html;
+  syncTestButtons();
+  window.scrollTo(0,y);
+}
+
+/* ---------------- 概览 ---------------- */
+function ago(ts){
+  var s=Math.max(0, Math.floor(Date.now()/1000-ts));
+  if(s<60) return "刚刚";
+  if(s<3600) return Math.floor(s/60)+" 分钟前";
+  if(s<86400) return Math.floor(s/3600)+" 小时前";
+  return Math.floor(s/86400)+" 天前";
+}
+function healthTag(m){
+  if(m.left>0){
+    var thaw=new Date(Date.now()+m.left*1000);
+    var hh=("0"+thaw.getHours()).slice(-2)+":"+("0"+thaw.getMinutes()).slice(-2);
+    // 和下面的每秒倒计时用同一套格式（X 分 Y 秒），不然初次渲染是「3 分钟」，
+    // 一秒后突然变成「2 分 59 秒」，格式跳一下
+    var txt = m.left>=60 ? "冷却 "+Math.floor(m.left/60)+" 分 "+(m.left%60)+" 秒" : "冷却 "+m.left+" 秒";
+    return '<span class="tag bad" data-coolleft="'+m.left+'" title="'+esc(m.last||"")+
+           '；预计 '+hh+' 自动解冻（手动点「测试」测通了会提前解除）">'+txt+'</span>';
+  }
+  if(m.fails>0) return '<span class="tag warn" title="'+esc(m.last||"")+'">待探测</span>';
+  // 一次都没跑过就标"正常"，等于骗人：用户会以为已经验证过了。
+  if(!m.ok_at) return '<span class="tag plain" title="还没真正请求过这个模型">未测试</span>';
+  return '<span class="tag ok" title="上次成功：'+ago(m.ok_at)+'">可用</span>';
+}
+function viewOverview(){
+  var st=S.state;
+  if(!st) return '<div class="card"><div class="empty">正在读取状态…</div></div>';
+  var s=st.stats, rate=(s.ok+s.fail)?Math.round(s.ok*100/(s.ok+s.fail)):0;
+  var h='<div class="stats">'+
+    '<div class="stat"><b>'+s.chains+'</b><span>路由组</span><div class="sub">'+s.members+' 个成员'+
+      (s.disabled?' · '+s.disabled+' 个停用':'')+'</div></div>'+
+    '<div class="stat"><b>'+s.cooling+'</b><span>冷却中</span><div class="sub">'+(s.untested?s.untested+" 个还没测过":"都跑过了")+'</div></div>'+
+    '<div class="stat"><b>'+s.ok+'</b><span>成功</span><div class="sub">本次启动以来</div></div>'+
+    '<div class="stat"><b>'+(s.ok+s.fail?rate+"%":"—")+'</b><span>成功率</span><div class="sub">'+(s.ok+s.fail?"失败 "+s.fail+" 次":"还没有请求")+'</div></div>'+
+  '</div>';
+
+  if(!st.groups.length){
+    h+='<div class="card"><div class="empty">还没有路由组。去「路由组」新建一个，或者先看看下面三步。<br><br>'+
+       '<button class="btn primary" data-act="tab" data-tab="chains">新建路由组</button></div></div>';
+  }
+
+  // 临时置顶：不写进配置，也不改顺序，只是"接下来这段时间先试它"。
+  // 不显眼地摆出来，人会忘了自己置顶过，然后奇怪为什么老是这一家。
+  var pn=st.pins||{};
+  Object.keys(pn).forEach(function(g){
+    var dead=pn[g].active===false;
+    var tail=dead
+      ? (' 已经不起作用了（'+esc(pn[g].why||"成员不可用")+'），还剩 '+dur(pn[g].left)+'，到点自动消失。')
+      : ('，还剩 '+dur(pn[g].left)+'，到点自动恢复。');
+    h+='<div class="note '+(dead?"warn":"pin")+'" style="margin-bottom:14px"><span>组「'+esc(g)+'」临时置顶 <code>'+esc(pn[g].member)+'</code>'+
+       tail+'<a href="#" data-act="unpin" data-group="'+esc(g)+'">现在取消</a></span></div>';
+  });
+
+  st.groups.forEach(function(g){
+    var rows=g.members.map(function(m,i){
+      return '<div class="mem'+(m.disabled?" off":"")+'"><span class="idx">'+(i+1)+'</span>'+
+        '<span class="name">'+esc(m.id)+'</span>'+
+        (m.disabled
+          ? '<span class="tag plain" title="保存后不再参与这个组，但没被删掉">已停用</span>'
+          : healthTag(m)+ (m.last&&m.last!=="正常"?'<span class="why" title="'+esc(m.last)+'">'+esc(m.last)+'</span>':''))+
+        spdHtml(m.id)+
+        '</div>';
+    }).join("");
+    h+='<div class="card">'+
+      '<div class="card-h"><b class="mid" title="'+esc(g.name)+'">'+esc(g.name)+'</b>'+
+        '<span class="grow"></span>'+
+        '<button class="btn ghost sm" data-act="copy" data-text="'+esc(g.name)+'"'+
+          ' title="客户端里 model 填这个（就是组名，不加前缀）">复制模型名</button>'+
+        '<button class="btn sm" data-act="test" data-group="'+esc(g.name)+'">测一下</button>'+
+      '</div>'+
+      '<div class="card-b tight">'+(rows||'<div class="empty">这个组是空的</div>')+'</div>'+
+      '<div class="tres" data-tres="'+esc(g.name)+'" style="padding:0 18px">'+testBox(g.name)+'</div>'+
+    '</div>';
+  });
+
+  h+='<div class="card"><div class="card-h"><b>最近调用</b><span class="grow"></span>'+
+     '<span class="dim2" style="font-size:11.5px">最多显示 40 条</span></div>'+
+     '<div class="tw"><table><tr><th>时间</th><th>组</th><th class="hs">问的什么</th><th>最终用的模型</th><th>结果</th><th>耗时</th></tr>';
+  if(!st.logs.length) h+='<tr><td colspan="6" class="dim" style="padding:16px 12px">还没有调用</td></tr>';
+  st.logs.forEach(function(x){
+    h+='<tr><td class="dim2" style="white-space:nowrap">'+esc(x.time)+'</td><td>'+esc(x.group)+'</td>'+
+       '<td class="dim hs">'+esc(x.ask||"—")+'</td><td class="mono">'+esc(x.member||"—")+'</td>'+
+       '<td><span class="tag '+(x.result==="成功"?"ok":"bad")+'">'+esc(x.result)+'</span></td>'+
+       '<td class="dim2">'+x.ms+'ms</td></tr>';
+  });
+  h+='</table></div></div>';
+
+  h+='<div class="card"><div class="card-h"><b>怎么接进客户端</b></div><div class="card-b">'+
+     '<div class="field"><label>接口地址（OpenAI 兼容）</label>'+
+       '<div style="display:flex;gap:8px"><input class="inp mono" readonly value="http://127.0.0.1:'+st.port+'/v1">'+
+       '<button class="btn" data-act="copy" data-text="http://127.0.0.1:'+st.port+'/v1">复制</button></div>'+
+       '<div class="hint">模型名填 <code>'+esc(S.cfg.default_chain||(S.cfg.chains&&Object.keys(S.cfg.chains)[0])||"组名")+'</code>，就是组名本身，不加前缀；也可以用你在「别名」里起的名字。</div></div>'+
+     '<div class="field"><label>接口口令（api_key）</label>'+
+       '<div style="display:flex;gap:8px">'+
+       '<input class="inp mono" id="lkshow" readonly type="text" value="'+esc(S.cfg.listen_key_mask||"")+'" data-mask="'+(S.cfg.listen_key_set?"1":"")+'" data-maskv="'+esc(S.cfg.listen_key_mask||"")+'" '+
+         'placeholder="'+(S.cfg.listen_key_set?"":"没设口令，客户端 api_key 随便填")+'">'+
+       (S.cfg.listen_key_set?'<button class="btn" data-act="eye" data-name="_listen" title="点一下显示完整口令明文，再点藏回掩码">显示</button>'+
+         '<button class="btn" data-act="copy-key" title="把完整口令复制到剪贴板，粘贴到客户端的 api_key 里">复制</button>'
+        :'<button class="btn" data-act="goto" data-tab="settings" title="去「运行参数」里设一个口令">去设置</button>')+
+       '</div>'+
+       '<div class="hint">客户端请求头带 <code>Authorization: Bearer 口令</code>。口令在「运行参数」里改。'+
+         (S.cfg.listen_key_auto?'<b style="color:#b45309">这串口令是程序首次启动时自动生成的</b>——怕你不知道它从哪来的。'
+           +'<br>':'')+
+         (S.cfg.listen_key_set?"":"留空＝不校验，局域网里谁都能调；要校验就设一个，首次启动没设的话程序会自动生成随机的。")+'</div></div>'+
+     '</div></div>';
+  return h;
+}
+
+/* ---------------- 路由组 ---------------- */
+function viewChains(){
+  var c=S.cfg, names=Object.keys(c.chains);
+  var hmap={};
+  if(S.state) S.state.groups.forEach(function(g){
+    g.members.forEach(function(mm){ hmap[mm.id]=mm; });
+  });
+  var h='<div class="note" style="margin-bottom:14px">'+
+    '<span style="display:block">按顺序从上往下试：第一个能用就直接返回，坏了才看下一个，所以把最稳的放最上面。<br>'+
+    '「<b>停用</b>」把成员摘出去但不删配置（点保存后生效）；「<b>置顶</b>」让接下来一段时间先试它（不用保存，到期自动恢复）。<br>'+
+    '两者都只影响<b>之后发起的请求</b>：正在出字的流不会被掐断，别的会话也不会被牵连。<br>'+
+    '客户端里的模型名就填<b>组名本身</b>，不用加 <code>combo:</code> 前缀（老写法还认，只是页面上不再显示）。</span></div>';
+  if(!names.length){
+    h+='<div class="card"><div class="empty">还没有路由组<br><br><button class="btn primary" data-act="add-chain">新建一个</button></div></div>';
+  }
+  names.forEach(function(g){
+    var off=offOf(g);
+    var pins=(S.state&&S.state.pins)||{};
+    var rows=c.chains[g].map(function(m,i){
+      var p=m.split("/")[0], av=Object.keys(c.providers);
+      var bad=!c.providers[p];
+      var isOff=off.indexOf(m)>=0;
+      // 已停用的成员本来就不会被试到，给它挂"置顶"标签只会让人误会
+      var pn=(!isOff && pins[g]&&pins[g].member===m)?pins[g]:null;
+      var pinTxt=pn?("置顶 · 剩 "+dur(pn.left)+(pn.active===false?"（未生效）":"")):"";
+      return '<div class="mem'+(isOff?" off":"")+'" data-pinrow="1" data-group="'+esc(g)+'" data-member="'+esc(m)+'">'+
+        '<span class="idx">'+(i+1)+'</span>'+
+        '<span class="name">'+esc(m)+(bad?' <span class="tag bad">供应商不存在</span>':'')+'</span>'+
+        '<span class="tag brand ptag" title="只影响新的请求，不动配置里的顺序"'+(pn?'':' style="display:none"')+'>'+esc(pinTxt)+'</span>'+
+        (isOff?'<span class="tag plain" title="保存后不再参与这个组">已停用</span>'
+              :(hmap[m]?healthTag(hmap[m]):''))+
+        spdHtml(m)+
+        '<span class="ops">'+
+          '<button class="btn op" title="单独测这一个：发一个最小请求看通不通（停用的也能测，冷却中的也能测；测通了冷却直接解除）" data-act="test-one" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测试 '+esc(m)+'">测试</button>'+
+          '<button class="btn op" '+(isOff?'disabled data-offdis="1" title="已停用的成员不参与请求，测了也不会被试到。先点「启用」再测"':'title="测速：发一个只要 '+esc(String(c.speed_max_tokens||32))+
+            ' token 的小请求，量「整轮耗时 ÷ 输出 token」。等首字的时间也算在里面，所以这是你实际感受到的快慢"')+' data-act="speed" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测速 '+esc(m)+'">测速</button>'+
+          '<button class="btn op pbtn'+(pn?" pinon":"")+'" '+(isOff?'disabled title="这个成员已停用，置顶也不会被试到。先点「启用」再置顶"':('title="'+(pn?"取消置顶：恢复配置里原来的顺序":"临时置顶：接下来的一段时间，新请求都会先试它，到点自动恢复。只影响请求顺序，不改配置")+'"'))+' data-act="pin" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(pn?"取消置顶 ":"临时置顶 ")+esc(m)+'">'+(pn?"取消置顶":"置顶")+'</button>'+
+          '<button class="btn op" title="'+(isOff?"重新启用：保存后它会重新参与这个组":"停用：留在组里但不参与请求，保存后生效。想删干净请点右边的「删除」")+'" data-act="toggle-off" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(isOff?"启用 ":"停用 ")+esc(m)+'">'+(isOff?"启用":"停用")+'</button>'+
+          '<button class="btn op" title="上移：排得更靠前，请求失败时会更先试到它" data-act="move" data-group="'+esc(g)+'" data-i="'+i+'" data-d="-1" aria-label="上移 '+esc(m)+'"'+(i===0?" disabled":"")+'>上移</button>'+
+          '<button class="btn op" title="下移：往后挪，前面的成员都挂了才会轮到它" data-act="move" data-group="'+esc(g)+'" data-i="'+i+'" data-d="1" aria-label="下移 '+esc(m)+'"'+(i===c.chains[g].length-1?" disabled":"")+'>下移</button>'+
+          '<button class="btn op" title="从这个组里删除 '+esc(m)+'（不会动供应商本身，别的组还在用它就没影响）" data-act="del-member" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="从组里删除 '+esc(m)+'">删除</button>'+
+        '</span></div>';
+    }).join("");
+    var lastP=S.lastProv[g]||"";
+    var opts=Object.keys(c.providers).map(function(p){
+      return '<option value="'+esc(p)+'"'+(p===lastP?" selected":"")+'>'+esc(p)+'</option>';
+    }).join("");
+    h+='<div class="card" data-grpcard="'+esc(g)+'">'+
+      '<div class="card-h"><b class="mid" title="'+esc(g)+'">'+esc(g)+'</b>'+
+        '<span class="grow"></span>'+
+        '<button class="btn ghost sm" data-act="copy" data-text="'+esc(g)+'">复制模型名</button>'+
+        '<button class="btn sm" data-act="test" data-group="'+esc(g)+'" title="按组里的顺序，把每个启用的成员都发一个最小请求，逐个给结果。冷却中的成员也会测，测通了冷却直接解除">测一下</button>'+
+        '<button class="btn ghost sm" data-act="speed-group" data-group="'+esc(g)+'" title="给这个组里每个启用的成员发一个极小的请求，各量一次 tok/s（只花一点点额度）">测速度</button>'+
+        '<button class="btn ghost sm" data-act="sort-speed" data-group="'+esc(g)+'" title="按已测出来的速度从快到慢重排（没测过的排最后；只改本组顺序，点保存才生效）">按速度排</button>'+
+        '<button class="btn ghost sm" data-act="rename-chain" data-group="'+esc(g)+'">改名</button>'+
+        '<button class="btn ghost sm" data-act="del-chain" data-group="'+esc(g)+'">删除</button>'+
+      '</div>'+
+      '<div class="card-b tight">'+(rows||'<div class="empty">空的，往下面加一个模型</div>')+'</div>'+
+      '<div style="padding:12px 18px;background:#fafbfc;border-top:1px solid var(--line2)">'+
+        (Object.keys(c.providers).length?'':'<div class="note warn" style="margin-bottom:10px"><span>还没添加供应商，没地方拿模型。<button class="btn sm" style="margin-left:8px" data-act="tab" data-tab="providers">去添加供应商</button></span></div>')+
+        '<div class="flexrow" style="flex-wrap:wrap" data-addrow="'+esc(g)+'">'+
+          '<select class="inp" style="width:130px;flex:none">'+opts+'</select>'+
+          '<div class="mwrap">'+
+            '<input class="inp mono" data-minput="'+esc(g)+'" autocomplete="off" placeholder="点开下拉挑模型，或直接打字搜索">'+
+            '<div class="mdrop" data-mdrop="'+esc(g)+'" hidden></div>'+
+          '</div>'+
+          '<button class="btn" data-act="pull-for" data-group="'+esc(g)+'">拉模型列表</button>'+
+          '<button class="btn primary" data-act="add-member" data-group="'+esc(g)+'">加入</button>'+
+        '</div>'+
+        '<div class="hint" style="margin-top:7px">点输入框会列出这个供应商的模型，打字即过滤；加入之后列表还在，接着挑下一个就行。</div>'+
+      '</div>'+
+      '<div class="tres" data-tres="'+esc(g)+'" style="padding:0 18px">'+testBox(g)+'</div>'+
+    '</div>';
+  });
+  h+='<button class="btn" data-act="add-chain">＋ 新建路由组</button>';
+  return h;
+}
+
+/* ---------------- 供应商 ---------------- */
+function viewProviders(){
+  var c=S.cfg, names=Object.keys(c.providers);
+  var h='<div class="note" style="margin-bottom:14px"><span>'+
+    '密钥存在本机 config.json 里，页面只显示「已设置」，不会回显明文，截图发出去也不会漏。</span></div>';
+  if(!names.length) h+='<div class="card"><div class="empty">还没有供应商<br><br><button class="btn primary" data-act="add-provider">添加一个</button></div></div>';
+  names.forEach(function(n){
+    var p=c.providers[n];
+    var refs=Object.keys(c.chains).filter(function(g){ return c.chains[g].some(function(m){ return m.split("/")[0]===n; }); });
+    h+='<div class="card">'+
+      '<div class="card-h"><b data-pvhead="'+esc(n)+'" title="'+esc(n)+'">'+esc(n)+'</b>'+
+        (p.key_set?'<span class="tag ok">密钥已设置</span>':'<span class="tag warn">还没有密钥</span>')+
+        '<span class="grow"></span>'+
+        '<button class="btn ghost sm" data-act="pull-models" data-name="'+esc(n)+'">拉模型列表</button>'+
+        '<button class="btn ghost sm" data-act="del-provider" data-name="'+esc(n)+'">删除</button>'+
+      '</div>'+
+      '<div class="card-b">'+
+        '<div class="grid2">'+
+          '<div class="field"><label>供应商名</label>'+
+            '<input class="inp" data-provname="'+esc(n)+'" value="'+esc(n)+'" title="名字直接在这里改。改完保存，所有路由组里这个供应商的成员会一起换成新名字">'+
+            '<div class="hint">也是组里成员的前缀（比如 <code>'+esc(n)+'/模型名</code>）</div></div>'+
+          '<div class="field"><label>接口地址</label>'+
+            '<input class="inp mono" '+P("providers",n,"base")+' value="'+esc(p.base||"")+'" placeholder="https://api.example.com/v1">'+
+            '<div class="hint">带不带 <code>/v1</code> 都行，程序会自己补。</div></div>'+
+        '</div>'+
+        '<div class="field"><label>密钥</label>'+
+          '<div class="flexrow">'+
+            '<input class="inp mono'+(p.key?" dirty-key":"")+'" '+P("providers",n,"key")+' '+
+              (p.key_clear?'type="password" value=""'
+              :(p.key_set?'type="text" readonly value="'+esc(p.key_mask||"")+'" data-mask="1" data-maskv="'+esc(p.key_mask||"")+'" data-unlock="1" title="框里是掩码，不是完整密钥：点「显示」看完整密钥；点一下框可以输入新密钥"'
+              :'type="password" value="'+esc(p.key||"")+'"'))+
+              ' placeholder="'+esc(p.key_clear?"将清除已保存的密钥":"粘贴新密钥，留空保持不变")+'">'+
+            '<button class="btn" data-act="eye" data-name="'+esc(n)+'" title="看完整密钥：点一下取出明文，再点藏回掩码。输入新密钥时点它只是切换明文/隐藏">显示</button>'+
+            (p.key_set?'<button class="btn danger" data-act="clear-key" data-name="'+esc(n)+'">清除</button>':'')+
+          '</div>'+
+          '<div class="hint">'+(p.key?'<b style="color:#b45309">新密钥已填，但还没保存</b>，点下面的「保存并生效」才会写进文件。'
+            :(p.key_clear?'保存后这个供应商就没有密钥了。重新输入可取消。'
+            :'本机很多供应商不需要密钥，留空也能用。'))+'</div>'+
+        '</div>'+
+        (refs.length?'<div class="hint" style="margin-top:-4px">被这些组使用：'+esc(refs.join("、"))+
+          '（删除这个供应商时可以连组里的成员一起删）</div>':'')+
+      '</div>'+
+      '<div class="pm" data-pm="'+esc(n)+'" style="padding:0 18px 12px"></div>'+
+    '</div>';
+  });
+  h+='<button class="btn" data-act="add-provider">＋ 添加供应商</button>';
+  return h;
+}
+
+/* ---------------- 别名 ---------------- */
+function viewAliases(){
+  var c=S.cfg, groups=Object.keys(c.chains), keys=Object.keys(c.aliases);
+  var h='<div class="card"><div class="card-h"><b>默认组</b></div><div class="card-b">'+
+    '<div class="field" style="max-width:340px"><label>客户端不填 model 时用哪个组</label>'+
+      '<select class="inp" '+P("default_chain")+'>'+
+        '<option value="">（不指定）</option>'+
+        groups.map(function(g){ return '<option value="'+esc(g)+'"'+(c.default_chain===g?" selected":"")+'>'+esc(g)+'</option>'; }).join("")+
+      '</select></div></div></div>';
+
+  h+='<div class="card"><div class="card-h"><b>别名</b><span class="grow"></span>'+
+     '<span class="dim2" style="font-size:11.5px">客户端写左边的名字，实际走右边这个组</span></div>';
+  if(!keys.length) h+='<div class="empty">还没有别名。比如把 <code>gpt-4o</code> 指到你自己的组。</div>';
+  else{
+    h+='<table><tr><th style="width:42%">客户端写的名字</th><th>实际用的组</th><th style="width:60px"></th></tr>';
+    keys.forEach(function(a){
+      h+='<tr><td><input class="inp mono" data-alias="'+esc(a)+'" value="'+esc(a)+'"></td>'+
+         '<td><select class="inp" '+P("aliases",a)+'>'+
+           groups.map(function(g){ return '<option value="'+esc(g)+'"'+(c.aliases[a]===g?" selected":"")+'>'+esc(g)+'</option>'; }).join("")+
+         '</select></td>'+
+         '<td><button class="btn sm" data-act="del-alias" data-name="'+esc(a)+'" title="删掉这个别名，客户端里这个别名从此不再可用">删除</button></td></tr>';
+    });
+    h+='</table>';
+  }
+  h+='<div class="card-b"><button class="btn" data-act="add-alias">＋ 添加别名</button></div></div>';
+  return h;
+}
+
+/* ---------------- 参数 ---------------- */
+function viewSettings(){
+  var c=S.cfg;
+  function row(title, hint, key, unit){
+    return '<div class="prow"><div class="t"><b>'+title+'</b><span>'+hint+'</span></div>'+
+      '<div class="flexrow">'+
+        '<div class="numwrap"><input class="inp" type="number" '+P(key)+' data-type="num" value="'+esc(c[key])+'">'+
+          '<span class="unit">'+unit+'</span></div>'+
+        '<button class="btn op" data-act="reset" data-key="'+key+'" title="恢复推荐值 '+S.meta.defaults[key]+'">恢复默认</button>'+
+      '</div></div>';
+  }
+  var h='<div class="card"><div class="card-h"><b>超时与并发</b><span class="grow"></span>'+
+    '<span class="dim2" style="font-size:11.5px">单位：秒</span></div><div class="card-b">'+
+    row("同时进行的请求数","超过这个数的请求会排队，不会当场拒绝","max_concurrency","个")+
+    row("排队最多等","排太久还没轮到就返回 503，避免客户端一直卡着","queue_timeout","秒")+
+    row("流式首字超时","流式回答多久没吐出第一个字，就判定这个模型死了、换下一个","silent_timeout","秒")+
+    row("非流式首字超时","一次性回答（stream=false）多久没回音就换人","plain_first_timeout","秒")+
+    row("单次读取超时","一个成员最长读多久","request_timeout","秒")+
+    row("整组总时限","一组试下来最多花多久，超了就不试了，直接报错","chain_timeout","秒")+
+  '</div></div>';
+
+  h+='<div class="card"><div class="card-h"><b>服务</b></div><div class="card-b">'+
+    '<div class="grid2">'+
+      '<div class="field"><label>监听端口</label>'+
+        '<input class="inp" type="number" '+P("listen_port")+' data-type="num" value="'+esc(c.listen_port)+'">'+
+        '<div class="hint">现在实际在 <code>127.0.0.1:'+esc((S.state&&S.state.port)||c.listen_port)+'</code> 上跑。'+
+          (S.state&&String(S.state.port)!==String(c.listen_port)
+            ?'改成 '+esc(c.listen_port)+' 之后，<b>要重启才生效</b>。'
+            :'改完要重启程序才生效。')+'</div></div>'+
+      '<div class="field"><label>接口口令（可留空）</label>'+
+        '<div class="flexrow">'+
+          '<input class="inp mono" '+P("listen_key")+' '+
+            (c.listen_key_clear?'type="password" value=""'
+            :(c.listen_key_set?'type="text" readonly value="'+esc(c.listen_key_mask||"")+'" data-mask="1" data-maskv="'+esc(c.listen_key_mask||"")+'" data-unlock="1" title="框里是掩码：点「显示」看完整口令；点一下框可以输入新口令"'
+            :'type="password" value=""'))+
+            ' placeholder="'+esc(c.listen_key_clear?"将清除口令":"粘贴新口令，留空保持不变")+'">'+
+          (c.listen_key_set?'<button class="btn" data-act="eye" data-name="_listen" title="看完整口令：点一下取出明文，再点藏回掩码。输入新口令时点它只是切换明文/隐藏">显示</button>':'')+
+          (c.listen_key_set?'<button class="btn danger" data-act="clear-key2">清除</button>':'')+
+        '</div>'+
+        '<div class="hint">这是给<b>客户端调用 /v1</b> 用的口令，跟打开这个页面无关，页面永远不问密码。自己用就留空。'+
+          (c.listen_key_auto?'<br><b style="color:#b45309">现在这串是程序首次启动时自动生成的</b>，不是你设的；自己改过口令后这句会消失。':'')+'</div></div>'+
+    '</div>'+
+    '<div class="swrow"><div class="txt"><b>启动时自动打开这个页面</b><span>改了要重启才生效</span></div>'+
+      '<label class="sw"><input type="checkbox" '+P("open_browser")+'" '+(c.open_browser?"checked":"")+'><i></i></label></div>'+
+    '<div class="field"><label>思考处理</label><div class="seg">'+
+      '<button data-act="seg" '+P("thinking_mode")+' data-val="standard" class="'+(c.thinking_mode!=="pure"&&c.thinking_mode!=="compat"?"on":"")+'">标准（推荐）</button>'+
+      '<button data-act="seg" '+P("thinking_mode")+' data-val="pure" class="'+(c.thinking_mode==="pure"?"on":"")+'">纯净</button>'+
+      '<button data-act="seg" '+P("thinking_mode")+' data-val="compat" class="'+(c.thinking_mode==="compat"?"on":"")+'">兼容</button>'+
+    '</div><div class="hint"><b>标准</b>：思考按独立字段下发，客户端折叠收纳，正文干净。'+
+      '<b>纯净</b>：思考只在本机消化、一个字都不发给客户端——接会外显思考或把思考写回历史的客户端（自研 App、Open WebUI 旧版）就用它，Claud APP 实测根治「思考铺满正文、旧会话挂」。'+
+      '<b>兼容</b>：思考包成 &lt;think&gt;…&lt;/think&gt; 混进正文——给只认正文的客户端。'+
+      '带工具的请求（agent 类）始终会回传历史思考，工具循环不受影响。'+
+      '高级项（思考字段名 / 历史思考回传）改 config.json 可调，平时不用动。</div></div>'+
+    '<div class="swrow"><div class="txt"><b>分离内嵌思考标签</b><span>有些渠道把思考用 &lt;think&gt; 标签直接混在正文里，打开后剥出来转成标准的 reasoning 字段，正文保持干净（改完要保存）</span></div>'+
+      '<label class="sw"><input type="checkbox" '+P("split_embedded_think")+'" '+((c.split_embedded_think!==false)?"checked":"")+'><i></i></label></div>'+
+  '</div></div>';
+
+  var cd=c.cooldown||{};
+  function cdCell(k, f, unit, step){
+    return '<label class="cdcell">'+unit[0]+
+      '<div class="numwrap"><input class="inp" type="number"'+(step?' step="'+step+'"':'')+' '+
+        P("cooldown", k, f)+' data-type="num" value="'+esc((cd[k]||{})[f])+'">'+
+        '<span class="unit">'+unit[1]+'</span></div></label>';
+  }
+  function cdRow(k, label, hint){
+    return '<div class="cdrow"><div class="cdname">'+label+'<span>'+hint+'</span></div>'+
+      cdCell(k,"base",["起始","秒"])+cdCell(k,"max",["封顶","秒"])+cdCell(k,"mult",["倍数","倍"],"0.5")+
+    '</div>';
+  }
+  var ovs=c.cooldown_by_member||{};
+  var allm=[];
+  Object.keys(c.chains).forEach(function(g){ c.chains[g].forEach(function(m){ if(allm.indexOf(m)<0) allm.push(m); }); });
+  h+='<div class="card"><div class="card-h"><b>冷却与恢复</b>'+
+      '<span class="grow"></span><span class="dim2" style="font-size:11.5px">模型失败后的“冻结”时长</span></div>'+
+    '<div class="card-b">'+
+      row("连续失败几次才冷却","1 = 失败一次就冷却（默认）；2 = 连续挂两次才冷却，第一次只是记一笔","fail_threshold","次")+
+      '<div class="field"><label>成功一次之后</label><div class="seg">'+
+        '<button data-act="seg" '+P("heal_on_success")+' data-val="step" class="'+(c.heal_on_success!=="reset"?"on":"")+'">降一级（推荐）</button>'+
+        '<button data-act="seg" '+P("heal_on_success")+' data-val="reset" class="'+(c.heal_on_success==="reset"?"on":"")+'">成功即清零</button>'+
+      '</div><div class="hint">降一级：失败两次的模型成功一次会变成“失败一次”，再成功一次才恢复满血。'+
+        '这样能避免时好时坏的线路在“最短冷却 ↔ 满血”之间来回抖。成功即清零更宽松，适合偶发抖动的线路。</div></div>'+
+      '<div style="margin-top:14px;padding-top:4px;border-top:1px solid var(--line2)">'+
+        '<div class="hint" style="margin:10px 0 2px">按失败类型分别设置。起始＝第一次冷却多久，之后每多失败一次乘一次倍数，封顶是不管多少次都不超过这个值。</div>'+
+        cdRow("quota","额度用完 / 429","上游说你没额度了")+
+        cdRow("auth","密钥不对 / 401、403","换 key 之前怎么试都没用")+
+        cdRow("transient","网络 / 5xx","连不上、超时、上游 500")+
+        cdRow("missing","模型没了 / 404","下架了、拼错了、地址多写一层")+
+        cdRow("request","请求被拒 / 400","上游不收这个请求，比如参数它不认")+
+        cdRow("other","其它","返回看不懂的东西、说不清的错误")+
+      '</div>'+
+      '<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)">'+
+        '<label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:6px">单独给某个模型设冷却</label>'+
+        '<div class="hint" style="margin-bottom:8px">个别模型想雪藏久一点（比如贵的那家，挂一次就停一小时），在这里加一条，会盖掉上面的类型设置。</div>'+
+        (allm.length?
+        '<div class="flexrow" style="flex-wrap:wrap">'+
+          '<select class="inp cdsel" id="cdsel">'+
+            allm.map(function(m){ return '<option value="'+esc(m)+'">'+esc(m)+'</option>'; }).join("")+
+          '</select>'+
+          '<div class="numwrap cdsecwrap"><input class="inp" id="cdsec" type="number" min="1" placeholder="例如 600">'+
+            '<span class="unit">秒</span></div>'+
+          '<button class="btn" data-act="add-cd">添加</button>'+
+        '</div>':'<div class="hint">还没有可选的模型（先建路由组并加成员）。')+
+        (Object.keys(ovs).length?'<div style="margin-top:10px">'+Object.keys(ovs).map(function(m){
+          var v=ovs[m];
+          var txt = (typeof v==="object") ? ("起始 "+v.base+" 秒"+(v.max?" / 封顶 "+v.max+" 秒":"")+(v.mult?" / ×"+v.mult:"")) : (v+" 秒");
+          return '<span class="chip" style="cursor:default">'+esc(m)+' → '+txt+
+            '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-cd" data-member="'+esc(m)+'" title="删掉这条单独设置，这个模型改回按错误类型的通用冷却">删除</button></span>';
+        }).join("")+'</div>':'')+
+      '</div>'+
+    '</div></div>';
+
+  h+='<div class="card"><div class="card-h"><b>测速</b><span class="grow"></span>'+
+      '<span class="dim2" style="font-size:11.5px">量「整轮耗时 ÷ 输出 token」</span></div>'+
+    '<div class="card-b">'+
+      row("测速请求最多输出","测速就是发一个极小的请求让它数 20 个数。越小越省额度；"+
+          "太小（比如 8）样本太少、抖动大，量出来不准", "speed_max_tokens","token")+
+      '<div class="swrow"><div class="txt"><b>给思考模型留余量</b>'+
+        '<span>o1 / R1 这类模型会先思考再出正文。注意：思考 token 不受 max_tokens 约束，'+
+        '模型想多久就想多久，提示词也拦不住——所以测速成本对思考型模型封不住顶，'+
+        '只有时间封顶（单次最多 90 秒，也不超过你设的单次读取超时，到点掐断）。这个开关只是把测速请求抬高到至少 '+
+        '128 token，给正文留点空间</span></div>'+
+        '<label class="sw"><input type="checkbox" '+P("speed_think_headroom")+'" '+
+          (c.speed_think_headroom?"checked":"")+'><i></i></label></div>'+
+      '<div class="hint" style="margin-top:10px">提示词固定是一句英文短句，不会用你的对话内容，'+
+        '测速不该比正经请求还费额度。读数里算上了等首字的时间，反映的是"这一轮实际有多快"。'+
+        '结果存在 speed.json，重启后还在；到「路由组」页，在成员那一行点「测速」就行。</div>'+
+    '</div></div>';
+
+  h+='<div class="card"><div class="card-h"><b>隐私</b></div><div class="card-b">'+
+    '<div class="field"><label>概览页「问的什么」怎么显示</label>'+
+      '<div class="seg">'+
+        '<button data-act="seg" '+P("show_prompt")+' data-val="short" class="'+(c.show_prompt==="short"?"on":"")+'">只显示前 6 个字</button>'+
+        '<button data-act="seg" '+P("show_prompt")+' data-val="full" class="'+(c.show_prompt==="full"?"on":"")+'">显示全文</button>'+
+        '<button data-act="seg" '+P("show_prompt")+' data-val="off" class="'+(c.show_prompt==="off"?"on":"")+'">完全不显示</button>'+
+      '</div>'+
+      '<div class="hint">这张表经常被截图发出去，默认只留开头几个字。</div></div>'+
+  '</div></div>';
+  return h;
+}
+
+/* ---------------- 数据 ---------------- */
+function viewData(){
+  var m=S.meta, st=S.state;
+  var h='<div class="card"><div class="card-h"><b>配置文件</b></div><div class="card-b">'+
+    '<div class="field"><label>位置</label>'+
+      '<div style="display:flex;gap:8px"><input class="inp mono" readonly value="'+esc(m.path)+'">'+
+      '<button class="btn" data-act="copy" data-text="'+esc(m.path)+'">复制</button></div>'+
+      '<div class="hint">页面改的每一项都会写回这个文件，保存前会先原子替换，断电不会写坏。</div></div>'+
+    '<div style="display:flex;gap:8px;flex-wrap:wrap">'+
+      '<a class="btn" href="/_export" download="config.json">下载 config.json</a>'+
+      '<button class="btn" data-act="restore" '+(m.has_backup?"":'disabled title="还没有备份：从这里保存过一次之后，才会生成"')+'>恢复上次保存前的版本</button>'+
+    '</div>'+
+    '<div class="note warn" style="margin-top:12px"><span><b>下载的文件里有明文密钥。</b>自己留底可以，别发到群里或传到网盘。</span></div>'+
+  '</div></div>';
+
+  h+='<div class="card"><div class="card-h"><b>运行状态</b></div><div class="card-b">'+
+    '<table><tr><th>项目</th><th>值</th></tr>'+
+    '<tr><td>监听地址</td><td class="mono">127.0.0.1:'+((st&&st.port)||S.cfg.listen_port)+'</td></tr>'+
+    '<tr><td>已运行</td><td>'+dur((st&&st.uptime)||0)+'</td></tr>'+
+    '<tr><td>本次启动请求</td><td>成功 '+((st&&st.stats.ok)||0)+' · 失败 '+((st&&st.stats.fail)||0)+'</td></tr>'+
+    '<tr><td>路由组 / 成员</td><td>'+Object.keys(S.cfg.chains).length+' 组 / '+
+      Object.keys(S.cfg.chains).reduce(function(a,g){ return a+S.cfg.chains[g].length; },0)+' 个</td></tr>'+
+    '</table></div></div>';
+  return h;
+}
+
+/* ---------------- 结构操作 ---------------- */
+function reorder(obj, oldKey, newKey){
+  var out={};
+  Object.keys(obj).forEach(function(k){ out[k===oldKey?newKey:k]=obj[k]; });
+  return out;
+}
+async function renameChain(old){
+  var n=await ask("改组名","引用它的别名和默认组会一起改。",old,"新的组名");
+  if(!n||n===old) return;
+  if(/[\/\\<>"']/.test(n)){ toast("组名不能含 / \\ < > \" ' 这些字符（空格可以）","bad"); return; }
+  if(n.length>64){ toast("组名最长 64 个字","bad"); return; }
+  if(S.cfg.chains[n]){ toast("已经有叫「"+n+"」的组了","bad"); return; }
+  S.cfg.chains=reorder(S.cfg.chains, old, n);
+  Object.keys(S.cfg.aliases).forEach(function(a){ if(S.cfg.aliases[a]===old) S.cfg.aliases[a]=n; });
+  if(S.cfg.default_chain===old) S.cfg.default_chain=n;
+  touch(); render();
+}
+/* ---------------- 测试 / 拉模型 ---------------- */
+function testBox(g){
+  var r=S.lastTest[g];
+  if(!r) return "";
+  if(r.pending) return '<div class="note" style="margin:10px 0">正在按顺序一个个试，可能要几十秒…</div>';
+  if(r.results && r.results.length){
+    var rows=r.results.map(function(x){
+      if(x.skipped) return '<div class="trow tdim">'+esc(x.reason||"没测到")+'</div>';
+      var head=esc(x.member)+' <span class="tag '+(x.ok?"ok":"bad")+'">'+(x.ok?("通 ✓ "+x.ms+"ms"):"不通 ✗")+'</span>';
+      var tail="";
+      if(x.cooling) tail+='<span class="why">'+esc(x.reason||"正在冷却，这次没测")+'</span>';
+      else if(x.ok) tail+='<span class="why">回：'+esc(x.text||"（空）")+'</span>';
+      else tail+='<span class="why" title="'+esc(x.reason||"")+'">'+esc((x.reason||"").slice(0,70))+'</span>';
+      return '<div class="trow">'+head+tail+'</div>';
+    }).join("");
+    var head2=r.single
+      ? (r.ok?'测通了 ✓':'这个成员现在不通')
+      : (r.ok
+          ? '按顺序测完了，第一个通的是 <b>'+esc(r.member)+'</b>，真来请求时也按这个顺序挑'
+          : '按顺序测完了，一个都没通');
+    return '<div class="note '+(r.ok?"":"bad")+'" style="margin:10px 0"><span>'+head2+'（'+r.ms+'ms）</span></div>'+
+      '<div class="tlist">'+rows+'</div>';
+  }
+  // 兼容旧结构（万一）
+  var msg=r.error||"", short=msg.length>150?msg.slice(0,150)+"…":msg;
+  return '<div class="note bad" style="margin:10px 0"><span title="'+esc(msg)+'">不通 ✗ '+esc(short)+'</span></div>';
+}
+
+function syncTestButtons(){
+  // 「测一下」和「测速/测速度」一视同仁：测的都是磁盘上已保存的配置，
+  // 有未保存改动就一起禁用（以前一个禁一个不禁，点了才报错，像不同人写的）
+  [].forEach.call(document.querySelectorAll('[data-act=test],[data-act=test-one],[data-act=speed],[data-act=speed-group]'),function(x){
+    if(!x.dataset.t) x.dataset.t=x.title||"";
+    x.disabled=S.dirty || x.dataset.offdis==="1";
+    x.title=S.dirty ? "先点「保存并生效」再测：测的是磁盘上已保存的配置"
+                    : (x.dataset.offdis==="1" ? x.dataset.t : x.dataset.t);
+  });
+}
+/* ---------------- 测速读数 ----------------
+   速度＝整轮总耗时 ÷ 输出 token 数。等首字那几秒也算在总耗时里，
+   所以它回答的是"用户实际感受到的快慢"，不是"纯生成速度"。 */
+function speedOf(m){
+  var st=(S.state&&S.state.speed)||{};
+  return st[m]||null;
+}
+function agoText(at){
+  var d=Math.max(0,Date.now()/1000-at);
+  if(d<60) return "刚刚";
+  if(d<3600) return Math.round(d/60)+" 分钟前";
+  if(d<86400) return Math.round(d/3600)+" 小时前";
+  return Math.round(d/86400)+" 天前";
+}
+function speedTitle(v){
+  if(!v) return "";
+  if(v.err) return v.err;
+  // 关键警示（掐断/样本太小）放最前面，别埋在读数堆里
+  var warn = v.cut ? ("【"+(v.reason||"到时间被掐断")+"】\n")
+           : (v.weak ? "样本太小，这个数只能参考。\n" : "");
+  var s = warn
+    +(v.est?"估算":"实测")+"：整轮 "+(v.ms/1000).toFixed(1)+" 秒吐出 "+v.tok+" 个 token（含思考 token）";
+  if(v.ttft) s+="，首字用了 "+v.ttft+" ms（思考的时间都算在里面）";
+  if(v.rtok) s+="；其中思考 "+v.rtok+" token";
+  else if(v.rtok_est) s+="；其中思考约 "+v.rtok_est+" token（估的）";
+  if(v.think_only) s+="\n注意：这次只有思考内容、正文为空，量到的是思考速度";
+  if(v.median_note) s+="\n"+v.median_note+"（不是最新一次的原始读数）";
+  s+="\n"+(v.est?"上游没给 usage，按字数估的":"上游自己报的 usage");
+  s+="\n测速时该成员若正被真实请求占用，读数会偏慢";
+  if(v.at) s+="；"+agoText(v.at)+"测的";
+  return s;
+}
+function spdClass(v){
+  if(!v) return "spd none";
+  if(v.err) return "spd bad";
+  if(v.weak) return "spd weak";       // 样本太小，别让它冒充准确读数
+  return "spd "+(v.tps>=40?"fast":(v.tps<20?"slow":""));
+}
+function spdText(v){
+  if(!v) return "";
+  if(v.err) return "测速失败";
+  // 样本太小的时候不显示数字：11000 tok/s 挂个问号还是在唬人
+  if(v.weak) return "样本太小";
+  return v.tps+" tok/s"+(v.think_only?"（思考）":"");
+}
+/* 自动测速：真实请求采样的滑动窗口读数，放在手动读数旁边。
+   数据结构见后端 record_auto_sample()：只有凑满 N 次才写 tps，
+   没凑够时 auto 里只有 samples 没有 tps——这时页面不显示。 */
+function autoOf(m){
+  var v=speedOf(m);
+  if(!v||!v.auto||typeof v.auto!=="object") return null;
+  if(typeof v.auto.tps!=="number"||!(v.auto.tps>0)) return null;  // 没凑满 N 次：不出读数
+  return v.auto;
+}
+function autoSpdClass(a){
+  if(!a) return "spd auto none";
+  return "spd auto"+(a.est?" est":"")+(a.tps>=40?" fast":(a.tps<20?" slow":""));
+}
+function autoSpdText(a){
+  if(!a) return "";
+  return '<span class="autolbl">自动</span>'+a.tps;   // 不写 tok/s：跟手动并列，省得挤
+}
+function autoSpdTitle(a){
+  if(!a) return "";
+  var n=a.n||10;
+  var s="自动测速：最近 "+n+" 次真实请求的平均速度（不是手动测的）\n";
+  s+="口径和手动一样：总 token ÷ 总耗时（含等首字），只是把 "+n+" 次合起来算，减少抖动\n";
+  s+=(a.est?"含估算样本：上游没给 usage 的次数按字数估的，只求比较快慢，别当精确值\n"
+           :"全部来自上游 usage 的实测 token 数\n");
+  s+="这个读数来自平时真实对话，不额外发请求；没凑满 "+n+" 次时不显示";
+  if(a.at) s+="\n"+agoText(a.at)+"更新";
+  return s;
+}
+function spdHtml(m){
+  var v=speedOf(m);
+  var a=autoOf(m);
+  var manual='<span class="'+spdClass(v)+'" data-spd="'+esc(m)+'" tabindex="0"'+
+    (v?' title="'+esc(speedTitle(v))+'"':'')+'>'+esc(spdText(v))+'</span>';
+  var auto='<span class="'+autoSpdClass(a)+'" data-autospd="'+esc(m)+'" tabindex="0"'+
+    (a?' title="'+esc(autoSpdTitle(a))+'"':'')+'>'+autoSpdText(a)+'</span>';
+  return manual+auto;
+}
+/* 只改这一张卡片里的读数和置顶标签，不整页重绘——重绘会把正在填的"加成员"输入框清空 */
+function refreshSpeed(g){
+  var card=g?document.querySelector('[data-grpcard="'+CSS.escape(g)+'"]'):null;
+  if(!card) return;
+  [].slice.call(card.querySelectorAll("[data-spd]")).forEach(function(el){
+    var v=speedOf(el.dataset.spd);
+    el.className=spdClass(v);
+    el.textContent=spdText(v);
+    if(v) el.title=speedTitle(v); else el.removeAttribute("title");
+  });
+  [].slice.call(card.querySelectorAll("[data-autospd]")).forEach(function(el){
+    var a=autoOf(el.dataset.autospd);
+    el.className=autoSpdClass(a);
+    el.innerHTML=autoSpdText(a);
+    if(a) el.title=autoSpdTitle(a); else el.removeAttribute("title");
+  });
+}
+async function askSpeed(payload, btn, g, busyText){
+  if(S.dirty){
+    toast("先保存再测：测速用的是已保存的配置，不是你现在改的这版","bad");
+    return;
+  }
+  var old=btn?btn.textContent:"";
+  if(btn){ btn.disabled=true; btn.textContent=busyText||"测速中…"; }
+  try{
+    var r=await fetch("/_speed",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(payload)});
+    var d=await r.json();
+    if(d.speed) S.state.speed=d.speed;
+    refreshSpeed(g);
+    if(d.ok){
+      var keys=Object.keys(d.results||{});
+      if(keys.length>1){ toast(d.note||("测好了 "+keys.length+" 个成员"),"ok"); }
+      else{
+        var one=keys[0], r0=d.results[one];
+        if(!r0) toast("测完了","ok");
+        else if(r0.err) toast("没测通："+r0.err,"bad");
+        else if(r0.weak) toast("测好了 "+one+"，但只吐出 "+r0.tok+" 个 token，读数只能参考","warn");
+        else toast("测好了："+one+" 约 "+r0.tps+" tok/s","ok");
+      }
+    }else{
+      toast(d.error||"一个都没测通","bad");
+    }
+    // 概览和路由组页都有健康徽标，测试/测速会改健康状态，两页都要重绘
+    loadState().then(function(){ if(S.tab==="overview"||S.tab==="chains") render(); });
+  }catch(e){
+    toast("测速请求没发出去："+(e.message||e),"bad");
+  }finally{
+    if(btn){ btn.disabled=false; btn.textContent=old; }
+  }
+}
+async function testOne(g, m, btn){
+  var old=btn.textContent; btn.disabled=true; btn.textContent="测中…";
+  S.lastTest[g]={pending:true};
+  var box=document.querySelector('[data-tres="'+CSS.escape(g)+'"]');
+  if(box) box.innerHTML=testBox(g);
+  try{
+    var r=await fetch("/_test",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({group:g,member:m})});
+    var d=await r.json();
+    S.lastTest[g]={ok:d.ok, single:d.single, member:d.member||"", ms:d.ms||0, text:d.text||"",
+                   results:d.results||[], error:d.error||""};
+    if(box) box.innerHTML=testBox(g);
+    toast(d.ok?(m+" 通了；若原本在冷却，现在已经解除（下次失败会照常冷却）")
+              :(m+" 不通"+(d.results&&d.results[0]&&d.results[0].cooling?"，冷却维持原样":"")),
+      d.ok?"ok":"bad",
+      null, null, d.ok?"":String((d.results&&d.results[0]&&d.results[0].reason)||""));
+    // 概览和路由组页都有健康徽标，测试会改健康状态，两页都要重绘
+    loadState().then(function(){ if(S.tab==="overview"||S.tab==="chains") render(); });
+  }catch(e){
+    S.lastTest[g]={ok:false,results:[],error:String(e.message||e)};
+    if(box) box.innerHTML=testBox(g);
+  }finally{ btn.disabled=false; btn.textContent=old; }
+}
+function sortBySpeed(g){
+  var st=(S.state&&S.state.speed)||{}, arr=S.cfg.chains[g]||[];
+  // 排序分层：usage 实测 > 估算 > weak > 没测过。
+  // 估算和实测差着好几倍口径，混着排会把真实测的压到估算的下面；
+  // 超快模型被 weak 标记后也不该垫底（比没测过的还靠后就太冤了）
+  var tier=function(m){
+    var v=st[m];
+    if(!v||v.err) return 3;
+    if(v.weak) return 2;
+    if(v.est) return 1;
+    return 0;
+  };
+  var meas=arr.filter(function(m){ return tier(m)<=1; });
+  if(meas.length<2){
+    toast("先给至少两个成员测速度，才有得排（现在能用的读数 "+meas.length+" 个）","warn");
+    return;
+  }
+  var idx={}; arr.forEach(function(m,i){ idx[m]=i; });
+  var sorted=arr.slice().sort(function(a,b){
+    var ta=tier(a), tb=tier(b);
+    if(ta!==tb) return ta-tb;          // 分层在前：实测永远排在估算前面
+    var va=(ta<=1)?st[a].tps:-1, vb=(tb<=1)?st[b].tps:-1;
+    if(va!==vb) return vb-va;          // 快的在前
+    return idx[a]-idx[b];              // 一样快（或都没测）保持原来的先后
+  });
+  if(sorted.join("\u0000")===arr.join("\u0000")){
+    toast("现在的顺序已经是按速度排好的了","ok");
+    return;
+  }
+  S.cfg.chains[g]=sorted; touch(); render();
+  toast("已按测速结果从快到慢重排（实测优先、估算其次；还没保存，别忘了点保存）","ok");
+}
+async function testGroup(g, btn){
+  if(S.dirty){
+    toast("先保存再测：测试用的是已保存的配置，你现在改的还没生效","bad");
+    return;
+  }
+  S.busy=true;
+  var old=btn.textContent; btn.disabled=true; btn.textContent="测试中…";
+  var box=document.querySelector('[data-tres="'+CSS.escape(g)+'"]');
+  S.lastTest[g]={pending:true};
+  if(box) box.innerHTML=testBox(g);
+  try{
+    var r=await fetch("/_test",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({group:g})});
+    var d=await r.json();
+    S.lastTest[g]={ok:d.ok, single:d.single, member:d.member||"", ms:d.ms||0, text:d.text||"",
+                   results:d.results||[], error:d.error||""};
+    if(box) box.innerHTML=testBox(g);
+    var failRows=(d.results||[]).filter(function(x){ return !x.ok && x.reason; });
+    toast(d.ok?"通了："+d.member+"（冷却已解除）":
+            (failRows.length===1?"不通："+failRows[0].member:"一个都没通"), d.ok?"ok":"bad",
+      null, null, d.ok?"":failRows.map(function(x){ return x.member+"："+x.reason; }).join("\n")||String(d.error||""));
+    // 概览和路由组页都有健康徽标，测试会改健康状态，两页都要重绘
+    loadState().then(function(){ if(S.tab==="overview"||S.tab==="chains") render(); });
+  }catch(e){
+    S.lastTest[g]={ok:false,error:String(e.message||e)};
+    if(box) box.innerHTML=testBox(g);
+  }finally{
+    btn.disabled=false; btn.textContent=old; S.busy=false;
+  }
+}
+async function pullModels(name, btn){
+  var old=btn?btn.textContent:""; if(btn){ btn.disabled=true; btn.textContent="拉取中…"; }
+  try{
+    var r=await fetch("/_models?provider="+encodeURIComponent(name));
+    var d=await r.json();
+    if(!d.ok){ toast("拉不到："+(d.error||""),"bad"); return; }
+    S.models[name]=d.ids||[];
+    var box=document.querySelector('[data-pm="'+CSS.escape(name)+'"]');
+    if(box){
+      if(!S.models[name].length){ box.innerHTML='<div class="note warn">这个地址一个模型都没返回</div>'; }
+      else{
+        box.innerHTML='<div class="hint" style="margin-bottom:2px">共 '+S.models[name].length+' 个，点一下复制成「'+esc(name)+'/模型」，粘到上面组里</div>'+
+          S.models[name].map(function(id){
+            return '<button class="chip" data-act="copy" data-text="'+esc(name+"/"+id)+'">'+esc(id)+'</button>';
+          }).join("");
+      }
+    }
+    // 路由组页正在开着的下拉立刻换上新数据并展开：
+    // 以前拉完还得重新点一遍，现在拉完列表自己弹出来
+    mdropForProv(name, true);
+    toast("拉到 "+S.models[name].length+" 个模型");
+  }catch(e){ toast("拉取失败："+(e.message||e),"bad"); }
+  finally{ if(btn){ btn.disabled=false; btn.textContent=old; } }
+}
+
+/* ---------------- 模型选择下拉（自绘） ---------------- */
+/* 下拉面板用 fixed 定位摆到输入框旁边：卡片有 overflow:hidden（裁圆角），
+   absolute 面板超出卡片就被剪掉。fixed 挂在视口层，谁也裁不到。
+   下方空间不够就向上弹，高度按实际可用空间收着。 */
+function mdropPlace(row){
+  var inp=row.querySelector("[data-minput]");
+  var panel=row.querySelector("[data-mdrop]");
+  if(!inp || !panel || panel.hidden) return;
+  var r=inp.getBoundingClientRect();
+  panel.style.position="fixed";
+  panel.style.left=r.left+"px";
+  panel.style.width=r.width+"px";
+  var below=window.innerHeight-r.bottom-10;
+  if(below>=90 || r.top<160){          // 下方放得下（或上方更挤）：向下弹
+    panel.style.top=(r.bottom+4)+"px";
+    panel.style.bottom="auto";
+    panel.style.maxHeight=Math.max(90, Math.min(232, below))+"px";
+  }else{                               // 向上弹
+    panel.style.top="auto";
+    panel.style.bottom=(window.innerHeight-r.top+4)+"px";
+    panel.style.maxHeight=Math.max(90, Math.min(232, r.top-12))+"px";
+  }
+}
+function mdropCloseOpen(){
+  var p=document.querySelector("[data-mdrop]:not([hidden])");
+  if(p) mdropSet(p.closest("[data-addrow]"), false);
+}
+window.addEventListener("scroll", function(ev){
+  // 面板自己 overflow:auto：滚轮翻选项、键盘 scrollIntoView 都会在面板里滚，
+  // 这些不能把面板关掉；只有页面/卡片本身的滚动才收起
+  if(ev.target && ev.target.closest && ev.target.closest("[data-mdrop]")) return;
+  mdropCloseOpen();
+}, true);
+window.addEventListener("resize", mdropCloseOpen);
+
+function mdropSet(row, open){
+  var panel=row.querySelector("[data-mdrop]");
+  if(panel){ panel.hidden=!open; if(open) mdropPlace(row); }
+}
+function mdropForProv(prov, open){
+  [].forEach.call(document.querySelectorAll("[data-addrow]"), function(row){
+    var sel=row.querySelector("select");
+    if(sel && sel.value===prov) mdropRefresh(row.dataset.addrow, open);
+  });
+}
+function mdropRefresh(g, open){
+  var row=document.querySelector('[data-addrow="'+CSS.escape(g)+'"]');
+  if(!row) return;
+  var panel=row.querySelector("[data-mdrop]");
+  var inp=row.querySelector("[data-minput]");
+  if(!panel || !inp) return;
+  if(open===undefined) open=!panel.hidden;
+  var prov=row.querySelector("select").value;
+  var models=S.models[prov]||[];
+  var q=inp.value.trim().toLowerCase();
+  var inGroup={};
+  ((S.cfg&&S.cfg.chains[g])||[]).forEach(function(m){
+    if(m.indexOf(prov+"/")===0) inGroup[m.slice(prov.length+1)]=1;
+  });
+  var h="";
+  if(!prov){
+    h='<div class="mh">先在上面选一个供应商</div>';
+  }else if(!models.length){
+    h='<div class="mh">这个供应商还没拉过模型列表。'+
+      '<button class="btn sm" data-act="pull-for" data-group="'+esc(g)+'">拉一下</button></div>';
+  }else{
+    var list=models.filter(function(id){ return !q || id.toLowerCase().indexOf(q)>=0; });
+    if(!list.length){
+      h='<div class="mh">没有匹配「'+esc(inp.value.trim())+'」的（一共 '+models.length+' 个）</div>';
+    }else{
+      var n=Object.keys(inGroup).length;
+      h='<div class="mhead">'+models.length+' 个模型，'+(q?("匹配 "+list.length+" 个"):"输入即过滤")+
+        (n?" · 已在组里的标了灰":"")+'</div>'+
+        list.slice(0,200).map(function(id,i){
+          var dup=inGroup[id];
+          return '<div class="mi'+(dup?" dup":"")+(i===0?" on":"")+'" data-mid="'+esc(id)+'">'+
+            '<span class="mono">'+esc(id)+'</span>'+(dup?'<span class="tag plain">已在组里</span>':'')+'</div>';
+        }).join("")+
+        (list.length>200?'<div class="mh">只显示前 200 个，打几个字缩小范围</div>':'');
+    }
+  }
+  panel.innerHTML=h;
+  panel.hidden=!open;
+  if(open) mdropPlace(row);
+}
+var MDROP_SUPPRESS=false;   // 点选后把焦点还给输入框时，focusin 会把面板又弹开——这里压一下
+function mdropPick(row, id){
+  var inp=row.querySelector("[data-minput]");
+  MDROP_SUPPRESS=true;
+  if(inp){ inp.value=id; inp.focus(); }
+  mdropSet(row,false);
+  setTimeout(function(){ MDROP_SUPPRESS=false; },0);
+}
+function mdropMove(row, d){
+  var items=[].slice.call(row.querySelectorAll(".mi"));
+  if(!items.length) return;
+  var i=items.findIndex(function(x){ return x.classList.contains("on"); });
+  var n=i<0 ? 0 : Math.min(Math.max(0, i+d), items.length-1);
+  items.forEach(function(x){ x.classList.remove("on"); });
+  items[n].classList.add("on");
+  items[n].scrollIntoView({block:"nearest"});
+}
+function mdropCurrent(row){
+  var on=row.querySelector(".mi.on");
+  return on ? on.dataset.mid : (row.querySelector(".mi")||{}).dataset ? row.querySelector(".mi").dataset.mid : null;
+}
+
+/* ---------------- 保存 ---------------- */
+function localCheck(){
+  var c=S.cfg, e=[];
+  if(!(c.listen_port>=1&&c.listen_port<=65535))
+    e.push({msg:"监听端口要填 1~65535 的数字",tab:"settings",path:["listen_port"]});
+  if(!(c.max_concurrency>=1))
+    e.push({msg:"同时进行的请求数至少是 1",tab:"settings",path:["max_concurrency"]});
+  var TN={queue_timeout:"排队最多等",silent_timeout:"流式首字超时",plain_first_timeout:"非流式首字超时",
+          request_timeout:"单次读取超时",chain_timeout:"整组总时限"};
+  Object.keys(TN).forEach(function(k){
+    if(!(Number(c[k])>0))
+      e.push({msg:TN[k]+"要大于 0 秒",tab:"settings",path:[k]});
+  });
+  var cd=c.cooldown||{};
+  ["quota","auth","transient","other"].forEach(function(k){
+    var v=cd[k]; if(!v) return;
+    [["base","起始秒数"],["max","封顶秒数"],["mult","倍数"]].forEach(function(f){
+      var x=Number(v[f[0]]);
+      if(!(x>0)) e.push({msg:"冷却「"+k+"」的"+f[1]+"要大于 0",tab:"settings",path:["cooldown",k,f[0]]});
+    });
+    if(Number(v.max)<Number(v.base))
+      e.push({msg:"冷却「"+k+"」的封顶不能比起始还短",tab:"settings",path:["cooldown",k,"max"]});
+  });
+  var thr=Number(c.fail_threshold);
+  if(!(thr>=1&&thr<=10))
+    e.push({msg:"「连续失败几次才冷却」要在 1 ~ 10 之间",tab:"settings",path:["fail_threshold"]});
+  var smt=Number(c.speed_max_tokens);
+  if(!(smt>=8&&smt<=512))
+    e.push({msg:"「测速请求最多输出」要在 8 ~ 512 token 之间",tab:"settings",path:["speed_max_tokens"]});
+  Object.keys(c.cooldown_by_member||{}).forEach(function(m){
+    var v=c.cooldown_by_member[m];
+    if(typeof v==="object"){
+      if(!(Number(v.base)>0)) e.push({msg:m+" 的单独冷却起始要大于 0",tab:"settings"});
+      return;
+    }
+    if(!(Number(v)>=1&&Number(v)<=604800))
+      e.push({msg:m+" 的单独冷却要在 1 ~ 604800 秒之间",tab:"settings"});
+  });
+
+  var pn=Object.keys(c.providers);
+  if(!pn.length) e.push({msg:"至少要有一个供应商",tab:"providers"});
+  pn.forEach(function(n){
+    if(!n.trim()) e.push({msg:"供应商名字不能空着",tab:"providers"});
+    else if(/[\/\\<>"']/.test(n)) e.push({msg:"供应商名「"+n+"」不能含 / \\ < > \" ' 这几个字符",tab:"providers"});
+    else if(n.length>64) e.push({msg:"供应商名「"+n.slice(0,12)+"…」太长了（最多 64 个字）",tab:"providers"});
+    var b=(c.providers[n].base||"").trim();
+    if(!b) e.push({msg:"供应商「"+n+"」还没填接口地址",tab:"providers",path:["providers",n,"base"]});
+    else if(!/^https?:\/\//.test(b)) e.push({msg:"供应商「"+n+"」的地址要以 http:// 或 https:// 开头",tab:"providers",path:["providers",n,"base"]});
+  });
+  var gn=Object.keys(c.chains);
+  if(!gn.length) e.push({msg:"还没有路由组，至少建一个",tab:"chains"});
+  gn.forEach(function(g){
+    if(!g.trim()) e.push({msg:"组名不能空着",tab:"chains"});
+    else if(/[\/\\<>"']/.test(g)) e.push({msg:"组名「"+g+"」不能含 / \\ < > \" ' 这几个字符",tab:"chains"});
+    else if(g.length>64) e.push({msg:"组名「"+g.slice(0,12)+"…」太长了（最多 64 个字）",tab:"chains"});
+    var ms=c.chains[g]||[];
+    if(!ms.length) e.push({msg:"组「"+g+"」里一个模型都没有",tab:"chains"});
+    var offl=(c.disabled&&c.disabled[g])||[];
+    if(ms.length && !ms.some(function(m){ return offl.indexOf(m)<0; }))
+      e.push({msg:"组「"+g+"」的成员都被停用了，至少留一个能用的（不然请求会直接报错）",
+              tab:"chains", grp:g});
+    var seen={};
+    ms.forEach(function(m){
+      if(!m || m.indexOf("/")<0) e.push({msg:"组「"+g+"」里的「"+m+"」要写成 供应商/模型",tab:"chains"});
+      else if(!c.providers[m.split("/")[0]]) e.push({msg:"组「"+g+"」里的「"+m+"」用到了不存在的供应商",tab:"chains"});
+      if(seen[m]) e.push({msg:"组「"+g+"」里「"+m+"」重复了",tab:"chains"});
+      seen[m]=1;
+    });
+  });
+  Object.keys(c.aliases).forEach(function(a){
+    if(!c.chains[c.aliases[a]]) e.push({msg:"别名「"+a+"」指向的组不存在",tab:"aliases"});
+    // 别名跟组同名会永远命不中：解析先查组名，别名永远轮不到
+    if(c.chains[a]) e.push({msg:"别名「"+a+"」跟一个路由组重名了，客户端写这个名字时永远走组、走不到别名。换个名字",tab:"aliases"});
+  });
+  if(c.default_chain && !c.chains[c.default_chain]) e.push({msg:"默认组指向的组不存在",tab:"aliases"});
+  return e;
+}
+async function save(force){
+  var errs=localCheck();
+  if(errs.length){
+    S.errors=errs; render(); window.scrollTo(0,0);
+    toast("还有 "+errs.length+" 处要改","bad"); return;
+  }
+  // 名字还标着红（重名/非法字符）时，内存里存的是上一个合法名，
+  // 现在保存会静默用旧名字——先拦下来告诉人，别让保存结果和看到的不一样
+  var badnames=document.querySelectorAll("[data-provname].bad,[data-alias].bad");
+  if(badnames.length){
+    toast(badnames.length+" 个名字还标着红（重名或含非法字符），改对了再保存","bad");
+    badnames[0].scrollIntoView({block:"center"});
+    try{ badnames[0].focus({preventScroll:true}); }catch(_){ badnames[0].focus(); }
+    return;
+  }
+  var btn=document.querySelector("#savebar [data-act=save]");
+  if(S.saving) return;          // 保存已在途：再发的请求带旧 _version 必撞假冲突弹窗
+  S.saving=true;
+  btn.disabled=true; var old=btn.textContent; btn.textContent="保存中…";
+  try{
+    var payload=Object.assign({}, S.cfg);
+    if(force) payload._force=true;
+    else payload._version=(S.meta&&S.meta.version)||"";
+    var r=await fetch("/_config",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(payload)});
+    var d=await r.json();
+    if(d.conflict){
+      var pick=await dialog({title:"配置在别处被改过了",
+        text:"磁盘上的 config.json 在你编辑期间被改过（另一个窗口，或者你手动改了文件）。保留哪一份？",
+        ok:"以本页为准", extra:"载入磁盘版本", danger:true});
+      if(pick==="extra"){ await loadCfg(); await loadState(); render(); toast("已载入磁盘上的最新配置"); }
+      else if(pick===true){ S.saving=false; await save(true); }  // 先撤守卫再递归，否则内层被吞
+      return;
+    }
+    if(!d.ok){
+      // 服务端错误是纯字符串：按关键词推断该去哪个 tab 改，「去改」才不会
+      // 一律跳到运行参数页带错地方
+      S.errors=(d.errors||["保存失败"]).map(function(m){
+        var tab="settings";
+        if(/供应商/.test(m)) tab="providers";
+        else if(/组|成员|路由/.test(m)) tab="chains";
+        else if(/别名/.test(m)) tab="aliases";
+        return {msg:m, tab:tab};
+      });
+      render(); window.scrollTo(0,0);
+      var full=(d.errors||["保存失败"]).join("\n");
+      toast(d.errors&&d.errors.length===1?d.errors[0]:"没保存成功，有 "+(d.errors||[]).length+" 处要改",
+            "bad", null, null, full);
+      return;
+    }
+    S.errors=[]; cleanDirty();
+    clearToasts("bad");        // 上一轮"还有 N 处要改"跟"已保存"同屏，看着像没存成功
+    await loadCfg(); await loadState();
+    var names={listen_port:"端口",max_concurrency:"并发数",open_browser:"自动开浏览器"};
+    if(d.restart&&d.restart.length){
+      toast("已保存 · "+d.restart.map(function(k){ return names[k]||k; }).join("、")+" 要重启后才生效","warn");
+    }else{
+      toast("已保存 · 已立即生效","ok");
+    }
+    (d.warnings||[]).forEach(function(w,i){ setTimeout(function(){ toast(w,"warn"); }, 900*(i+1)); });
+    render();
+  }catch(e){
+    toast("保存失败："+(e.message||e),"bad");
+  }finally{
+    S.saving=false;
+    btn.disabled=false; btn.textContent=old;
+  }
+}
+
+/* ---------------- 事件 ---------------- */
+document.addEventListener("mousedown", function(ev){
+  // 输入框已经持焦点时再点它不会触发 focusin，得靠 mousedown 把列表拉出来
+  var inp0=ev.target.closest && ev.target.closest("[data-minput]");
+  if(inp0) mdropRefresh(inp0.closest("[data-addrow]").dataset.addrow, true);
+});
+document.addEventListener("focusin", function(ev){
+  if(MDROP_SUPPRESS) return;
+  var inp=ev.target.closest && ev.target.closest("[data-minput]");
+  if(inp) mdropRefresh(inp.closest("[data-addrow]").dataset.addrow, true);
+});
+// 掩码框点进去 = 要输入新密钥：解除只读、清空掩码，切回密码态打点
+document.addEventListener("focusin", function(ev){
+  var el=ev.target;
+  if(!el || !el.dataset || el.dataset.mask!=="1" || el.dataset.unlock!=="1") return;
+  el.readOnly=false;
+  el.type="password";
+  el.value="";
+  el.placeholder="输入新密钥，留空保持不变";
+  delete el.dataset.mask;
+});
+// 解锁后点别处：没输入就恢复掩码只读态。不然这个框永远处于「解锁中」，
+// 5 秒自动刷新的 keying 判定永远命中，刷新就永久停摆了
+document.addEventListener("focusout", function(ev){
+  var el=ev.target;
+  if(!el || !el.dataset || el.dataset.unlock!=="1" || el.dataset.mask==="1" || el.readOnly) return;
+  if(el.value) return;               // 已经打了新密钥：保持解锁态，保存前不丢
+  el.readOnly=true;
+  el.value=el.dataset.maskv||"";
+  if(el.dataset.maskv){ el.type="text"; el.dataset.mask="1"; }
+  else el.type="password";
+  el.placeholder="";
+});
+document.addEventListener("input", function(ev){
+  var inp=ev.target.closest && ev.target.closest("[data-minput]");
+  if(inp) mdropRefresh(inp.closest("[data-addrow]").dataset.addrow, true);
+});
+document.addEventListener("input", function(ev){
+  var el=ev.target;
+  if(el.dataset && el.dataset.alias!==undefined){
+    var oldK=el.dataset.alias, newK=el.value.trim();
+    var cur=S.cfg.aliases;
+    if(!newK || (newK!==oldK && cur[newK])){
+      // 以前这里直接吞掉：界面显示改了，内存没改，保存后名字被打回。
+      el.classList.add("bad");
+      el.title = !newK ? "名字不能空着" : "已经有一个同名的别名了";
+      return;
+    }
+    el.classList.remove("bad"); el.title="";
+    if(newK!==oldK){
+      S.cfg.aliases=reorder(cur, oldK, newK);
+      el.dataset.alias=newK;
+    }
+    touch(); return;
+  }
+  if(el.dataset && el.dataset.provname!==undefined){
+    var oldP=el.dataset.provname, newP=el.value.trim();
+    if(!newP || (newP!==oldP && S.cfg.providers[newP]) || /[\/\\<>"']/.test(newP) || newP.length>64){
+      // 名字坏掉就先把输入框标红说清楚，内存不动：保存时不会被拒，也不会写脏
+      el.classList.add("bad");
+      el.title = !newP ? "名字不能空着"
+        : (S.cfg.providers[newP] ? "已经有一个叫「"+newP+"」的供应商了"
+        : "名字不能含 / \\ < > \" ' 这些字符，最长 64 个字");
+      // 原因直接写进下面的提示行：光靠标红和悬停 title，很多人不知道哪里错了
+      var hint0=el.parentElement && el.parentElement.querySelector(".hint");
+      if(hint0){
+        if(!hint0.dataset.orig) hint0.dataset.orig=hint0.innerHTML;
+        hint0.innerHTML='<b style="color:#b45309">'+esc(el.title)+'</b>';
+      }
+      return;
+    }
+    el.classList.remove("bad"); el.title="";
+    var hint1=el.parentElement && el.parentElement.querySelector(".hint");
+    if(hint1 && hint1.dataset.orig){
+      hint1.innerHTML=hint1.dataset.orig; delete hint1.dataset.orig;
+      var code1=hint1.querySelector("code");
+      if(code1 && newP!==oldP && code1.textContent.indexOf(oldP+"/")===0) code1.textContent=newP+"/";
+    }
+    if(newP!==oldP){
+      // 名字就是成员前缀，组里的 oldP/xxx 全部跟着换；停用名单、单独冷却配置、
+      // 卡片里所有引用同步改，不整页重渲染，免得光标丢失
+      S.cfg.providers=reorder(S.cfg.providers, oldP, newP);
+      Object.keys(S.cfg.chains).forEach(function(g){
+        S.cfg.chains[g]=S.cfg.chains[g].map(function(m){
+          return m.indexOf(oldP+"/")===0 ? newP+"/"+m.slice(oldP.length+1) : m;
+        });
+      });
+      Object.keys(S.cfg.disabled||{}).forEach(function(g){
+        S.cfg.disabled[g]=(S.cfg.disabled[g]||[]).map(function(m){
+          return m.indexOf(oldP+"/")===0 ? newP+"/"+m.slice(oldP.length+1) : m;
+        });
+      });
+      Object.keys(S.cfg.cooldown_by_member||{}).forEach(function(m){
+        if(m.indexOf(oldP+"/")===0){
+          S.cfg.cooldown_by_member[newP+"/"+m.slice(oldP.length+1)]=S.cfg.cooldown_by_member[m];
+          delete S.cfg.cooldown_by_member[m];
+        }
+      });
+      el.dataset.provname=newP;
+      var card=el.closest(".card");
+      if(card){
+        var head=card.querySelector("[data-pvhead]");
+        if(head){ head.textContent=newP; head.setAttribute("data-pvhead",newP); }
+        var pre=card.querySelector(".field .hint code");
+        if(pre && pre.textContent.indexOf(oldP+"/")===0) pre.textContent=newP+"/";
+        [].forEach.call(card.querySelectorAll("[data-path]"),function(x){
+          try{
+            var pp=JSON.parse(x.dataset.path);
+            if(pp[0]==="providers" && pp[1]===oldP){ pp[1]=newP; x.dataset.path=JSON.stringify(pp); }
+          }catch(_){}
+        });
+        [].forEach.call(card.querySelectorAll("[data-name]"),function(x){
+          if(x.dataset.name===oldP) x.dataset.name=newP;
+        });
+        [].forEach.call(card.querySelectorAll("[data-pm]"),function(x){
+          if(x.dataset.pm===oldP) x.setAttribute("data-pm",newP);
+        });
+      }
+      // 模型列表缓存和「加入行」记住的供应商也跟着改名，不然下拉里这家直接变空
+      if(S.models[oldP]!==undefined){ S.models[newP]=S.models[oldP]; delete S.models[oldP]; }
+      Object.keys(S.lastProv).forEach(function(g){
+        if(S.lastProv[g]===oldP) S.lastProv[g]=newP;
+      });
+      // 页面上其它引用这个成员名的地方（路由组/概览/设置里的成员行）一并改，
+      // 不然改名不保存就去点「测试/测速」，发出去的还是旧名
+      [].forEach.call(document.querySelectorAll("[data-member]"),function(x){
+        var mv=x.getAttribute("data-member")||"";
+        if(mv===oldP) x.setAttribute("data-member",newP);
+        else if(mv.indexOf(oldP+"/")===0) x.setAttribute("data-member",newP+mv.slice(oldP.length));
+      });
+      touch();
+    }
+    return;
+  }
+  if(!el.dataset || el.dataset.path===undefined) return;
+  var path=JSON.parse(el.dataset.path);
+  var v = el.type==="checkbox" ? el.checked : el.value;
+  if(el.dataset.type==="num") v = v==="" ? "" : Number(v);
+  setPath(S.cfg, path, v);
+  if(path[0]==="listen_key" && v && S.cfg.listen_key_clear){
+    // 口令框重新输入了内容 = 用户反悔了清除操作：撤掉 clear 标记，
+    // 否则服务端 clear 优先级最高，新口令会被静默扔掉（文案承诺过可取消）
+    S.cfg.listen_key_clear=false;
+  }
+  if(path[path.length-1]==="key" && v){
+    var p=path[1];
+    if(S.cfg.providers[p]) S.cfg.providers[p].key_clear=false;
+  }
+  if(path[0]==="providers" && path[path.length-1]==="base") touch();
+  touch();
+  if(el.tagName==="SELECT"){ render(); }
+});
+document.addEventListener("change", function(ev){
+  var el=ev.target;
+  if(el.tagName==="SELECT" && el.dataset.path!==undefined){
+    setPath(S.cfg, JSON.parse(el.dataset.path), el.value);
+    touch(); render();
+  }
+  // 加入行换供应商：下拉立刻换成这家供应商的（拉过的直接显示，没拉过提示去拉）
+  var sel=el.closest && el.closest("[data-addrow]");
+  if(sel && el.tagName==="SELECT"){
+    mdropRefresh(el.closest("[data-addrow]").dataset.addrow, true);
+  }
+});
+document.addEventListener("keydown", function(ev){
+  var inp=ev.target.closest && ev.target.closest("[data-minput]");
+  if(!inp) return;
+  var row=inp.closest("[data-addrow]");
+  var panel=row.querySelector("[data-mdrop]");
+  if(!panel || panel.hidden){
+    // 面板关着（选完了或没匹配项）：回车直接按「加入」——新手填完模型名
+    // 本能就按回车，一点反应都没有会以为坏了
+    if(ev.key==="Enter" && inp.value.trim()){
+      var ab=row.querySelector('[data-act="add-member"]');
+      if(ab){ ev.preventDefault(); ab.click(); }
+    }
+    return;
+  }
+  if(ev.key==="Escape"){ mdropSet(row,false); ev.stopPropagation(); return; }
+  if(ev.key==="ArrowDown"){ ev.preventDefault(); mdropMove(row,1); return; }
+  if(ev.key==="ArrowUp"){ ev.preventDefault(); mdropMove(row,-1); return; }
+  if(ev.key==="Enter"){
+    var on=row.querySelector(".mi.on");
+    if(on){ ev.preventDefault(); mdropPick(row, on.dataset.mid); }
+    return;
+  }
+});
+
+document.addEventListener("click", async function(ev){
+  // 模型下拉的点选要赶在 [data-act] 分发前面：下拉项自己不带 data-act
+  var mi=ev.target.closest(".mi");
+  if(mi){
+    var row0=mi.closest("[data-addrow]");
+    if(row0){ mdropPick(row0, mi.dataset.mid); }
+    return;
+  }
+  // 点在下拉面板外面：把开着的下拉都收起来
+  if(!ev.target.closest(".mwrap")){
+    [].forEach.call(document.querySelectorAll("[data-mdrop]"), function(p2){
+      if(!p2.hidden) p2.hidden=true;
+    });
+  }
+  var b=ev.target.closest("[data-act]"); if(!b) return;
+  var act=b.dataset.act, c=S.cfg;
+
+  if(act==="tab"||act==="jump"||act==="goto"){
+    S.tab=b.dataset.tab;
+    // 切页先用最新状态渲染：不拉的话冷却/测速徽标还是上一个 5 秒周期的旧数据
+    await loadState();
+    render(); window.scrollTo(0,0);
+    var pg=b.dataset.grp;
+    if(pg){
+      // 组级错误（比如整组被停用）没有具体输入框可指，滚到那张卡片上闪一下
+      var card=document.querySelector('[data-grpcard="'+CSS.escape(pg)+'"]');
+      if(card){
+        card.scrollIntoView({block:"center"});
+        card.classList.add("flash");
+        setTimeout(function(){ card.classList.remove("flash"); }, 2400);
+      }
+      return;
+    }
+    var pj=b.dataset.path;
+    if(pj){
+      var want=JSON.stringify(JSON.parse(pj));
+      var hit=[].slice.call(document.querySelectorAll("[data-path]")).filter(function(x){
+        return x.dataset.path===want;
+      })[0];
+      if(hit){
+        hit.scrollIntoView({block:"center"});
+        try{ hit.focus({preventScroll:true}); }catch(_){ hit.focus(); }
+        hit.classList.add("bad");
+        setTimeout(function(){ hit.classList.remove("bad"); }, 2400);
+      }
+    }
+    return;
+  }
+  if(act==="show-err"){ showErrBox(); return; }
+  if(act==="discard"){
+    if(!await confirmBox("放弃改动？","这次改的内容会全部丢掉，回到保存前的状态。","放弃改动",true)) return;
+    await loadCfg(); render(); return;
+  }
+  if(act==="save"){ save(); return; }
+  if(act==="copy"){
+    var t=b.dataset.text;
+    var okc=false;
+    try{ await navigator.clipboard.writeText(t); okc=true; }
+    catch(e){ var ta=document.createElement("textarea"); ta.value=t; document.body.appendChild(ta);
+      ta.select(); try{ okc=document.execCommand("copy"); }catch(_){} ta.remove(); }
+    if(okc){
+      var o=b.textContent; b.textContent="已复制"; setTimeout(function(){ b.textContent=o; },900);
+    }else toast("复制失败：浏览器没给剪贴板权限，请手动选中文字复制","bad");
+    return;
+  }
+  if(act==="copy-key"){
+    fetch("/_secret?name=_listen&_="+Date.now(),{cache:"no-store"})
+      .then(function(r){ return r.json(); })
+      .then(async function(d){
+        if(!d||!d.ok){ toast((d&&d.error)||"取不到口令","bad"); return; }
+        var okc=false;
+        try{ await navigator.clipboard.writeText(d.key); okc=true; }
+        catch(e){ var ta=document.createElement("textarea"); ta.value=d.key; document.body.appendChild(ta);
+          ta.select(); try{ okc=document.execCommand("copy"); }catch(_){} ta.remove(); }
+        if(okc){
+          var o=b.textContent; b.textContent="已复制"; setTimeout(function(){ b.textContent=o; },900);
+        }else toast("复制失败：浏览器没给剪贴板权限。点旁边的「显示」取出明文，手动复制","bad");
+      })
+      .catch(function(){ toast("取不到口令","bad"); });
+    return;
+  }
+  if(act==="test"){ if(S.dirty){ toast("先保存再测：测的是已保存的配置","bad"); return; } testGroup(b.dataset.group, b); return; }
+  if(act==="speed"){
+    if(S.dirty){ toast("先保存再测速：测的是已保存的配置","bad"); return; }
+    askSpeed({member:b.dataset.member}, b, b.dataset.group, "测速中…"); return;
+  }
+  if(act==="test-one"){
+    if(S.dirty){ toast("先保存再测：测的是已保存的配置","bad"); return; }
+    testOne(b.dataset.group, b.dataset.member, b); return;
+  }
+  if(act==="speed-group"){
+    if(S.dirty){ toast("先保存再测速：测的是已保存的配置","bad"); return; }
+    askSpeed({group:b.dataset.group}, b, b.dataset.group, "测速中…"); return;
+  }
+  if(act==="sort-speed"){ sortBySpeed(b.dataset.group); return; }
+  if(act==="pull-models"){ pullModels(b.dataset.name, b); return; }
+  if(act==="pull-for"){
+    var row=b.closest("[data-addrow]"); var sel=row.querySelector("select");
+    pullModels(sel.value, b); return;
+  }
+  if(act==="eye"){
+    var inp=b.parentElement.querySelector("input");
+    var nm=b.dataset.name||"";
+    if(!inp.readOnly && !inp.dataset.mask){
+      // 用户已经点进框里输入新密钥（解锁时 data-mask 已删）：只切换明文/隐藏。
+      // 绝不动 value——这里要是藏回掩码，用户打到一半的新密钥就被抹掉了
+      var showing=inp.type==="text";
+      inp.type=showing?"password":"text";
+      b.textContent=showing?"显示":"隐藏";
+      return;
+    }
+    if(inp.dataset.mask==="1"){
+      // 掩码态：向后端取完整密钥明文展示（框还是只读，看不会碰坏）
+      fetch("/_secret?name="+encodeURIComponent(nm||"_listen")+"&_="+Date.now(),{cache:"no-store"})
+        .then(function(r){ return r.json(); })
+        .then(function(d){
+          if(!d||!d.ok){ toast(((d&&d.error)||"取不到密钥")+"（如果刚改过供应商名，先点「保存并生效」再取）","bad"); return; }
+          inp.value=d.key; inp.type="text"; delete inp.dataset.mask;
+          b.textContent="隐藏";
+          // 之前点过「清除」的，取出完整密钥等于反悔：取消清除意图
+          if(nm==="_listen"){
+            if(S.cfg.listen_key_clear){ S.cfg.listen_key=d.key; S.cfg.listen_key_clear=false; touch(); toast("已恢复口令，保存后生效","ok"); }
+          }else if(nm){
+            var pc=S.cfg.providers[nm];
+            if(pc && pc.key_clear){ pc.key=d.key; pc.key_clear=false; touch(); toast("已恢复密钥，保存后生效","ok"); }
+          }
+        })
+        .catch(function(){ toast("取不到密钥","bad"); });
+      return;
+    }
+    // 真值展示态 → 藏回掩码（或没设过密钥就回空白密码框）
+    inp.value=inp.dataset.maskv||"";
+    if(inp.dataset.maskv){ inp.dataset.mask="1"; inp.type="text"; }
+    else inp.type="password";
+    inp.readOnly=true;                 // 藏回掩码=回到只读态，不然掩码文本会被当成新密钥输进去
+    inp.placeholder="";
+    b.textContent="显示";
+    return;
+  }
+  if(act==="clear-key"){
+    var n=b.dataset.name;
+    c.providers[n].key_clear=true; c.providers[n].key="";
+    touch(); render(); toast("保存后清除（重新输入密钥可取消）","warn"); return;
+  }
+  if(act==="clear-key2"){
+    c.listen_key_clear=true; c.listen_key="";
+    touch(); render(); toast("保存后清除口令（重新输入可取消）","warn"); return;
+  }
+  if(act==="seg"){
+    setPath(c, JSON.parse(b.dataset.path), b.dataset.val);
+    touch(); render(); return;
+  }
+  if(act==="reset"){
+    c[b.dataset.key]=S.meta.defaults[b.dataset.key];
+    touch(); render(); return;
+  }
+  if(act==="add-cd"){
+    var sel=$("#cdsel"), secEl=$("#cdsec");
+    var mm=sel?sel.value:"";
+    var nn=parseInt(secEl?secEl.value:"",10);
+    if(!mm){ toast("先选一个模型","bad"); return; }
+    if(!(nn>=1&&nn<=604800)){ toast("填 1 ~ 604800 之间的秒数（7 天）","bad"); if(secEl) secEl.focus(); return; }
+    if(!c.cooldown_by_member) c.cooldown_by_member={};
+    c.cooldown_by_member[mm]=nn;
+    touch(); render();
+    toast("已给 "+mm+" 单独设成失败后冷却 "+nn+" 秒 · 保存后生效","ok");
+    return;
+  }
+  if(act==="del-cd"){
+    if(c.cooldown_by_member) delete c.cooldown_by_member[b.dataset.member];
+    touch(); render(); return;
+  }
+  if(act==="add-chain"){
+    var i=1, name="新组"+i;
+    while(c.chains[name]){ i++; name="新组"+i; }
+    c.chains[name]=[];
+    touch(); render();
+    toast("已新建「"+name+"」，往里面加模型");
+    return;
+  }
+  if(act==="del-chain"){
+    var g=b.dataset.group;
+    if(!await confirmBox("删除组「"+g+"」？","里面的成员配置会一起删掉，引用它的别名也会被删。","删除",true)) return;
+    delete c.chains[g];
+    if(c.disabled && typeof c.disabled==="object") delete c.disabled[g];
+    Object.keys(c.aliases).forEach(function(a){ if(c.aliases[a]===g) delete c.aliases[a]; });
+    if(c.default_chain===g) c.default_chain="";
+    touch(); render(); return;
+  }
+  if(act==="rename-chain"){ renameChain(b.dataset.group); return; }
+  if(act==="add-member"){
+    var g2=b.dataset.group;
+    var row=document.querySelector('[data-addrow="'+CSS.escape(g2)+'"]');
+    var prov=row.querySelector("select").value;
+    var model=row.querySelector("input").value.trim();
+    if(!prov){ toast("先选一个供应商","bad"); return; }
+    if(!model){ toast("模型名还没填","bad"); row.querySelector("input").focus(); return; }
+    var full=prov+"/"+model;
+    if(c.chains[g2].indexOf(full)>=0){ toast("这个模型已经在这个组里了","bad"); return; }
+    c.chains[g2].push(full);
+    S.lastProv[g2]=prov;
+    touch(); render();
+    var ni=document.querySelector('[data-addrow="'+CSS.escape(g2)+'"] [data-minput]');
+    // 焦点回去的同时列表自己展开（用的是缓存，不用重新拉）——
+    // 以前点完加入输入框就空了，想加下一个还得再点一次"拉模型列表"
+    if(ni){ ni.focus(); mdropRefresh(g2, true); }
+    toast("已加入「"+g2+"」，可以接着挑下一个");
+    return;
+  }
+  if(act==="del-member"){
+    var g3=b.dataset.group, i3=+b.dataset.i;
+    var item=c.chains[g3][i3]; if(item===undefined) return;
+    c.chains[g3].splice(i3,1);
+    var emptied=!c.chains[g3].length;
+    touch(); render();
+    toast(emptied?("已移出 "+item+"，组「"+g3+"」现在空了"):("已从「"+g3+"」移出 "+item),
+      emptied?"bad":"warn",
+      {label:"撤销", fn:function(){
+        var arr2=S.cfg.chains[g3];
+        if(!arr2 || arr2.indexOf(item)>=0) return;
+        arr2.splice(Math.min(i3,arr2.length),0,item);
+        touch(); render(); toast("已放回原位");
+      }});
+    return;
+  }
+  if(act==="move"){
+    var g4=b.dataset.group, i4=+b.dataset.i, d=+b.dataset.d, arr=c.chains[g4];
+    var j=i4+d; if(j<0||j>=arr.length) return;
+    var t=arr[i4]; arr[i4]=arr[j]; arr[j]=t;
+    touch(); render(); return;
+  }
+  if(act==="toggle-off"){
+    var g6=b.dataset.group, i6=+b.dataset.i;
+    var mem6=c.chains[g6]&&c.chains[g6][i6]; if(!mem6) return;
+    if(!c.disabled || typeof c.disabled!=="object" || Array.isArray(c.disabled)) c.disabled={};
+    var list6=c.disabled[g6]||[];
+    var k6=list6.indexOf(mem6);
+    if(k6>=0){
+      list6.splice(k6,1);
+      if(!list6.length) delete c.disabled[g6];
+      touch(); render();
+      toast("已在组「"+g6+"」启用 "+mem6+" · 点保存后生效","ok");
+      return;
+    }
+    var left=c.chains[g6].filter(function(x){ return x!==mem6 && list6.indexOf(x)<0; });
+    if(!left.length){
+      toast("组「"+g6+"」只剩这一个能用的，停了就没模型可试了","bad");
+      return;
+    }
+    list6.push(mem6); c.disabled[g6]=list6;
+    touch(); render();
+    toast("已在组「"+g6+"」停用 "+mem6+" · 点保存后生效，正在跑的请求不受影响","warn");
+    return;
+  }
+  if(act==="pin"||act==="unpin"){
+    // 置顶不进配置文件，点一下就生效（服务重启就忘了）——所以这里不 touch()。
+    var g5=b.dataset.group;
+    var cur=((S.state&&S.state.pins)||{})[g5];
+    var doPin=function(mem5, mins){
+      return fetch("/_pin",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({group:g5,member:mem5,minutes:mins})})
+        .then(function(r){ return r.json(); })
+        .then(function(d){
+          if(!d.ok){ toast((d.errors||["没成功"])[0],"bad"); return null; }
+          return d;
+        })
+        .catch(function(e){ toast("没成功："+(e.message||e),"bad"); return null; });
+    };
+    if(act==="unpin"){
+      await doPin(cur?cur.member:"",0); await loadState(); render();
+      toast("已取消置顶","ok"); return;
+    }
+    var i7=+b.dataset.i, mem7=c.chains[g5]&&c.chains[g5][i7];
+    if(!mem7) return;
+    if(cur&&cur.member===mem7){
+      await doPin(mem7,0); await loadState(); render(); toast("已取消置顶","ok");
+      return;
+    }
+    var v=await dialog({
+      title:"临时置顶「"+mem7+"」",
+      text:"从现在起的新请求会先试它；到期自动恢复原来的顺序。这个只存在内存里，"
+          +"不会写进配置，重启服务就忘了。",
+      input:"30", placeholder:"分钟数，1 ~ 1440",
+      ok:"置顶",
+      validate:function(val){
+        if(!/^\d+$/.test(String(val||"").trim())) return "填整数分钟数，比如 30";
+        var n=parseInt(val,10);
+        if(n<1) return "要填 1 ~ 1440 的整数分钟（取消置顶用成员行上的按钮）";
+        if(n>1440) return "最多 1440 分钟（一天），再长请直接改配置里的顺序";
+        return "";
+      }
+    });
+    if(v===null) return;
+    var mins=parseInt(v,10);
+    var res=await doPin(mem7,mins);
+    if(!res) return;
+    await loadState(); render();
+    // 用服务端算出来的剩余时间说话，避免"我填 2000 分钟，它其实只认 1440"
+    var left=res.pins&&res.pins[g5]?res.pins[g5].left:mins*60;
+    toast("已置顶 "+mem7+"，"+dur(left)+"后自动取消。","ok",
+      {label:"取消置顶", fn:function(){
+        doPin(mem7,0).then(function(){ return loadState(); }).then(render);
+      }});
+    return;
+  }
+  if(act==="add-provider"){
+    var k=1, nm="供应商"+k;
+    while(c.providers[nm]){ k++; nm="供应商"+k; }
+    c.providers[nm]={base:"",key:"",label:"",key_set:false,key_clear:false};
+    touch(); render(); toast("填好地址和密钥，再保存");
+    return;
+  }
+  if(act==="del-provider"){
+    var n2=b.dataset.name;
+    // 有组在用的时候别把人拒之门外：直接问他要不要连成员一起删。
+    // 以前只回一句"先把成员删掉"，用户得跑去每个组手动删，太折腾。
+    var used=Object.keys(c.chains).filter(function(g){ return c.chains[g].some(function(m){ return m.split("/")[0]===n2; }); });
+    if(used.length){
+      var memN=0;
+      used.forEach(function(g){ memN+=c.chains[g].filter(function(m){ return m.split("/")[0]===n2; }).length; });
+      // 删成员可能把某些组清空。全删光就一个组都不剩了，保存会被拦，
+      // 这种情况提前说清楚，别让人点了确定才发现保存不了
+      var emptied=used.filter(function(g){ return c.chains[g].every(function(m){ return m.split("/")[0]===n2; }); });
+      if(emptied.length===Object.keys(c.chains).length){
+        toast("这个供应商撑起了你所有的路由组，连成员删掉后就一个组都不剩了。先给别的组加点成员再删","bad");
+        return;
+      }
+      var pick=await dialog({
+        title:"删除供应商「"+n2+"」？",
+        text:"有 "+used.length+" 个组在用它："+used.join("、")+"，共 "+memN+" 个成员。"+
+             "可以连这些组的成员一起删掉（清空了的组也会一并删除），不用再跑去路由组一个个删。",
+        ok:"连成员一起删", danger:true
+      });
+      if(!pick) return;                    // 取消 / Esc / 点遮罩
+      var removed=0, gone=[];
+      Object.keys(c.chains).forEach(function(g){
+        var before=c.chains[g].length;
+        c.chains[g]=c.chains[g].filter(function(m){ return m.split("/")[0]!==n2; });
+        removed+=before-c.chains[g].length;
+        if(!c.chains[g].length) gone.push(g);
+      });
+      gone.forEach(function(g){
+        delete c.chains[g];
+        Object.keys(c.aliases).forEach(function(a){ if(c.aliases[a]===g) delete c.aliases[a]; });
+        if(c.disabled) delete c.disabled[g];
+        if(c.default_chain===g) c.default_chain=Object.keys(c.chains)[0]||"";
+      });
+      delete c.providers[n2];
+      touch(); render();
+      toast("已删供应商「"+n2+"」和 "+removed+" 个成员"+
+        (gone.length?"，被清空的组也删了："+gone.join("、"):"")+
+        "，点保存后生效", "ok");
+      return;
+    }
+    if(!await confirmBox("删除供应商「"+n2+"」？","只是从配置里移除，不影响上游账号。","删除",true)) return;
+    delete c.providers[n2]; touch(); render(); return;
+  }
+  if(act==="add-alias"){
+    var a1="别名1", n3=1;
+    while(c.aliases[a1]){ n3++; a1="别名"+n3; }
+    var first=Object.keys(c.chains)[0]||"";
+    if(!first){ toast("先建一个路由组","bad"); return; }
+    c.aliases[a1]=first; touch(); render(); return;
+  }
+  if(act==="del-alias"){
+    var ak=b.dataset.name, av=c.aliases[ak];
+    delete c.aliases[ak]; touch(); render();
+    // 与删成员同等待遇：可撤销。误删别名想找回只能「放弃改动」，
+    // 那会把其它所有未保存修改一起丢掉
+    toast("已删除别名「"+ak+"」","warn",{label:"撤销",fn:function(){
+      if(S.cfg.aliases && S.cfg.aliases[ak]===undefined){
+        S.cfg.aliases[ak]=av; touch(); render(); toast("已恢复");
+      }
+    }});
+    return;
+  }
+  if(act==="restore"){
+    if(!await confirmBox("恢复上一次保存前的配置？","当前的改动会丢掉，配置回到上一份。","恢复",true)) return;
+    var r=await fetch("/_restore",{method:"POST"});
+    var d=await r.json();
+    if(!d.ok){ toast((d.errors||["恢复失败"])[0],"bad"); return; }
+    await loadCfg(); await loadState(); render(); toast("已恢复上一份配置","ok"); return;
+  }
+});
+
+document.addEventListener("keydown", function(ev){
+  if((ev.ctrlKey||ev.metaKey) && ev.key==="s"){ ev.preventDefault(); if(S.dirty) save(); }
+});
+window.addEventListener("beforeunload", function(ev){
+  if(S.dirty){ ev.preventDefault(); ev.returnValue=""; }
+});
+
+/* ---------------- 启动 ---------------- */
+// 空闲判定提为共享函数：5 秒 tick 和 1 秒冷却倒数回调都要用（两个作用域，
+// 局部变量 busy 在回调里拿不到，之前引用成了 ReferenceError）
+function busyNow(){
+  // 正在打字/选字/改密钥/有未保存改动时算 busy：这轮只刷状态不重绘，
+  // 免得整页重建把光标、选区、掩码态、弹层全清掉
+  var typing = document.activeElement &&
+    /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+  // 只有选中了会被重绘的内容（#view 里的）才算 busy：弹窗/顶栏里的选区
+  // 重绘碰不到，不该因为复制了一段日志就把 5 秒刷新永久冻住
+  var selecting=false;
+  if(window.getSelection){
+    var selsel=window.getSelection();
+    if(String(selsel)){
+      var anc=selsel.anchorNode, view=document.getElementById("view");
+      selecting=!!(anc && view && (anc===view || view.contains(anc)));
+    }
+  }
+  var keying = !!document.querySelector("input[data-unlock]:not([readonly]), input[data-unlock]:not([data-mask])");
+  return S.dirty || typing || selecting || keying;
+}
+function tick(){
+  if(S.busy) return;
+  var busy = busyNow();
+  var run = busy ? Promise.resolve() : loadCfg().catch(function(){ return null; });
+  run.then(function(){ return loadState(); }).then(function(){
+    if(!busy){
+      var el=$("#livetime");
+      if(el){ var d=new Date(); el.textContent="数据更新于 "+
+        ("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2); }
+    }
+    // 服务启动时间：一眼看出现在跑的是新程序还是改代码前的旧进程
+    var ut=$("#uptimeTag");
+    if(ut && S.state && S.state.uptime){
+      var start=new Date(Date.now()-S.state.uptime*1000);
+      var hh=("0"+start.getHours()).slice(-2), mm=("0"+start.getMinutes()).slice(-2);
+      var mins=Math.floor(S.state.uptime/60);
+      ut.style.display="";
+      ut.textContent="服务启动于 "+hh+":"+mm;
+      ut.title="这个服务进程从 "+hh+":"+mm+" 跑到现在（"+dur(S.state.uptime)+"）。"+
+               "改 config.json 会自动生效，但改了 chain_router.py 要重启服务才生效";
+      if(mins<2) ut.style.color="#166534";   // 刚重启不久的标绿，好认
+      else ut.style.color="";
+    }
+    if(busy){
+      if(S.tab==="chains") refreshPins();   // 只刷置顶那几块，输入框不动
+      return;
+    }
+    // 空闲时连配置一起读（磁盘上改过的自动跟上）并整页重绘，
+    // 不用再手动点「重新读取」。配置没变时 loadCfg 会跳过重绘，开销很小。
+    render();
+  }).catch(function(){ /* 服务暂时没响应就保持现有页面 */ });
+}
+Promise.all([loadState(), loadCfg()]).then(function(){
+  render();
+  setInterval(tick, 5000);
+  // 冷却徽标倒计时：「冷却 45 秒」原地不动会让人以为卡住了。
+  // 只改文字不动 DOM 结构，不打断输入；到 0 拉一次状态把徽标换掉。
+  setInterval(function(){
+    var live=document.querySelectorAll("[data-coolleft]");
+    if(!live.length) return;
+    [].forEach.call(live,function(x){
+      var left=parseInt(x.getAttribute("data-coolleft"),10)-1;
+      if(left>0){
+        x.setAttribute("data-coolleft",left);
+        x.textContent = left>=60
+          ? "冷却 "+Math.floor(left/60)+" 分 "+(left%60)+" 秒"
+          : "冷却 "+left+" 秒";
+      }
+      else x.removeAttribute("data-coolleft");
+    });
+    if(!document.querySelector("[data-coolleft]") && (S.tab==="overview"||S.tab==="chains") && !busy)
+      loadState().then(render);
+  }, 1000);
+  // 后台标签页的定时器被浏览器钳到分钟级：切回来时倒计时虚高、状态发旧。
+  // 一回到前台就立刻拉一轮，别让人盯着假秒数等
+  document.addEventListener("visibilitychange", function(){
+    if(!document.hidden) tick();
+  });
+}).catch(function(e){
+  $("#view").innerHTML='<div class="card"><div class="empty">读不到配置：'+esc(e.message||e)+'</div></div>';
+});
+</script>
+</body>
+</html>
+"""

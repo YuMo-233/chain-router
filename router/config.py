@@ -1,0 +1,1062 @@
+"""config：配置域——全局默认、normalize、热重载、读写盘、备份轮转、
+设置页 API（public_config / config_from_ui）、思考处理模式。"""
+import hashlib
+import http.client
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import socket
+import tempfile
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unicodedata import east_asian_width
+
+from .state import *
+from . import state
+from .core import *
+from .core import _fold
+from .health import *
+# public_config 只用这一个测速小工具，整包 import 会绕圈，点名导入。
+from .speed import speed_max_tokens
+
+DEMO_CONFIG = {
+    "listen_port": 18800,
+    "listen_key": "sk-my-router",
+    "providers": {
+        "kilo": {"base": "https://api.kilo.ai/api/gateway/v1", "key": "", "label": "Kilo 免费池"},
+        "ofm":  {"base": "http://127.0.0.1:18900/v1", "key": "ofm-xxxx", "label": "本机 OFM"},
+        "trae": {"base": "http://127.0.0.1:8326/v1", "key": "", "label": "TRAE 渠道"}
+    },
+
+    "chains": {
+        "df-ofm": [
+            "kilo/nvidia/nemotron-3-ultra-550b-a55b:free",
+            "kilo/nvidia/nemotron-3.5-lightning:free"
+        ]
+    },
+
+    "aliases": {
+        "gpt-4o": "df-ofm",
+        "claude-3-5-sonnet": "df-ofm"
+    },
+    "default_chain": "df-ofm",
+
+    "silent_timeout": 45,
+    "plain_first_timeout": 90,
+    "request_timeout": 180,
+    "chain_timeout": 120,
+    "max_concurrency": 64,
+    "open_browser": True
+}
+
+
+# ------------------------------------------------------------ 配置热重载
+
+# 改完 config.json 不用重启：每次请求进来先看一眼文件改没改。
+# 一重启代价很大——所有"哪个模型坏了、还要等多久"的记录会清零，等于重新踩坑。
+CONFIG_MTIME = 0.0
+CONFIG_BAD_MTIME = 0.0     # 上次报过语法错的版本，同一个版本不重复刷屏
+CONFIG_LOCK = threading.Lock()
+
+
+def reload_config(force=False):
+    """文件变了就换掉 CONFIG（保留健康记录）。返回 True 表示这次真的重载了。
+
+    force：设置页刚写完文件，就算 mtime 撞在同一秒（有些文件系统精度只到秒）
+    也要重读，否则页面显示"已保存"，服务却还在用旧配置。
+    """
+    global CONFIG_MTIME, CONFIG_BAD_MTIME, CONFIG_GONE_WARNED
+    try:
+        mtime = os.path.getmtime(CONFIG_PATH)
+        CONFIG_GONE_WARNED = False
+    except FileNotFoundError:
+        # 文件被删了：服务继续用旧配置没问题，但一声不吭会让人
+        # 以为改配置没生效，排查半天才发现文件早没了。只提醒一次。
+        if not CONFIG_GONE_WARNED:
+            CONFIG_GONE_WARNED = True
+            log("config.json 不见了（被删了或改名了）。继续用内存里的旧配置，"
+                "把文件放回来就会自动重新加载")
+        return False
+    except OSError:
+        return False
+    if not force and mtime == CONFIG_MTIME:
+        return False
+    with CONFIG_LOCK:
+        if not force and mtime == CONFIG_MTIME:
+            return False
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                new = json.load(f)
+        except FileNotFoundError:
+            return False
+        except json.JSONDecodeError as e:
+            if mtime != CONFIG_BAD_MTIME:
+                CONFIG_BAD_MTIME = mtime
+                line = ""
+                try:
+                    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                        line = (f.readlines()[e.lineno - 1] or "").strip()
+                except Exception:
+                    pass
+                log("config.json 第 %d 行附近有问题：%s" % (e.lineno, e.msg))
+                log("   这一行是：%s" % line)
+                log("   常见原因：结尾多了/少了逗号、引号没配对、括号没闭合。现在继续用旧配置。")
+            return False
+        except Exception as e:
+            # 跟 JSON 语法错一样按 mtime 去重：同一个坏文件不该每个请求刷一行
+            if mtime != CONFIG_BAD_MTIME:
+                CONFIG_BAD_MTIME = mtime
+                log("config.json 读不了：%s（继续用旧配置）" % e)
+            return False
+        old_providers = dict(CONFIG.get("providers") or {})
+        old_port = CONFIG.get("listen_port")
+        old_conc = CONFIG.get("max_concurrency")
+        new, bad = normalize(new)
+        for b in bad:
+            log("config.json 有问题：%s" % b)
+        if not (new.get("chains") or {}) and (CONFIG.get("chains") or {}):
+            log("新配置里一个路由组都没有（改坏了吧？），先继续用旧的")
+            # 记住"这个版本已经看过并拒绝了"：不然 mtime 一直不更新，
+            # 之后每个请求都会重新解析、重新打这行日志。
+            CONFIG_MTIME = mtime
+            return False
+        set_config(new)
+        CONFIG_MTIME = mtime
+        CONFIG_BAD_MTIME = 0.0
+        log("配置已重新加载：%d 个组（%s）"
+            % (len(new.get("chains") or {}), "、".join(new.get("chains") or {}) or "空"))
+        # 已经删掉的成员，把它的健康记录也清掉，免得状态页上一直挂着幽灵条目
+        gone = set(HEALTH.snapshot()) - {m for ms in (new.get("chains") or {}).values() for m in ms}
+        if gone:
+            with HEALTH.lock:
+                for m in gone:
+                    HEALTH.state.pop(m, None)
+        # 供应商的地址/密钥改过了：之前那些失败记录已经不算数了（换 key 本来
+        # 就是为了救回来）。不清的话，人刚改完还得对着「冷却 40 分钟」干等。
+        new_providers = new.get("providers") or {}
+
+        def pget(p, k):
+            v = old_providers.get(p)
+            return v.get(k) if isinstance(v, dict) else None
+
+        dirty = {p for p in new_providers
+                 if p not in old_providers
+                 or pget(p, "base") != new_providers[p].get("base")
+                 or pget(p, "key") != new_providers[p].get("key")}
+        dirty |= set(old_providers) - set(new_providers)
+        if dirty:
+            with HEALTH.lock:
+                for m in list(HEALTH.state):
+                    if m.split("/", 1)[0] in dirty:
+                        HEALTH.state.pop(m, None)
+            log("供应商设置改过了，它们的旧故障记录已清空：%s" % "、".join(sorted(dirty)))
+        # 置顶的成员被删了/改了名：那条置顶就没意义了，留着只会在概览上
+        # 挂一条"组「x」临时置顶 y"的假消息。
+        with PINS_LOCK:
+            for g in list(PINS):
+                ms = (new.get("chains") or {}).get(g) or []
+                m = PINS[g]["member"]
+                # 成员被删掉、或者被停用了，这条置顶就永远匹配不上：
+                # 留着只会在概览上挂一条"生效中"的假消息。
+                if m not in ms or m in disabled_of(new, g):
+                    PINS.pop(g, None)
+        # 这两项是启动时定死的，改了也没用。不说清楚，人会以为已经生效了。
+        if old_port and str(new.get("listen_port")) != str(old_port):
+            log("注意：listen_port 改了要重启才生效（现在是 %s）" % old_port)
+        if old_conc and str(new.get("max_concurrency")) != str(old_conc):
+            log("注意：max_concurrency 改了要重启才生效（现在是 %s）" % old_conc)
+        return True
+
+
+# 五个超时项的默认值（normalize 坏值兜底 + 文档口径统一）。DEMO_CONFIG 里
+# 不一定全有，所以单独列一份，别靠 .get 兜出 None 来。
+TIMEOUT_DEFAULTS = {"silent_timeout": 45, "plain_first_timeout": 90,
+                    "request_timeout": 180, "chain_timeout": 120,
+                    "queue_timeout": 30}
+
+
+def normalize(cfg):
+    """
+    把「能读成 JSON 但根本没法用」的写法挑出来。
+    最常见的两种翻车：
+      "chains": {"a": "kilo/xxx"}   —— 字符串会被当成"一个字一个成员"去遍历
+      "max_concurrency": 0          —— Semaphore(0) 之后所有请求永远排不上
+    返回 (cfg, 问题列表)。能自动纠正的就地纠正，纠不了的报出来。
+    """
+    bad = []
+    if not isinstance(cfg, dict):
+        return {}, ["config.json 最外层要是一个 { ... } 对象"]
+
+    raw_port = cfg.get("listen_port")
+    if raw_port is None:
+        cfg["listen_port"] = 18800
+    else:
+        try:
+            port = int(raw_port)
+            if not (1 <= port <= 65535):
+                raise ValueError
+            cfg["listen_port"] = port
+        except Exception:
+            bad.append("listen_port 要写 1~65535 的整数，现在写的是 %r（先按 18800 跑）"
+                       % (raw_port,))
+            cfg["listen_port"] = 18800
+
+    raw_conc = cfg.get("max_concurrency")
+    if raw_conc is None:
+        cfg["max_concurrency"] = 64
+    else:
+        try:
+            conc = int(raw_conc)
+            if conc < 1:
+                raise ValueError
+            cfg["max_concurrency"] = conc
+        except Exception:
+            # 写成 0 或负数时 Semaphore 会直接抛异常，服务根本起不来。
+            # 这里兜个 64 把它救起来，但一定要说，不然人会以为自己设的是别的值。
+            bad.append("max_concurrency 要写正整数（默认 64），现在写的是 %r（先按 64 跑）"
+                       % (raw_conc,))
+            cfg["max_concurrency"] = 64
+
+    for k in ("silent_timeout", "plain_first_timeout", "request_timeout",
+              "chain_timeout", "queue_timeout"):
+        if k in cfg:
+            try:
+                v = float(cfg[k])
+                if v <= 0:
+                    raise ValueError
+                # 45 就写 45，不要写成 45.0——人打开 config.json 看到小数会愣一下
+                cfg[k] = int(v) if v.is_integer() else v
+            except Exception:
+                # 坏值不能原样留着生效：请求路径 float(CONFIG[k]) 会每发必崩
+                #（server 的排队等待、测速的静默超时都直接 float）。
+                # 像端口/并发一样回填默认值，报一条让人知道写的不是这个数。
+                d = TIMEOUT_DEFAULTS.get(k, 45)
+                bad.append("%s 要写正数（秒），现在写的是 %r（先按 %s 跑）"
+                           % (k, cfg[k], d))
+                cfg[k] = d
+
+    provs = cfg.get("providers")
+    if provs is None:
+        cfg["providers"] = {}
+    elif not isinstance(provs, dict):
+        bad.append("providers 要写成 {名字: {...}} 的对象")
+        cfg["providers"] = {}
+    else:
+        for name, c in list(provs.items()):
+            if not isinstance(c, dict):
+                bad.append("providers.%s 要写成 {...} 对象（里面放 base 和 key），"
+                           "现在写成了 %s" % (name, type(c).__name__))
+                provs.pop(name, None)
+            elif not str(c.get("base") or "").strip():
+                bad.append("providers.%s 少了 base（供应商地址）" % name)
+
+    chains = cfg.get("chains")
+    if chains is None:
+        cfg["chains"] = {}
+    elif not isinstance(chains, dict):
+        bad.append("chains 要写成 {组名: [成员, 成员]} 的对象")
+        cfg["chains"] = {}
+    else:
+        for cname, ms in list(chains.items()):
+            prob = name_problem(cname, "组名")
+            if prob:
+                bad.append(prob + "（这一组仍会加载，但建议改个名字）")
+            if not isinstance(ms, list):
+                bad.append("chains.%s 要写成数组 [...]，现在写成了 %s。"
+                           "补上左右方括号就行" % (cname, type(ms).__name__))
+                chains.pop(cname, None)
+                continue
+            for m in list(ms):
+                if not isinstance(m, str) or "/" not in m:
+                    bad.append("chains.%s 里的成员 %r 要写成 供应商/模型" % (cname, m))
+                    ms.remove(m)
+                    continue
+                if re.search(r"[\x00-\x1f]", m):
+                    log("chains.%s 里的 %r 带换行/控制字符，已忽略（这种名字只会把日志和状态页弄花）" % (cname, m))
+                    ms.remove(m)
+            if not ms:
+                bad.append("chains.%s 里一个能用的成员都没有了" % cname)
+
+    if cfg.get("aliases") is not None and not isinstance(cfg.get("aliases"), dict):
+        bad.append("aliases 要写成 {别名: 组名} 的对象")
+        cfg["aliases"] = {}
+    if isinstance(cfg.get("aliases"), dict):
+        chains_chk = cfg.get("chains") or {}
+        dead_alias = {a: t for a, t in cfg["aliases"].items()
+                      if not isinstance(t, str) or t not in chains_chk}
+        for a, t in dead_alias.items():
+            log("别名「%s」指向的组「%s」不存在，这条别名已忽略" % (a, t))
+            cfg["aliases"].pop(a, None)
+    # ---- 冷却参数（写错就忽略，别让一个错字让整个服务起不来）
+    cd = cfg.get("cooldown")
+    if cd is not None and not isinstance(cd, dict):
+        log("cooldown 要写成 {错误类型: {base,max,mult}} 的对象，已忽略")
+        cfg.pop("cooldown", None)
+    ob = cfg.get("cooldown_by_member")
+    if ob is not None:
+        if not isinstance(ob, dict):
+            log("cooldown_by_member 要写成 {供应商/模型: 秒数或 {base,max}} 的对象，已忽略")
+            cfg.pop("cooldown_by_member", None)
+        else:
+            clean = {}
+            for m, v in ob.items():
+                if not isinstance(m, str) or "/" not in m:
+                    log("cooldown_by_member 的键 %r 要写成 供应商/模型，已忽略" % (m,))
+                    continue
+                # NaN/Infinity 是合法 JSON（json.loads 不挑），但 int(NaN) 会炸；
+                # 不拦住的话整个热重载每请求崩一次，服务直接瘫痪。
+                if isinstance(v, float) and not math.isfinite(v):
+                    log("cooldown_by_member.%s 是 NaN/Infinity，已忽略" % m)
+                    continue
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    clean[m] = int(v)
+                elif isinstance(v, dict):
+                    item = {}
+                    for f in ("base", "max", "mult"):
+                        x = v.get(f)
+                        if isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0:
+                            item[f] = x
+                    if item:
+                        clean[m] = item
+                else:
+                    log("cooldown_by_member.%s 的值看不懂，已忽略" % m)
+            cfg["cooldown_by_member"] = clean
+    ft = cfg.get("fail_threshold")
+    if ft is not None:
+        try:
+            cfg["fail_threshold"] = max(1, min(int(ft), 10))
+        except Exception:
+            log("fail_threshold 要写 1~10 的整数，已按 1 处理")
+            cfg["fail_threshold"] = 1
+    smt = cfg.get("speed_max_tokens")
+    if smt is not None:
+        try:
+            cfg["speed_max_tokens"] = max(8, min(int(smt), 512))
+        except Exception:
+            log("speed_max_tokens 要写 8~512 的整数，已按 32 处理")
+            cfg["speed_max_tokens"] = 32
+    hs = cfg.get("heal_on_success")
+    if hs is not None and hs not in ("step", "reset"):
+        log("heal_on_success 只能是 step（成功降一级）或 reset（成功即清零），"
+            "现在写的是 %r，已按 step 处理" % (hs,))
+        cfg["heal_on_success"] = "step"
+
+    # disabled 是"按组停用"：{"组名": ["供应商/模型", ...]}。
+    # 老版本存的是全局数组，这里自动翻译成按组（语义不变：以前就是全停）。
+    # 这些问题只用 log 提示、不算 bad —— 它们都能安全纠正，
+    # 而 normalize 的 bad 会让"保存"直接失败，没必要为一段历史格式挡住人。
+    dis = cfg.get("disabled")
+    chains_now = cfg.get("chains") or {}
+    if isinstance(dis, list):
+        members_off = {x for x in dis if isinstance(x, str)}
+        cfg["disabled"] = {}
+        for gname, ms in chains_now.items():
+            keep = [m for m in ms if m in members_off]
+            if keep:
+                cfg["disabled"][gname] = keep
+        if members_off:
+            log("disabled 以前是全局名单，已按组自动改写成 %s"
+                "（以后请用 {组名: [成员]} 的写法）"
+                % json.dumps(cfg["disabled"], ensure_ascii=False))
+    elif isinstance(dis, dict):
+        clean = {}
+        for gname, ms in dis.items():
+            if gname not in chains_now:
+                log("disabled 里的组「%s」已经不存在了，这一项已忽略" % gname)
+                continue
+            if not isinstance(ms, list):
+                log("disabled.%s 要写成数组 [...]，现在写成了 %s，已忽略"
+                    % (gname, type(ms).__name__))
+                continue
+            live = set(chains_now[gname])
+            keep = []
+            for m in ms:
+                if not isinstance(m, str):
+                    continue
+                if m not in live:
+                    log("disabled.%s 里的 %r 不在这组里，已忽略" % (gname, m))
+                    continue
+                if m not in keep:
+                    keep.append(m)
+            if keep:
+                clean[gname] = keep
+        cfg["disabled"] = clean
+    elif dis is not None:
+        log("disabled 要写成 {组名: [成员]} 的对象（旧版是全局数组），"
+            "现在写成了 %s，已忽略" % type(dis).__name__)
+        cfg["disabled"] = {}
+    apply_thinking_mode(cfg)
+    return cfg, bad
+
+
+# ------------------------------------------------------------ 思考处理模式
+# 页面只暴露一个「思考处理」单选（标准/纯净/兼容），把 6 个旧开关收敛掉。
+# 内部仍用旧键运行（那些链路全部冒烟过），模式 → 键的映射在这里统一覆写；
+# 低频高级项（思考字段名、历史思考回传）页面不显示，config.json 手改可用。
+
+THINKING_MODES = ("standard", "pure", "compat")
+
+
+def thinking_mode_of(cfg):
+    m = str(cfg.get("thinking_mode") or "").lower()
+    if m in THINKING_MODES:
+        return m
+    # 旧配置迁移：按旧键的显著状态推导模式
+    if cfg.get("drop_thinking"):
+        return "pure"
+    if cfg.get("merge_reasoning_content"):
+        return "compat"
+    return "standard"
+
+
+def apply_thinking_mode(cfg):
+    """模式 → 内部生效键的统一映射。旧配置只覆写与模式强冲突的两个键
+    （drop/merge），thinking_as_content 等保留原值——pure 下 fill 本来就
+    会被 thinking_forwardable 拦住、compat 下 merge 分支替代 fill，
+    行为都正确，不必覆盖用户显式改过的值。"""
+    m = thinking_mode_of(cfg)
+    cfg["thinking_mode"] = m
+    if m == "pure":
+        cfg["drop_thinking"] = True
+        cfg["merge_reasoning_content"] = False
+    elif m == "compat":
+        cfg["drop_thinking"] = False
+        cfg["merge_reasoning_content"] = True
+    else:
+        cfg["drop_thinking"] = False
+        cfg["merge_reasoning_content"] = False
+    return m
+
+
+# ------------------------------------------------------------ 状态页的「设置」
+
+# 页面能改的项。白名单：前端就算乱塞别的键，也写不进 config.json。
+UI_KEYS = ("listen_port", "listen_key", "providers", "chains", "aliases",
+           "default_chain", "silent_timeout", "plain_first_timeout",
+           "request_timeout", "chain_timeout", "queue_timeout",
+           "max_concurrency", "open_browser", "show_prompt", "thinking_as_content",
+           "split_embedded_think", "listen_key_auto", "reasoning_field",
+           "drop_thinking", "keep_reasoning_in_history", "merge_reasoning_content",
+           "thinking_mode",
+           "disabled", "cooldown", "cooldown_by_member",
+           "fail_threshold", "heal_on_success", "speed_max_tokens",
+           "speed_think_headroom", "session_affinity")
+
+DEFAULTS = {
+    "listen_port": 18800, "max_concurrency": 64, "queue_timeout": 30,
+    "fail_threshold": 1, "speed_max_tokens": 32,
+    "silent_timeout": 45, "plain_first_timeout": 90,
+    "request_timeout": 180, "chain_timeout": 120,
+    "session_affinity": True,
+}
+
+NAME_BAD = re.compile(r"[/\\<>\"\']")     # 组名/供应商名里出现这些，拼出来的成员没法解析
+NAME_MAX = 64                              # 名字还要当模型名用，太长客户端会截断
+
+
+def name_problem(name, what="组名"):
+    """名字能不能用来拼成员名 / 当模型名。返回一句人话，没问题返回空串。"""
+    if not name:
+        return "%s不能空着" % what
+    if len(name) > NAME_MAX:
+        return "%s「%s…」太长了（最多 %d 个字）" % (what, name[:12], NAME_MAX)
+    if re.search(r"[\x00-\x1f]", name):
+        return "%s里不能有换行、制表符这类控制字符" % what
+    hit = NAME_BAD.search(name)
+    if hit:
+        return "%s「%s」里不能含 %s 这几个字符" % (what, name, hit.group(0))
+    return ""
+
+
+def mask_secret(s):
+    """掩码：sk-abcdefgh12345678 → sk-abc…5678。太短的只留最后 4 位。"""
+    s = (s or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 10:
+        return "••••" + s[-4:]
+    return s[:6] + "…" + s[-4:]
+
+
+def public_config():
+    """给页面看的配置。密钥本身绝不下发，只给掩码和「有没有」。"""
+    provs = {}
+    for name, c in (CONFIG.get("providers") or {}).items():
+        c = c if isinstance(c, dict) else {}
+        provs[name] = {"base": c.get("base") or "", "label": c.get("label") or "",
+                       "key_set": bool(c.get("key")),
+                       "key_mask": mask_secret(c.get("key"))}
+    sp = CONFIG.get("show_prompt", "short")
+    return {
+        "listen_port": CONFIG.get("listen_port") or 18800,
+        "listen_key_set": bool((CONFIG.get("listen_key") or "").strip()),
+        "listen_key_mask": mask_secret(CONFIG.get("listen_key")),
+        "listen_key_auto": bool(CONFIG.get("listen_key_auto")),
+        "providers": provs,
+        "chains": {k: list(v) for k, v in (CONFIG.get("chains") or {}).items()},
+        "aliases": dict(CONFIG.get("aliases") or {}),
+        "default_chain": CONFIG.get("default_chain") or "",
+        "max_concurrency": CONFIG.get("max_concurrency") or 64,
+        "queue_timeout": CONFIG.get("queue_timeout") or 30,
+        "silent_timeout": CONFIG.get("silent_timeout") or 45,
+        "plain_first_timeout": CONFIG.get("plain_first_timeout") or 90,
+        "request_timeout": CONFIG.get("request_timeout") or 180,
+        "chain_timeout": CONFIG.get("chain_timeout") or 120,
+        "show_prompt": "full" if sp is True else ("off" if sp in (False, "off", "none") else "short"),
+        "open_browser": CONFIG.get("open_browser", True),
+        "thinking_as_content": CONFIG.get("thinking_as_content", True),
+        "split_embedded_think": CONFIG.get("split_embedded_think", True),
+        "reasoning_field": (CONFIG.get("reasoning_field") or "reasoning_content"),
+        "drop_thinking": CONFIG.get("drop_thinking", False),
+        "keep_reasoning_in_history": CONFIG.get("keep_reasoning_in_history", False),
+        "merge_reasoning_content": CONFIG.get("merge_reasoning_content", False),
+        "thinking_mode": thinking_mode_of(CONFIG),
+        "disabled": {g: list(v) for g, v in (CONFIG.get("disabled") or {}).items() if v},
+        # 下发"合并后的实际生效值"，页面上看到的就是真的在用的
+        "cooldown": cooldown_table(CONFIG),
+        "cooldown_by_member": dict(CONFIG.get("cooldown_by_member") or {}),
+        "fail_threshold": fail_threshold(CONFIG),
+        "heal_on_success": CONFIG.get("heal_on_success") or "step",
+        "speed_max_tokens": speed_max_tokens(CONFIG),
+        "speed_think_headroom": bool(CONFIG.get("speed_think_headroom")),
+    }
+
+
+def config_from_ui(raw, old):
+    """
+    前端表单 → 可以直接写盘的 config。
+    返回 (cfg, 错误[], 提醒[])。有错误就一个字节都不写。
+    密钥的特殊约定：传空字符串 = 沿用旧的；key_clear=true = 清空。
+    """
+    errs, warns = [], []
+    if not isinstance(raw, dict):
+        return None, ["提交的内容不是对象"], []
+
+    def num(key, lo, hi, cast, label, must=False):
+        v = raw.get(key)
+        if v in ("", None):
+            if must:
+                errs.append("%s 不能空着" % label)
+                return None
+            return DEFAULTS.get(key)
+        try:
+            v = cast(v)
+        except Exception:
+            errs.append("%s 要填数字，现在填的是 %r" % (label, raw.get(key)))
+            return None
+        if not (lo <= v <= hi):
+            errs.append("%s 要在 %s ~ %s 之间" % (label, lo, hi))
+            return None
+        return v
+
+    cfg = {}
+    cfg["listen_port"] = num("listen_port", 1, 65535, int, "端口", must=True)
+    cfg["max_concurrency"] = num("max_concurrency", 1, 1000, int, "同时进行的请求数", must=True)
+    for k, label in (("queue_timeout", "排队最多等"), ("silent_timeout", "流式首字超时"),
+                     ("plain_first_timeout", "非流式首字超时"),
+                     ("request_timeout", "单次读取超时"), ("chain_timeout", "整组总时限")):
+        cfg[k] = num(k, 1, 3600, float, label)
+        if cfg[k] is not None:
+            cfg[k] = int(cfg[k]) if float(cfg[k]).is_integer() else cfg[k]
+
+    raw_key = raw.get("listen_key")
+    if raw.get("listen_key_clear"):
+        cfg["listen_key"] = ""
+        cfg["listen_key_auto"] = False
+    else:
+        old_listen = (old.get("listen_key") or "").strip()
+        s = raw_key.strip() if isinstance(raw_key, str) else ""
+        if s and s == mask_secret(old_listen):
+            s = ""          # 掩码原样传回来 = 页面上没动过，沿用旧的
+            if old_listen:
+                warns.append("接口口令提交的值和掩码长得一样，已当作没改动沿用旧口令；"
+                             "如果你真要把口令设成这个字符串，换个写法再存")
+        cfg["listen_key"] = s or old_listen
+        # 用户亲手粘了新口令 → 「程序自动生成」的标记就不作数了；
+        # 掩码原样传回（没动过）或留空 → 保持原标记
+        cfg["listen_key_auto"] = bool(old.get("listen_key_auto")) and not s
+
+    # ---- 供应商
+    old_provs = old.get("providers") or {}
+    provs_in = raw.get("providers")
+    if not isinstance(provs_in, dict) or not provs_in:
+        errs.append("至少要留一个供应商")
+        provs_in = {}
+    provs = {}
+    for name, p in provs_in.items():
+        name = str(name or "").strip()
+        p = p if isinstance(p, dict) else {}
+        if not name:
+            errs.append("有个供应商名字空着")
+            continue
+        prob = name_problem(name, "供应商名")
+        if prob:
+            errs.append(prob)
+            continue
+        base = str(p.get("base") or "").strip()
+        if not base:
+            errs.append("供应商「%s」没填接口地址" % name)
+        elif not re.match(r"^https?://", base):
+            errs.append("供应商「%s」的地址要以 http:// 或 https:// 开头" % name)
+        label = str(p.get("label") or "").strip()
+        oldp = old_provs.get(name) if isinstance(old_provs.get(name), dict) else {}
+        if p.get("key_clear"):
+            key = ""
+        else:
+            newkey = p.get("key")
+            s = newkey.strip() if isinstance(newkey, str) else ""
+            if s and s == mask_secret(oldp.get("key") or ""):
+                s = ""      # 掩码原样传回来 = 页面上没动过，沿用旧的
+                if oldp.get("key"):
+                    warns.append("供应商「%s」提交的密钥和掩码长得一样，已当作没改动沿用旧密钥；"
+                                 "如果你真要把密钥设成这个字符串，换个写法再存" % name)
+            key = s or (oldp.get("key") or "")
+        item = {"base": base, "key": key}
+        if label:
+            item["label"] = label
+        # cache_breakpoints 是 provider 级高级开关（打 Anthropic 提示缓存断点）：
+        # 页面没有控件，提交里没有就从旧配置继承，别把用户手改的配置洗掉
+        cb = p.get("cache_breakpoints")
+        if cb is None:
+            cb = oldp.get("cache_breakpoints")
+        if cb:
+            item["cache_breakpoints"] = True
+        provs[name] = item
+
+    # ---- 路由组
+    chains_in = raw.get("chains")
+    if not isinstance(chains_in, dict):
+        errs.append("路由组数据格式不对")
+        chains_in = {}
+    chains = {}
+    for gname, members in chains_in.items():
+        gname = str(gname or "").strip()
+        if not gname:
+            errs.append("有个路由组名字空着")
+            continue
+        prob = name_problem(gname, "组名")
+        if prob:
+            errs.append(prob)
+            continue
+        if isinstance(members, str):
+            members = [members]
+        if not isinstance(members, list) or not members:
+            errs.append("路由组「%s」里一个模型都没有" % gname)
+            continue
+        picked = []
+        for m in members:
+            m = m.strip() if isinstance(m, str) else ""
+            if not m:
+                continue
+            if "/" not in m:
+                errs.append("组「%s」里的「%s」要写成 供应商/模型" % (gname, m))
+                continue
+            pn, mn = m.split("/", 1)
+            if pn not in provs:
+                errs.append("组「%s」里的「%s」用到了不存在的供应商「%s」" % (gname, m, pn))
+                continue
+            if not mn.strip():
+                errs.append("组「%s」里的「%s」没写模型名" % (gname, m))
+                continue
+            if m in picked:
+                warns.append("组「%s」里 %s 重复了，已自动去掉重复的那项" % (gname, m))
+                continue
+            picked.append(m)
+        if picked:
+            chains[gname] = picked
+        elif gname not in chains:
+            errs.append("组「%s」改完之后是空的" % gname)
+
+    # ---- 别名 / 默认组
+    aliases_in = raw.get("aliases")
+    if not isinstance(aliases_in, dict):
+        aliases_in = {}
+    aliases = {}
+    for a, t in aliases_in.items():
+        a, t = str(a or "").strip(), str(t or "").strip()
+        if not a:
+            continue
+        if t not in chains:
+            errs.append("别名「%s」指向的组「%s」不存在" % (a, t))
+            continue
+        prob = name_problem(a, "别名")
+        if prob:
+            errs.append(prob)
+            continue
+        if a in chains:
+            # 先查组名再查别名的解析顺序是定死的，重名别名就是永远命不中的死配置
+            errs.append("别名「%s」跟一个路由组重名，客户端写这个名字时永远走组。换个名字" % a)
+            continue
+        aliases[a] = t
+
+    if not errs:
+        seen = {}
+        for gname in chains:
+            k = _fold(gname)
+            if k in seen:
+                warns.append("组「%s」和「%s」只在大小写/空格/下划线上有差别，"
+                             "客户端写模糊的名字时可能打到另一个组"
+                             % (seen[k], gname))
+            else:
+                seen[k] = gname
+    if not chains and not errs:
+        # 全部组被删光时，磁盘上就只剩一个空配置，重启后客户端每个请求都 400。
+        # 页面上"删除组"是正常操作，但删到最后一个要拦住。
+        errs.append("至少要留一个路由组。一个都不留的话，客户端发来的请求会全部报错；"
+                    "真想清空请手动改 config.json")
+    dflt = str(raw.get("default_chain") or "").strip()
+    if dflt and dflt not in chains:
+        errs.append("默认组「%s」不存在" % dflt)
+        dflt = ""
+    if not dflt and chains:
+        dflt = next(iter(chains))
+
+    sp = raw.get("show_prompt", "short")
+    if sp in (True, "full", "true"):
+        cfg["show_prompt"] = True
+    elif sp in (False, "off", "none", "false"):
+        cfg["show_prompt"] = False
+    else:
+        cfg["show_prompt"] = "short"
+    cfg["open_browser"] = bool(raw.get("open_browser", True))
+    # 会话亲和：同一会话尽量打同一个成员，让上游隐式提示缓存命中。默认开。
+    # 页面没有控件，提交里永远没有这个键——不继承旧值的话，手改 config.json
+    # 设的 false 一保存就被洗回 true
+    cfg["session_affinity"] = bool(raw.get("session_affinity",
+                                           old.get("session_affinity", True)))
+    cfg["thinking_as_content"] = bool(raw.get("thinking_as_content", True))
+    cfg["split_embedded_think"] = bool(raw.get("split_embedded_think", True))
+    # 思考处理：页面只传模式单选（thinking_mode），drop/merge 两个键由
+    # normalize 里的 apply_thinking_mode 按模式覆写。低频高级项页面不显示，
+    # 从旧配置继承——用户手改 config.json 的值不会被页面保存冲掉。
+    tm = str(raw.get("thinking_mode") or "").lower()
+    cfg["thinking_mode"] = tm if tm in THINKING_MODES else "standard"
+    cfg["reasoning_field"] = ("reasoning" if raw.get("reasoning_field") == "reasoning"
+                              else (old.get("reasoning_field") or "reasoning_content"))
+    cfg["keep_reasoning_in_history"] = bool(old.get("keep_reasoning_in_history", False))
+
+    cfg["providers"] = provs
+    cfg["chains"] = chains
+    cfg["aliases"] = aliases
+    if dflt:
+        cfg["default_chain"] = dflt
+
+    if errs:
+        return None, errs, warns
+
+    # 再过一遍 normalize：万一上面漏了什么写法，这里还有一道，宁可报错也不写坏文件。
+    cfg, bad = normalize(cfg)
+    if bad:
+        return None, bad, warns
+
+    # ---- 停用名单（按组）
+    # 只认「现在真的还在这个组里」的成员。改过组名或删过成员之后，
+    # 老名单里会留一堆已经不存在、永远匹配不上的 id，越攒越长。
+    if "disabled" in raw:
+        dis_in = raw.get("disabled")
+    else:
+        # 没带这个字段（脚本 / 旧页面缓存）时沿用磁盘上的，而不是当成"全部启用"
+        dis_in = old.get("disabled") or {}
+    dis = {}
+    if isinstance(dis_in, list):
+        # 老页面传来的全局数组：翻译成"这些成员在哪个组就停哪个组"
+        want = {x for x in dis_in if isinstance(x, str)}
+        for gname, ms in (cfg.get("chains") or {}).items():
+            keep = [m for m in ms if m in want]
+            if keep:
+                dis[gname] = keep
+    elif isinstance(dis_in, dict):
+        for gname, ms in dis_in.items():
+            gname = str(gname or "").strip()
+            if gname not in (cfg.get("chains") or {}):
+                warns.append("停用名单里的组「%s」不存在，已忽略" % gname)
+                continue
+            if not isinstance(ms, list):
+                errs.append("组「%s」的停用名单要写成数组" % gname)
+                continue
+            keep = []
+            for m in ms:
+                m = m.strip() if isinstance(m, str) else ""
+                if not m:
+                    continue
+                if m not in cfg["chains"][gname]:
+                    warns.append("组「%s」里没有 %s，停用名单里这一项已忽略" % (gname, m))
+                    continue
+                if m not in keep:
+                    keep.append(m)
+            if keep:
+                if len(keep) >= len(cfg["chains"][gname]):
+                    warns.append("组「%s」的成员全被停用了，请求会直接报错——"
+                                 "留一个能用的更保险" % gname)
+                dis[gname] = keep
+    else:
+        errs.append("停用名单格式不对：要写成 {组名: [成员]}")
+    cfg["disabled"] = dis
+
+    # ---- 冷却与恢复
+    cd = {}
+    cd_in = raw.get("cooldown")
+    if cd_in is None:
+        # 没带就沿用磁盘上的（脚本/旧页面提交不该把冷却表清回默认值）
+        cd_in = old.get("cooldown") or {}
+    cd_in = cd_in if isinstance(cd_in, dict) else {}
+    for k in ("quota", "auth", "transient", "missing", "request", "other"):
+        v = cd_in.get(k)
+        if not isinstance(v, dict):
+            continue
+        item = {}
+        for f, lo, hi, unit in (("base", 1, 86400, "起始秒数"),
+                                ("max", 1, 604800, "封顶秒数"),
+                                ("mult", 1, 10, "每次倍数")):
+            try:
+                x = float(v.get(f))
+            except Exception:
+                errs.append("冷却「%s」的%s要填数字" % (k, unit))
+                continue
+            if not (lo <= x <= hi):
+                errs.append("冷却「%s」的%s要在 %s ~ %s 之间" % (k, unit, lo, hi))
+                continue
+            item[f] = x if f == "mult" else int(x)
+        if "base" in item and "max" in item and item["max"] < item["base"]:
+            errs.append("冷却「%s」的封顶不能比起始还短" % k)
+        if item:
+            cd[k] = item
+    if cd:
+        cfg["cooldown"] = cd
+
+    # 单独给某个模型设冷却：页面上填秒数；配置文件里还允许 {base,max,mult}
+    ovs = {}
+    ov_in = raw.get("cooldown_by_member")
+    if ov_in is None:
+        # 没带这个字段就沿用磁盘上的：脚本/旧页面提交时不该把单独冷却悄悄清掉
+        ov_in = old.get("cooldown_by_member") or {}
+    if isinstance(ov_in, dict):
+        live = {m for ms in (cfg.get("chains") or {}).values() for m in ms}
+        for m, v in ov_in.items():
+            m = str(m or "").strip()
+            if m not in live:
+                warns.append("单独冷却里的「%s」不在任何组里，已忽略" % m)
+                continue
+            if isinstance(v, dict):
+                item = {}
+                for f in ("base", "max", "mult"):
+                    x = v.get(f)
+                    if isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0:
+                        item[f] = x
+                if item:
+                    ovs[m] = item
+                continue
+            try:
+                sec = int(float(v))
+            except Exception:
+                errs.append("「%s」的单独冷却要填整数秒" % m)
+                continue
+            if not (1 <= sec <= 604800):
+                errs.append("「%s」的单独冷却要在 1 ~ 604800 秒（7 天）之间" % m)
+                continue
+            ovs[m] = sec
+    if ovs:
+        cfg["cooldown_by_member"] = ovs
+
+    thr_in = raw.get("fail_threshold")
+    if thr_in is None or thr_in == "":
+        thr_in = old.get("fail_threshold") or 1     # 没带就沿用旧值
+    try:
+        thr = int(thr_in)
+    except Exception:
+        errs.append("「连续失败几次才冷却」要填整数")
+        thr = 1
+    if not (1 <= thr <= 10):
+        errs.append("「连续失败几次才冷却」要在 1 ~ 10 之间")
+        thr = 1
+    cfg["fail_threshold"] = thr
+    hs_in = raw.get("heal_on_success")
+    if hs_in is None or hs_in == "":
+        hs_in = old.get("heal_on_success") or "step"
+    cfg["heal_on_success"] = "reset" if hs_in == "reset" else "step"
+    smt_in = raw.get("speed_max_tokens")
+    if smt_in is None or smt_in == "":
+        smt_in = old.get("speed_max_tokens") or 32
+    try:
+        smt = int(smt_in)
+    except Exception:
+        errs.append("「测速请求最多输出」要填整数")
+        smt = 32
+    if not (8 <= smt <= 512):
+        errs.append("「测速请求最多输出」要在 8 ~ 512 之间（太小量不准，太大会费额度）")
+        smt = 32
+    cfg["speed_max_tokens"] = smt
+    cfg["speed_think_headroom"] = bool(raw.get("speed_think_headroom", False))
+
+    return cfg, errs, warns
+
+
+def file_version():
+    """
+    配置文件的内容指纹。页面保存时带上它，服务端一比对就知道
+    "你编辑的这半小时里，别人（另一个窗口、或者你手改文件）动过没有"。
+    """
+    try:
+        with open(CONFIG_PATH, "rb") as f:
+            return hashlib.sha1(f.read()).hexdigest()[:12]
+    except Exception:
+        return ""
+
+
+BACKUP_DIR = os.path.join(os.path.dirname(CONFIG_PATH), "backups")
+BACKUP_KEEP = 10
+
+
+def rotate_backup():
+    """
+    每次保存前留一份带时间戳的快照。
+    只留一份 .bak 的话，连改两次坏配置就再也回不到好版本了——那才是真要命。
+    """
+    try:
+        if not os.path.exists(CONFIG_PATH):
+            return
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        dst = os.path.join(BACKUP_DIR, "config-%s.json" % stamp)
+        # 同一秒内保存两次时别互相覆盖
+        i = 1
+        while os.path.exists(dst):
+            dst = os.path.join(BACKUP_DIR, "config-%s-%d.json" % (stamp, i))
+            i += 1
+        shutil.copyfile(CONFIG_PATH, dst)
+        files = sorted(f for f in os.listdir(BACKUP_DIR)
+                       if f.startswith("config-") and f.endswith(".json")
+                       and os.path.isfile(os.path.join(BACKUP_DIR, f)))
+        for f in files[:-BACKUP_KEEP]:
+            try:
+                os.remove(os.path.join(BACKUP_DIR, f))
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def write_config(cfg):
+    """
+    原子写：唯一临时文件 → 自检 → 备份旧版 → 替换。
+
+    以前用的是固定的 config.json.tmp：两个人同时保存时，一个刚 os.replace 走，
+    另一个的句柄还指着那个路径，轻则 500，重则把半截内容落到正式文件上，
+    而 .bak 是从这份坏文件复制的，等于连安全网一起坏掉。现在临时文件名每次唯一，
+    整段流程上锁，替换前还要自己读回来解析一遍。
+    """
+    with SAVE_LOCK:
+        data = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+        json.loads(data)          # 序列化结果自己都读不回来就别写了
+        # 有人喜欢把 config.json 做成软链（比如挂到同步盘）。os.replace 会
+        # 把链接本身替换成普通文件，同步盘就脱钩了——写到链接的终点去。
+        target = CONFIG_PATH
+        if os.path.islink(CONFIG_PATH):
+            target = os.path.realpath(CONFIG_PATH)
+            log("config.json 是软链接，实际写入 %s" % target)
+        folder = os.path.dirname(target) or "."
+        fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=folder)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            with open(tmp, "r", encoding="utf-8") as f:
+                json.loads(f.read())      # 落盘之后再读一遍，磁盘满/编码错能在这里发现
+            if os.path.exists(CONFIG_PATH):
+                try:
+                    shutil.copyfile(CONFIG_PATH, CONFIG_PATH + ".bak")
+                except Exception:
+                    pass
+                rotate_backup()
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
+
+
+def random_listen_key():
+    return "sk-router-" + secrets.token_urlsafe(18)
+
+
+def ensure_listen_key():
+    """
+    config.json 里从来没写过 listen_key 这个键，就生成一个随机口令替用户补上。
+    写过（哪怕是空字符串）= 用户自己设过或主动清过，一个字都不动。
+    返回 True 表示这次生成并写盘了。
+    """
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return False
+    if not isinstance(raw, dict) or "listen_key" in raw:
+        return False
+    raw["listen_key"] = random_listen_key()
+    raw["listen_key_auto"] = True     # 页面据此标注「这串是程序生成的」
+    try:
+        write_config(raw)
+    except Exception as e:
+        log("自动生成接口口令没写成：%s" % e)
+        return False
+    reload_config(force=True)
+    log("config.json 里没写 listen_key，已自动生成随机口令；客户端接入时带上它，"
+        "在状态页「怎么接进客户端」里可以复制")
+    return True
+
+
+def load_config():
+    """读配置；有语法错就把位置和那一行打出来，不要一崩了之。"""
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except json.JSONDecodeError as e:
+        print("")
+        print("config.json 第 %d 行第 %d 列写错了：%s" % (e.lineno, e.colno, e.msg))
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                line = (f.readlines()[e.lineno - 1] or "").rstrip()
+            print("   这一行是：%s" % line)
+            print("   " + " " * (len("   这一行是：") - 2) + "^")
+        except Exception:
+            pass
+        print("")
+        print("常见原因：上一行结尾少了逗号、多了一个逗号、引号没配对、括号没闭合。")
+        bak = CONFIG_PATH + ".bak"
+        if os.path.exists(bak):
+            try:
+                with open(bak, "r", encoding="utf-8") as f:
+                    json.load(f)
+                print("旁边有一份完好的备份 %s ——把它复制成 config.json 就能先跑起来。" % bak)
+            except Exception:
+                pass
+        print("改好再运行一次。")
+        return None
+    except FileNotFoundError:
+        print("找不到配置文件：%s" % CONFIG_PATH)
+        return None
+    except Exception as e:
+        print("config.json 读不了：%s" % e)
+        return None
+    cfg, bad = normalize(raw)
+    if bad:
+        print("")
+        print("config.json 有几处写不对，程序没法正常跑：")
+        for b in bad:
+            print("   · %s" % b)
+        print("")
+        print("（能自动纠正的已经改了；上面这些改好再运行。）")
+        if not cfg.get("chains"):
+            return None
+    return cfg
+

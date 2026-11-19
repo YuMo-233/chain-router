@@ -1,0 +1,826 @@
+"""core：全局常量、日志、组解析、错误识别与解释、judge、上游请求、
+思考处理全家、HTTP 基础异常——被其余所有模块共享的底层。"""
+import hashlib
+import http.client
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import socket
+import tempfile
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unicodedata import east_asian_width
+
+from .state import *
+from . import state        # 亲和表 AFFINITY 要跨函数就地读写，用模块属性引用
+
+def log(msg):
+    print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+
+
+def remember(row, count=True):
+    """
+    记一条调用。count=False 用于页面上的「测一下」——那是体检，不是真实流量，
+    算进成功率会让概览显示"成功 1 / 100%"，人还以为自己跑通了什么。
+    """
+    with LOG_LOCK:
+        LOG.insert(0, row)
+        del LOG[80:]
+    if not count:
+        return
+    if row.get("result") == "成功":
+        STATS["ok"] += 1
+    else:
+        STATS["fail"] += 1
+
+
+
+def chain_names():
+    return list((CONFIG.get("chains") or {}).keys())
+
+
+def disabled_of(cfg, group):
+    """
+    某个组里被停用的成员集合。
+
+    停用是"组内"概念：同一个 供应商/模型 在 A 组停用，不影响它在 B 组继续用。
+    配置里存成 {"组名": ["供应商/模型", ...]}。老版本存的是全局数组，加载时
+    normalize 会翻译成按组的形式，这里再兜一层兼容。
+    """
+    d = (cfg or {}).get("disabled")
+    if isinstance(d, dict):
+        return {x for x in (d.get(group) or []) if isinstance(x, str)}
+    if isinstance(d, list):
+        return {x for x in d if isinstance(x, str)}
+    return set()
+
+
+class AmbiguousGroup(Exception):
+    """一个名字同时对得上好几个组：不能瞎猜，要让调用方看到候选。"""
+    def __init__(self, name, names):
+        self.name = name
+        self.names = names
+        Exception.__init__(self, name)
+
+
+def _fold(n):
+    """大小写 / 空格 / 下划线都不计较时的比较键。"""
+    return (n or "").lower().replace(" ", "-").replace("_", "-")
+
+
+def _match_name(name):
+    """
+    组名 / 别名 → 组名；找不到返回 None。
+    先只按大小写不敏感比一遍（"CHAT" → chat），再退一步做空格/下划线折叠。
+    折叠阶段如果命中多个组（同时存在 "a b" 和 "a-b"），直接报歧义：
+    以前是静默取第一个，改个配置顺序就会悄悄打到另一个组。
+    """
+    name = (name or "").strip()
+    if not name:
+        return None
+    chains = CONFIG.get("chains") or {}
+    aliases = CONFIG.get("aliases") or {}
+    if name in chains:
+        return name
+    if name in aliases:
+        return aliases[name]
+    low = name.lower()
+    low_hits = [c for c in chain_names() if c.lower() == low]
+    if len(low_hits) > 1:
+        raise AmbiguousGroup(name, sorted(low_hits))
+    if low_hits:
+        return low_hits[0]
+    alow_hits = sorted({k for k in aliases if k.lower() == low})
+    if len(alow_hits) > 1:
+        raise AmbiguousGroup(name, alow_hits)
+    if alow_hits:
+        return aliases[alow_hits[0]]
+    folded = _fold(name)
+    hits = [c for c in chain_names() if _fold(c) == folded]
+    if len(hits) > 1:
+        raise AmbiguousGroup(name, sorted(hits))
+    if hits:
+        return hits[0]
+    ahit = sorted({v for k, v in aliases.items() if _fold(k) == folded})
+    if len(ahit) > 1:
+        raise AmbiguousGroup(name, ahit)
+    if ahit:
+        return ahit[0]
+    return None
+
+
+def resolve_group(wanted):
+    """
+    把客户端传来的 model 变成一个组名。
+
+    组名就是模型名——用户起什么名字，客户端里就填什么，不加前缀。
+    老的 combo:组名 写法照样认（已经配好的客户端不用改），只是页面和
+    /v1/models 都不再提它了。先按原名精确匹配，再考虑剥前缀，这样
+    万一真有人把组名起成 "combo:xxx"，也不会被自己的前缀吃掉。
+    """
+    name = (wanted or "").strip()
+    if not name:
+        return (CONFIG.get("default_chain") or "").strip(), True
+    hit = _match_name(name)
+    if hit:
+        return hit, False
+    if name.lower().startswith("combo:"):
+        hit = _match_name(name[6:])
+        if hit:
+            return hit, False
+    return name, False
+
+
+def suggest_group(name):
+    """组名打错时，猜他想要哪个。"""
+    names = chain_names()
+    if not names:
+        return ""
+    import difflib
+    hit = difflib.get_close_matches(name, names, n=1, cutoff=0.5)
+    have = "、".join(names)
+    if hit:
+        return "你是不是想要「%s」？现有的组：%s" % (hit[0], have)
+    return "现有的组：%s" % have
+
+
+def first_ask(body):
+    """从 messages 里捞最后一句用户说的话，截短，用来在日志里认出是哪次对话。"""
+    msgs = body.get("messages") or []
+    for m in reversed(msgs):
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, list):
+            c = "".join(b.get("text", "") for b in c if isinstance(b, dict))
+        if isinstance(c, str) and c.strip():
+            return c.strip().replace("\n", " ")[:26]
+    return ""
+
+
+def client_wants_stream(body):
+    return bool(body.get("stream"))
+
+
+# ------------------------------------------------------------ 错误文案识别
+
+# 顺序有意义：先鉴权，再额度，再模型缺失，再请求问题，最后才是临时故障
+ERROR_WORDS = [
+    ("auth", ("invalid api key", "unauthorized", "authentication failed", "no permission",
+              "token expired", "token invalid", "invalid token", "expired",
+              "密钥", "未授权", "无权访问", "过期")),
+    ("quota", ("insufficient", "no quota", "quota exceeded", "credit balance",
+               "out of credit", "free usage limit", "exceeded your current",
+               "余额", "额度", "积分", "欠费", "已用完")),
+    ("missing", ("model not found", "does not exist", "no available", "not supported",
+                 "unsupported model", "模型不存在", "无可用", "不支持该模型")),
+    ("request", ("context length", "maximum context", "too long", "content policy",
+                 "content filter", "safety system", "审核", "上下文长度")),
+    ("transient", ("rate limit", "too many requests", "overloaded", "temporarily",
+                   "bad gateway", "service unavailable", "timeout",
+                   "限流", "繁忙", "不可用", "频繁", "饱和", "过载", "访问量过大")),
+]
+
+
+# 解释型：出现这些，说明它在讲概念、讲道理，不是在报错。
+# 「错误的原因有三个」「HTTP 429 表示请求过多」都属此类。用户越是在排查
+# 问题，越容易撞上这种回答——误伤它等于把健康模型冷却掉，还吃掉内容。
+EXPLAIN_WORDS = ("是", "就是", "表示", "指的是", "意思", "意味着", "原因", "因为",
+                 "用于", "用来", "例如", "比如", "可以", "通常", "一般", "所谓",
+                 "定义", "说明", "表明", "判断", "导致", "引起", "所以", "因此",
+                 "的时候", "时，", "时,", "时会",
+                 "means", "refers to", "is a", "is an", "for example", "such as")
+
+# 强宣告：祈使口吻，报错话术的典型特征。注意不能用单字「请」——「请求过多」
+# 「申请额度」里都有「请」，会把正常句子全判成报错。
+STRONG_WORDS = ("请稍", "请重", "请联", "请检", "请确", "请更", "请充", "请升",
+                "请先", "请登", "请您", "请使用", "请提供", "请确保", "请刷新",
+                "请等待", "稍后", "稍候", "重新登录", "重新获取", "重新申请",
+                "please", "try again", "contact")
+
+# 弱宣告：正常叙述里也可能出现（「过期的牛奶」「余额不足怎么翻译」），
+# 单独不足以定罪，得配上额度/密钥这类上下文。
+WEAK_WORDS = ("无效", "过期", "失效", "已用完", "已超出", "已达", "不足",
+              "不可用", "无法", "failed", "exceeded", "invalid", "expired",
+              "denied", "forbidden", "重试", "再试", "充值", "续费", "升级", "开通")
+
+# 明确的故障名词：短句里出现基本就是报错
+HARD_WORDS = ("失败", "错误", "异常", "不可用", "报错", "被拒绝", "繁忙", "限流",
+              "过载", "饱和", "too many requests", "failed", "error", "exception",
+              "bad gateway", "service unavailable", "not found", "overloaded")
+
+# 只有出现在「账户/密钥/余额」旁边，才敢把额度类文案当报错
+ACCOUNT_RE = re.compile(r"(\bkey\b|\btoken\b|\bapi\b|密钥|账户|账号|余额|额度|"
+                        r"积分|配额|\bcredit\b|\bquota\b|\baccount\b|\bbilling\b)")
+
+UPSTREAM_WORDS = ("上游", "接口", "服务", "网关", "upstream", "gateway", "server", "api")
+
+SENT_END = "。！？.!?~）)」】"
+# 中文正常句子常以这些语气词收尾，裸错误话术很少这么写
+SOFT_END = "了的吗呢吧啊"
+
+
+# ------------------------------------------------------------ 结构化错误信号
+# 上游在错误体里给的 type / code 是枚举值，比 message 文本可靠得多。这是唯一
+# 「不用猜」的接口：
+#   OpenAI   {"error": {"message": "...", "type": "insufficient_quota"}}
+#   Anthropic {"type": "error", "error": {"type": "overloaded_error"}}
+# 客户端把错误染成红字，认的也是这套枚举，不是正文里写了什么。
+ERROR_TYPE_MAP = {
+    # 额度
+    "insufficient_quota": "quota", "quota_exceeded": "quota", "billing_hard_limit_reached": "quota",
+    "rate_limit_exceeded": "quota", "rate_limit_error": "quota", "rate_limit": "quota",
+    "free_usage_limit": "quota", "payment_required": "quota",
+    # 鉴权
+    "authentication_error": "auth", "invalid_api_key": "auth", "permission_error": "auth",
+    "insufficient_permissions": "auth", "account_deactivated": "auth",
+    "invalid_authentication": "auth", "unauthorized": "auth", "forbidden": "auth",
+    # 模型不存在
+    "model_not_found": "missing", "not_found_error": "missing", "does_not_exist": "missing",
+    # 请求本身的问题
+    "invalid_request_error": "request", "invalid_request": "request",
+    "context_length_exceeded": "request", "request_too_large": "request",
+    "content_policy_violation": "request", "validation_error": "request",
+    # 临时故障
+    "server_error": "transient", "api_error": "transient", "internal_server_error": "transient",
+    "overloaded_error": "transient", "service_unavailable": "transient",
+    "upstream_error": "transient", "timeout": "transient",
+}
+
+
+def kind_from_error_obj(err):
+    """
+    从结构化错误体里读类型。读不到就返回空串，交给文本兜底。
+    先看 type，再看 code —— 有些中转只填 code。
+    """
+    if not isinstance(err, dict):
+        return ""
+    for key in ("type", "code", "status", "error_type"):
+        v = err.get(key)
+        if isinstance(v, int):
+            v = str(v)
+        if not isinstance(v, str):
+            continue
+        k = v.strip().lower().replace("-", "_").replace(" ", "_")
+        if k in ERROR_TYPE_MAP:
+            return ERROR_TYPE_MAP[k]
+        # 有的中转写成 "insufficient_quota_error" 这种带后缀的
+        for pat, kind in ERROR_TYPE_MAP.items():
+            if k.startswith(pat):
+                return kind
+    return ""
+
+
+def classify_text(text):
+    low = (text or "").lower()
+    for kind, words in ERROR_WORDS:
+        if any(w in low for w in words):
+            return kind
+    return "other"
+
+
+def looks_like_error(text):
+    """
+    判断一段「正文」其实是伪装成回答的报错。
+
+    两条铁律：
+      1. 宁可漏判，不可误伤。漏判的后果是用户看到一句错话；误伤的后果是
+         健康模型被冷却、内容被吞掉，用户完全不知道发生了什么。
+      2. 报错有语气。真报错在命令你（请稍后重试、请联系管理员），或者在
+         陈述失效状态（额度已用完）。正常回答在解释（429 表示……）。
+         所以先看有没有「解释腔」，再看有没有「命令腔」。
+    """
+    t = (text or "").strip()
+    if not t or len(t) > 400:
+        # 长文本不动：正经回答动辄上千字，里面出现「失败」「error」太正常
+        return False
+    low = t.lower()
+
+    # 整段就是个 JSON 报错体
+    if low.startswith("{") and '"error"' in low:
+        return True
+
+    explain = any(w in low for w in EXPLAIN_WORDS)
+    strong = any(w in low for w in STRONG_WORDS)
+    weak = any(w in low for w in WEAK_WORDS)
+    kind = classify_text(t)
+
+    # 「上游 502」这种短到只剩状态码的
+    if len(t) < 20 and re.search(r"\b(4\d\d|5\d\d)\b", t) and any(u in low for u in UPSTREAM_WORDS):
+        return True
+
+    # 报错腔的开头必须带分隔符：「错误：」「Error:」。
+    # 裸的「错误的原因是……」不算，那是在解释。
+    head = low[:40].lstrip(" *`#>[]")
+    if re.match(r"^(error|错误|失败|exception|traceback|bad request|forbidden|"
+                r"unauthorized|invalid api key|服务异常|请求失败|调用失败|接口异常)"
+                r"\s*[:：\-]", head):
+        return True
+
+    # 带 HTTP 状态码 + 报错词
+    if any(c in low for c in ("http 4", "http 5", " 401", " 403", " 429", " 500",
+                              " 502", " 503")) and any(
+            w in low for w in ("http", "status", "code", "error", "错误", "失败")):
+        if strong or not explain:
+            return True
+
+    # 解释腔且没有命令口吻：放过
+    if explain and not strong:
+        return False
+
+    # 额度 / 鉴权 / 模型不存在：得提到账户或密钥，才当报错。
+    # 光有弱信号不够——「这个 key 已经过期了」可能只是模型在跟你聊天；
+    # 要么带命令口吻，要么明确对着「你/您」说。
+    if kind in ("quota", "auth", "missing") and ACCOUNT_RE.search(low):
+        if strong or (weak and re.search(r"[您你]", low)):
+            return True
+
+    # 限流 / 过载：必须有命令口吻（「请稍后重试」）
+    if kind == "transient" and strong:
+        return True
+
+    # 明确故障词 + 命令口吻
+    if strong and any(h in low for h in HARD_WORDS):
+        return True
+
+    # 最后一档：很短、没有句末标点、又带故障词——「服务繁忙」「密钥无效」
+    if len(t) < 60 and t[-1] not in SENT_END and t[-1] not in SOFT_END:
+        if any(h in low for h in HARD_WORDS):
+            return True
+        if kind in ("quota", "auth", "missing"):
+            return True
+    return False
+
+def human_left(sec):
+    """1906 秒比 32 分钟难懂，统一转成人话。"""
+    sec = int(max(0, sec))
+    if sec < 60:
+        return "%d 秒" % sec
+    if sec < 3600:
+        return "%d 分钟" % (sec // 60)
+    return "%.1f 小时" % (sec / 3600.0)
+
+
+
+def judge(data):
+    """
+    看一个 200 响应的内容到底算不算成功。
+    返回 (ok, kind, reason)。
+    """
+    if not isinstance(data, dict):
+        return False, "transient", "返回不是 JSON 对象"
+    err = data.get("error")
+    if err:
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        msg = str(msg or err)[:150]
+        # 超长优先于枚举映射：流内 error / 200 包裹 error 体里也写着超长
+        # 文案，不在这里认出来，裁剪重试就永远轮不到（枚举表把
+        # context_length_exceeded 归 request，两条路径行为会分裂）
+        if is_context_exceeded(msg):
+            return False, "context", msg
+        # 上游自己说了 type/code，就不用猜文本了
+        kind = kind_from_error_obj(err) or classify_text(msg)
+        return False, kind, msg
+    choices = data.get("choices")
+    if not choices:
+        # 少数上游把结果放在别的字段。但这里同样可能是报错文案，得先过一遍，
+        # 否则 {"content":"余额不足，请充值"} 这种会被当成成功，还把健康记录清零。
+        for k in ("output_text", "text", "content"):
+            v = data.get(k)
+            if isinstance(v, str) and v.strip():
+                if looks_like_error(v):
+                    return False, classify_text(v), v[:120].replace("\n", " ")
+                return True, "", ""
+        return False, "transient", "没有 choices"
+    choice = choices[0] if isinstance(choices[0], dict) else {}
+    msg = choice.get("message") or {}
+    content = msg.get("content")
+    if isinstance(content, list):
+        content = "".join(b.get("text", "") for b in content if isinstance(b, dict))
+    content = (content or "").strip() if isinstance(content, str) else ""
+    if msg.get("tool_calls"):
+        return True, "", ""
+    # 模型拒答：这是正常的模型行为，不是故障。判失败会把一个听话的模型
+    # 冷却掉，用户下一轮直接被跳过，还以为是模型坏了。
+    refusal = msg.get("refusal")
+    if isinstance(refusal, str) and refusal.strip():
+        return True, "", ""
+    if choice.get("finish_reason") == "content_filter":
+        return True, "", ""
+    if not content:
+        # 思考型模型（Nemotron / o 系列 / R1 这类）可能把 token 全烧在思考上，
+        # 正文确实是空的，但模型本身是好的。这种情况不能判失败，否则会把
+        # 一个健康的模型直接冷却掉——这是最容易误伤的地方。
+        think = msg.get("reasoning_content") or msg.get("reasoning") or ""
+        if isinstance(think, list):
+            think = "".join(b.get("text", "") for b in think if isinstance(b, dict))
+        if isinstance(think, str) and think.strip():
+            log("注意：正文为空，但模型输出了思考内容（max_tokens 可能给小了）")
+            return True, "", ""
+        if choice.get("finish_reason") == "length":
+            log("注意：正文为空，finish_reason=length（被 max_tokens 截断）")
+            return True, "", ""
+        return False, "other", "空回复"
+    if looks_like_error(content):
+        return False, classify_text(content), content[:120].replace("\n", " ")
+    return True, "", ""
+
+
+def _http_body(err):
+    """
+    HTTPError 的 body 只能读一次，第二次读回来是空的。
+    之前 classify_exc 读一遍、explain 再读一遍，日志里的上游原话就全丢了，
+    只剩一句 "HTTP 400"——用户根本没法判断是 key 错了还是模型名错了。
+    """
+    if not hasattr(err, "_body"):
+        try:
+            err._body = err.read()
+        except Exception:
+            err._body = b""
+    return err._body
+
+
+def retry_after_of(err):
+    """上游明确说了 Retry-After 就听它的，比自己拍的指数退避准。
+    返回 None 表示上游没给这个头；0 也是有效值（意思是"马上可以再试"），
+    两种情况必须分开——把 0 当成"没给"就会错误地走指数退避。"""
+    h = getattr(err, "headers", None)
+    if not h:
+        return None
+    v = h.get("Retry-After") or h.get("retry-after")
+    try:
+        return max(0, int(float(v)))
+    except Exception:
+        return None
+
+
+def classify_exc(err):
+    if isinstance(err, urllib.error.HTTPError):
+        body = _http_body(err).decode("utf-8", "ignore")
+        # 先读上游给的结构化枚举：400 里也可能写着 insufficient_quota，
+        # 500 里也可能写着 model_not_found。光看状态码会判错，枚举不会。
+        struct = ""
+        try:
+            obj = json.loads(body)
+            if isinstance(obj, dict):
+                inner = obj.get("error")
+                struct = (kind_from_error_obj(inner if isinstance(inner, dict) else obj)
+                          or kind_from_error_obj(obj))
+        except Exception:
+            pass
+
+        if err.code in (401, 403):
+            return "auth", "HTTP %d" % err.code
+        if err.code == 402:
+            return "quota", "HTTP 402 余额不足"
+        if err.code == 429:
+            # 429 有两种命：每分钟限流（等一会儿就好）和额度用完（等多久都白搭）。
+            # 文案分得出来就分开，分不出来按"额度用完"处理——宁可多等一会儿，
+            # 也别又回到"没额度的模型每 15 秒撞一次"的老路上。
+            if struct == "transient":
+                return "transient", "HTTP 429 频率限制"
+            low = body.lower()
+            if any(w in low for w in ("per minute", "rpm", "tpm", "per-min", "每分钟")):
+                return "transient", "HTTP 429 频率限制"
+            return "quota", "HTTP 429 额度或频率用尽"
+        if err.code >= 500:
+            # 有的中转把一切都包成 500，只有 error.type 说得出真话
+            if struct in ("quota", "auth", "missing", "request"):
+                return struct, "HTTP %d（%s）" % (err.code, struct)
+            return "transient", "HTTP %d" % err.code
+        if err.code == 404:
+            # 404 基本都是「这个模型在这个供应商下架了 / 地址多写了一层」，
+            # 属成员自己的毛病，换下一个还有救。要是当成请求错误直接终止，
+            # 整组就被一个死成员拖死了——而 404 恰好是最常见的死法。
+            # 归 missing（而不是 other）：最终回给客户端的形状就是 404 +
+            # model_not_found，比一句笼统的"上游错误"有用。换人行为不变——
+            # 只有 kind == "request" 才会终止整组。
+            return "missing", "HTTP 404 模型不存在或地址不对"
+        if err.code in (400, 413, 422):
+            # 上下文超长：请求属性不是成员属性，不冷却（settle 跳过），
+            # 换下一个成员还有救——组里可能有大窗口的模型
+            if is_context_exceeded(body):
+                return "context", "HTTP %d 上下文超长" % err.code
+            # 请求错误一般是成员自己不吃这个参数，换下一个还有救。但如果枚举
+            # 说的是额度/鉴权，那就是整组的事，得按那个冷却。
+            if struct and struct != "request":
+                return struct, "HTTP %d（%s）" % (err.code, struct)
+            return "request", "HTTP %d" % err.code
+        return struct or "other", "HTTP %d" % err.code
+    if isinstance(err, (TimeoutError, socket.timeout)):
+        return "transient", "超时"
+    if isinstance(err, urllib.error.URLError):
+        return "transient", "连不上"
+    # 上游把连接掐了、TLS 握手到一半断了、读到的字节数不够——都算临时故障，
+    # 不是这个成员"坏了"，过一会儿再来大概率又好。
+    if isinstance(err, (ConnectionError, http.client.RemoteDisconnected,
+                        http.client.IncompleteRead)):
+        return "transient", "连接被上游中断"
+    if isinstance(err, ValueError):
+        return "other", str(err)[:120]
+    return "other", type(err).__name__
+
+
+def explain(err):
+    kind, short = classify_exc(err)
+    if isinstance(err, urllib.error.HTTPError):
+        raw = _http_body(err).decode("utf-8", "ignore")
+        # 上游多半回的是 JSON。把 error.message 拆出来给人看，
+        # 整段 {"error": {...}} 甩在页面上没人读得下去
+        try:
+            j = json.loads(raw)
+            msg = j.get("error")
+            msg = msg.get("message") if isinstance(msg, dict) else msg
+            if isinstance(msg, str) and msg.strip():
+                return "%s %s" % (short, msg.strip().replace("\n", " ")[:150])
+        except Exception:
+            pass
+        if raw.strip():
+            return "%s %s" % (short, raw.strip().replace("\n", " ")[:160])
+        return "%s %s" % (short, err.reason or "")
+    return "%s %s" % (short, err)
+
+
+# ------------------------------------------------------------ 上游请求
+
+def split_member(member, cfg=None):
+    cfg = cfg if cfg is not None else CONFIG
+    if "/" not in member:
+        raise ValueError("成员要写成 供应商/模型：%s" % member)
+    name, model = member.split("/", 1)
+    if name not in (cfg.get("providers") or {}):
+        raise ValueError("供应商 %s 没在 providers 里定义" % name)
+    return name, model
+
+
+def join_url(base, tail):
+    base = (base or "").rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    return base + tail
+
+
+def upstream(member, body, stream, budget=None, cfg=None):
+    # cfg 是这个请求进入时的配置快照：中途在页面上保存新配置，
+    # 不能把正在跑的这次请求换成另一套 base/key/超时。
+    cfg = cfg if cfg is not None else CONFIG
+    pname, model = split_member(member, cfg)
+    conf = cfg["providers"][pname]
+    payload = dict(body)
+    payload["model"] = model
+    payload["stream"] = stream
+    if conf.get("cache_breakpoints"):
+        # provider 级高级开关：给 system+最后一条消息打 Anthropic 提示缓存断点
+        payload = with_cache_breakpoints(payload)
+    req = urllib.request.Request(
+        join_url(conf.get("base"), "/v1/chat/completions"),
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Authorization": "Bearer " + (conf.get("key") or ""),
+                 "x-api-key": conf.get("key") or "",
+                 "Content-Type": "application/json"},
+        method="POST",
+    )
+    # 流式：等响应头的时间也算"首字静默"，所以这里就用 silent_timeout。
+    # 非流式：整段生成可能很久，用 plain_first_timeout（比流式宽松，但也是有限的）。
+    wait = (cfg.get("silent_timeout", 45) if stream
+            else cfg.get("plain_first_timeout", 90))
+    if budget:
+        # 整组只剩 20 秒了，就别让这一个成员独占 180 秒
+        wait = max(2, min(wait, budget))
+    return urllib.request.urlopen(req, timeout=wait)
+
+
+def read_timeout(resp, seconds):
+    try:
+        resp.fp.raw._sock.settimeout(seconds)
+        return True
+    except Exception:
+        return False
+
+
+# ------------------------------------------------------------ HTTP
+
+class ClientGone(Exception):
+    pass
+
+
+# 错误类别 → 客户端认识的形状。状态码别乱给：429 让 SDK 退避，401 让人去改
+# key，404 让人知道模型下架了。一律 502 的话，用户只能看到"服务器错误"。
+KIND_TO_TYPE = {"quota": "insufficient_quota", "auth": "authentication_error",
+                "missing": "model_not_found", "request": "invalid_request_error",
+                "transient": "server_error", "other": "upstream_error",
+                "context": "context_length_exceeded"}
+KIND_TO_CODE = {"quota": 429, "auth": 401, "missing": 404, "request": 400,
+                "transient": 503, "other": 502, "context": 400}
+
+
+# 一个组里几个成员同时坏，回给客户端哪个原因？
+# 原则：挑最能指导下一步动作的那个。额度用尽要退避，key 错了要去改，
+# 模型没了要改配置——这三种都比"服务器打了个嗝"更该被看见。
+# context 排在 request 旁边：超长也是请求属性，但换人可能有救（窗口更大的成员）。
+KIND_RANK = ["auth", "quota", "missing", "request", "context", "transient", "other"]
+
+
+# 超长（上下文窗口超限）的跨厂商识别字符串表——LiteLLM exception_mapping 同款思路。
+# 只收高置信度的标记，太宽泛的（"too long" 之类）容易把参数错误误判成超长。
+CTX_MARKS = (
+    "maximum context length",          # OpenAI
+    "prompt is too long",              # Anthropic
+    "context_length_exceeded",         # OpenAI 错误枚举
+    "exceeds the available context size",   # llama.cpp
+    # 注意不要收 "exceeds the maximum number of tokens" 这类：它会连
+    # 「max_tokens 超上限」的参数错误一起吞——那是改参数能解决的事，
+    # 误判成 context 会白裁一轮历史
+    "context window full", "context window of",
+    "input length exceeds", "input tokens exceed",
+    "上下文长度", "超出上下文",
+)
+
+
+def is_context_exceeded(text):
+    """上游的报错文本像不像「上下文超长」。body 里搜就行，不用解析 JSON。"""
+    low = (text or "").lower()
+    return any(m in low for m in CTX_MARKS)
+
+
+TRIM_RATIO = 0.75
+"""超长裁剪的预算比例：裁到出问题时的 75%，留出输出和估算误差的余量。
+不追求精确 token 计数——chars 估算法对裁剪重试足够，LiteLLM trim_messages
+用真 tokenizer 也只是把比例卡得更准而已。"""
+
+
+def _msg_chars(m):
+    """消息的粗略字符量。str content 直取；多模态块数组累加 text 字段；
+    tool_calls 的 arguments/name 也算——它们都是会被裁掉的真实上下文，
+    只数 str 会把图片/工具消息当 0 字「免费」丢掉，budget 全失真。"""
+    n = 0
+    c = m.get("content")
+    if isinstance(c, str):
+        n += len(c)
+    elif isinstance(c, list):
+        for b in c:
+            if isinstance(b, dict):
+                n += len(str(b.get("text") or ""))
+    for tc in m.get("tool_calls") or []:
+        if isinstance(tc, dict):
+            f = tc.get("function") or {}
+            n += len(str(f.get("arguments") or "")) + len(str(f.get("name") or ""))
+    return n
+
+
+def trim_messages_to_budget(body):
+    """超长时的降级重试材料：裁剪 messages，保三样——
+    ① system 全保留（超预算也不丢，宁可后面还是超）；② 尾部连续 tool 链
+    原样保留（裁掉 tool response 会破坏 tool_call 配对，上游直接 400）；
+    ③ 中段从头丢（丢尾部的对话记忆损失最小——LiteLLM 同方向），且
+    assistant(tool_calls)+其后连续 tool 当**原子组**丢——丢到链中间会留下
+    孤儿 tool 消息，上游一律 400，本可救回的请求反而全灭。
+    裁完必须还剩 user 轮：全丢光等于交出空会话，不如不裁让上游报原始错。
+    任何异常返回 None：宁可让上游报原始错误，也不自己弄出个坏请求。"""
+    try:
+        msgs = body.get("messages")
+        if not isinstance(msgs, list) or len(msgs) < 3:
+            return None
+        total = sum(_msg_chars(m) for m in msgs)
+        if total <= 0:
+            return None
+        budget = int(total * TRIM_RATIO)
+        # 尾部 tool 链：tool 回复 / 携带 tool_calls 的 assistant 连续段
+        keep_tail = 0
+        for m in reversed(msgs):
+            r = m.get("role")
+            if r == "tool" or (r == "assistant" and m.get("tool_calls")):
+                keep_tail += 1
+            else:
+                break
+        head = 0
+        while head < len(msgs) and msgs[head].get("role") == "system":
+            head += 1
+        systems = msgs[:head]
+        mid = msgs[head:len(msgs) - keep_tail] if keep_tail else msgs[head:]
+        tail = msgs[len(msgs) - keep_tail:] if keep_tail else []
+        # mid 切成原子组：tool 链整组一起丢
+        groups = []
+        i = 0
+        while i < len(mid):
+            m = mid[i]
+            if m.get("role") == "assistant" and m.get("tool_calls"):
+                g = [m]
+                i += 1
+                while i < len(mid) and mid[i].get("role") == "tool":
+                    g.append(mid[i])
+                    i += 1
+                groups.append(g)
+            else:
+                groups.append([m])
+                i += 1
+        used = total              # 剩余估算：从全量开始，丢一组减一组
+        drop = 0
+        for g in groups:
+            if used <= budget:
+                break
+            used -= sum(_msg_chars(x) for x in g)
+            drop += 1
+        if not drop:
+            return None
+        kept = [x for g in groups[drop:] for x in g]
+        # 空壳（没有 user 轮）宁可交白卷也不发：上游要么 400 要么答非所问
+        if not kept or not any(x.get("role") == "user" for x in kept + tail):
+            return None
+        nb = dict(body)
+        nb["messages"] = systems + kept + tail
+        return nb
+    except Exception:
+        return None
+
+
+# ---- 会话亲和：同一会话的连续请求尽量打到同一个成员上，让上游的
+# 隐式提示缓存（prompt cache）能命中——会话漂到别的成员就全量重付 prompt。
+# 依据是会话内容 hash（system + 首条 user），不是客户端 IP/key（都一样）。
+
+def session_hash(body):
+    try:
+        msgs = body.get("messages") or []
+        first_user = next((m for m in msgs if m.get("role") == "user"), None)
+        sys0 = next((m for m in msgs if m.get("role") == "system"), None)
+        u = first_user.get("content") if isinstance(first_user, dict) else ""
+        s = sys0.get("content") if isinstance(sys0, dict) else ""
+        key = (str(s)[:200] + "\x00" + str(u)[:300]).encode("utf-8", "ignore")
+        return hashlib.sha1(key).hexdigest()
+    except Exception:
+        return ""
+
+
+def take_affinity(sess, members, health):
+    """这个会话最近跑在哪个成员上？还在名单里且不在冷却就返回它（不移出名单），
+    调用方把它提到最前。过期/不在名单/在冷却都返回 None，走正常换人。"""
+    with state.AFFINITY_LOCK:
+        rec = state.AFFINITY.get(sess)
+        if not rec:
+            return None
+        if time.time() - rec.get("at", 0) > state.AFFINITY_TTL:
+            state.AFFINITY.pop(sess, None)
+            return None
+        m = rec.get("member")
+    # snapshot 在锁外调（health 有自己的锁，锁里套锁容易锁序倒置）
+    if m in members and (health.snapshot().get(m, {}) or {}).get("left", 0) <= 0:
+        return m
+    return None
+
+
+def record_affinity(sess, member):
+    if not sess or not member:
+        return
+    now = time.time()
+    with state.AFFINITY_LOCK:
+        state.AFFINITY[sess] = {"member": member, "at": now}
+        # 写入顺手清过期：亲和表不该无限长大（清理与写入同锁，不会并发炸迭代）
+        for k in [k for k, v in state.AFFINITY.items()
+                  if now - v.get("at", 0) > state.AFFINITY_TTL]:
+            state.AFFINITY.pop(k, None)
+
+
+def with_cache_breakpoints(payload):
+    """provider 开了 cache_breakpoints：给 system 和最后一条消息打
+    Anthropic cache_control 断点（很多 OpenAI 兼容聚合商原样透传给
+    Anthropic，能吃到提示缓存）。content 得转成块数组形状；形状改不动的
+    （非字符串 content）原样返回，绝不弄坏请求。
+    两个硬约束：tool 角色的消息不碰（转块数组会破坏 tool_result 形状）；
+    断点总数封顶 2——Anthropic 最多 4 个 cache_control 块，多条 system
+    全打必 400。"""
+    try:
+        msgs = payload.get("messages")
+        if not isinstance(msgs, list) or not msgs:
+            return payload
+        n = len(msgs)
+        marks = 0
+        out = []
+        changed = False
+        for i, m in enumerate(msgs):
+            c = m.get("content")
+            if (m.get("role") != "tool" and marks < 2
+                    and isinstance(c, str) and c
+                    and (m.get("role") == "system" or i == n - 1)):
+                m = dict(m)
+                m["content"] = [{"type": "text", "text": c,
+                                 "cache_control": {"type": "ephemeral"}}]
+                marks += 1
+                changed = True
+            out.append(m)
+        if not changed:
+            return payload
+        p = dict(payload)
+        p["messages"] = out
+        return p
+    except Exception:
+        return payload
+
+
+
