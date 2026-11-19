@@ -198,6 +198,16 @@ select.inp{appearance:none;background-image:url("data:image/svg+xml;utf8,<svg xm
 .mem .why{font-size:11.5px;color:var(--dim2);max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mem .ops{display:flex;gap:1px;opacity:.8;transition:.12s;flex-wrap:wrap;justify-content:flex-end}
 .mem:hover .ops{opacity:1}
+/* 拖动排序：只有小把手能起拖。整行都能拖的话，手机上上下滑页面会误触成拖动 */
+.mem .grip{width:18px;height:22px;flex:none;display:flex;align-items:center;justify-content:center;
+  color:#c3c8d0;cursor:grab;font-size:13px;letter-spacing:-2px;user-select:none;
+  touch-action:none;border-radius:5px}
+.mem .grip:hover{background:#eef1f5;color:#6b7280}
+.mem .grip:active{cursor:grabbing}
+.mem.dragging{opacity:.55;background:#fff;box-shadow:0 6px 20px rgba(0,0,0,.12);border-radius:10px;z-index:5}
+.mem.dropbefore{box-shadow:inset 0 3px 0 -1px var(--brand)}
+.mem.dropafter{box-shadow:inset 0 -3px 0 -1px var(--brand)}
+@media (hover:none){ .mem .grip{color:#9aa1ab} }
 /* 逐个测试的结果列表 */
 .tlist{margin:8px 0 10px;border:1px solid var(--line);border-radius:9px;overflow:hidden}
 .trow{display:flex;align-items:center;gap:8px;padding:7px 12px;font-size:12.5px;
@@ -265,6 +275,12 @@ th{text-align:left;font-size:11.5px;color:var(--dim);font-weight:600;padding:7px
   background:#fafbfc;border-bottom:1px solid var(--line2);white-space:nowrap}
 td{padding:8px 12px;border-bottom:1px solid var(--line2);font-size:13px;vertical-align:middle}
 tr:last-child td{border-bottom:0}
+/* 分页条：跟表格同宽，右边对齐。条数多时才出现（一页就装下时不占位置） */
+.pager{display:flex;align-items:center;gap:8px;padding:10px 18px;
+  border-top:1px solid var(--line2);flex-wrap:wrap}
+.pager .dim2{font-size:11.5px;margin:0 2px}
+.pager .btn.sm[disabled]{opacity:.4;cursor:default}
+.pgsize{width:auto;height:28px;font-size:12px;padding:0 24px 0 8px}
 
 /* 保存条 */
 .savebar{position:fixed;left:0;right:0;bottom:0;z-index:50;display:none;align-items:center;gap:12px;
@@ -384,7 +400,8 @@ tr:last-child td{border-bottom:0}
 <script>
 "use strict";
 var S = {tab:"overview", cfg:null, state:null, dirty:false, errors:[], models:{}, lastTest:{},
-         lastProv:{}, busy:false, savedAt:0, lastErr:null};
+         lastProv:{}, busy:false, savedAt:0, lastErr:null,
+         logPage:1, logSize:50};   /* 最近调用：第几页、每页几条（只存内存，刷新回第一页） */
 
 function $(s){ return document.querySelector(s); }
 function esc(s){
@@ -659,6 +676,42 @@ function render(){
 }
 
 /* ---------------- 概览 ---------------- */
+/* 最近调用分页：状态放内存（S.logPage/S.logSize），刷新页面回到第 1 页。
+   0 表示"全部"——条数不多时一屏看完最省事。 */
+var LOG_SIZES=[20,50,100,200,0];
+var CALLS_KEEP=500;   /* 跟后端 state.CALLS_KEEP 同一个数，只用于文案提示 */
+function logsAll(){
+  var st=S.state;
+  return (st&&st.logs)||[];
+}
+function logPageState(){
+  var all=logsAll();
+  var size=S.logSize;
+  if(size===undefined||size===null) size=50;
+  var per=size>0?size:all.length||1;
+  var pages=Math.max(1, Math.ceil(all.length/per));
+  var cur=Math.min(Math.max(1, S.logPage||1), pages);
+  return {all:all, size:size, per:per, pages:pages, page:cur,
+          rows:all.slice((cur-1)*per, (cur-1)*per+per)};
+}
+function logWhen(x){
+  if(!x.ts) return x.time||"";
+  var d=new Date(x.ts*1000), now=new Date();
+  var hh=("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2);
+  // 今天的只写时分秒；不是今天的补上日期，不然翻到昨天还以为是刚才
+  if(d.toDateString()===now.toDateString()) return hh;
+  return (d.getMonth()+1)+"/"+d.getDate()+" "+hh.slice(0,5);
+}
+function pagerHtml(lp){
+  if(lp.pages<=1) return "";
+  var h='<div class="pager">';
+  h+='<button class="btn sm" data-act="logpage" data-page="1"'+(lp.page<=1?' disabled':'')+'>第一页</button>';
+  h+='<button class="btn sm" data-act="logpage" data-page="'+(lp.page-1)+'"'+(lp.page<=1?' disabled':'')+'>上一页</button>';
+  h+='<span class="dim2">第 '+lp.page+' / '+lp.pages+' 页</span>';
+  h+='<button class="btn sm" data-act="logpage" data-page="'+(lp.page+1)+'"'+(lp.page>=lp.pages?' disabled':'')+'>下一页</button>';
+  h+='<button class="btn sm" data-act="logpage" data-page="'+lp.pages+'"'+(lp.page>=lp.pages?' disabled':'')+'>最后一页</button>';
+  return h+'</div>';
+}
 function ago(ts){
   var s=Math.max(0, Math.floor(Date.now()/1000-ts));
   if(s<60) return "刚刚";
@@ -733,16 +786,25 @@ function viewOverview(){
   });
 
   h+='<div class="card"><div class="card-h"><b>最近调用</b><span class="grow"></span>'+
-     '<span class="dim2" style="font-size:11.5px">最多显示 40 条</span></div>'+
-     '<div class="tw"><table><tr><th>时间</th><th>组</th><th class="hs">问的什么</th><th>最终用的模型</th><th>结果</th><th>耗时</th></tr>';
-  if(!st.logs.length) h+='<tr><td colspan="6" class="dim" style="padding:16px 12px">还没有调用</td></tr>';
-  st.logs.forEach(function(x){
-    h+='<tr><td class="dim2" style="white-space:nowrap">'+esc(x.time)+'</td><td>'+esc(x.group)+'</td>'+
+     '<span class="dim2" style="font-size:11.5px" title="记录会存到 calls.jsonl，重启也在；'+
+       '最多保留最近 '+CALLS_KEEP+' 条，更早的自动丢掉">共 '+logsAll().length+' 条</span>'+
+     '<label class="dim2" style="font-size:11.5px;display:flex;align-items:center;gap:6px">每页'+
+       '<select class="inp pgsize">'+
+         LOG_SIZES.map(function(n){
+           return '<option value="'+n+'"'+(n===logPageState().size?' selected':'')+'>'+
+             (n?n+" 条":"全部")+'</option>';
+         }).join('')+
+       '</select></label></div>';
+  var lp=logPageState();
+  h+='<div class="tw"><table><tr><th>时间</th><th>组</th><th class="hs">问的什么</th><th>最终用的模型</th><th>结果</th><th>耗时</th></tr>';
+  if(!lp.rows.length) h+='<tr><td colspan="6" class="dim" style="padding:16px 12px">还没有调用</td></tr>';
+  lp.rows.forEach(function(x){
+    h+='<tr><td class="dim2" style="white-space:nowrap">'+esc(logWhen(x))+'</td><td>'+esc(x.group)+'</td>'+
        '<td class="dim hs">'+esc(x.ask||"—")+'</td><td class="mono">'+esc(x.member||"—")+'</td>'+
-       '<td><span class="tag '+(x.result==="成功"?"ok":"bad")+'">'+esc(x.result)+'</span></td>'+
+       '<td><span class="tag '+(x.result==="成功"||x.result==="成功（已裁剪重试）"?"ok":"bad")+'">'+esc(x.result)+'</span></td>'+
        '<td class="dim2">'+x.ms+'ms</td></tr>';
   });
-  h+='</table></div></div>';
+  h+='</table></div>'+pagerHtml(lp)+'</div>';
 
   h+='<div class="card"><div class="card-h"><b>怎么接进客户端</b></div><div class="card-b">'+
      '<div class="field"><label>接口地址（OpenAI 兼容）</label>'+
@@ -774,7 +836,8 @@ function viewChains(){
   });
   var h='<div class="note" style="margin-bottom:14px">'+
     '<span style="display:block">按顺序从上往下试：第一个能用就直接返回，坏了才看下一个，所以把最稳的放最上面。<br>'+
-    '「<b>停用</b>」把成员摘出去但不删配置（点保存后生效）；「<b>置顶</b>」让接下来一段时间先试它（不用保存，到期自动恢复）。<br>'+
+    '调顺序可以按住每行最左边的 <b>⋮⋮</b> 上下拖，比点「上移」快（拖完要点保存才写进配置）。<br>'+
+    '「<b>停用</b>」把成员摘出去但不删配置（点保存后生效）；「<b>置顶</b>」让接下来一段时间先试它（<b>点了就生效，不用保存</b>，到期自动恢复）。<br>'+
     '两者都只影响<b>之后发起的请求</b>：正在出字的流不会被掐断，别的会话也不会被牵连。<br>'+
     '客户端里的模型名就填<b>组名本身</b>，不用加 <code>combo:</code> 前缀（老写法还认，只是页面上不再显示）。</span></div>';
   if(!names.length){
@@ -790,7 +853,8 @@ function viewChains(){
       // 已停用的成员本来就不会被试到，给它挂"置顶"标签只会让人误会
       var pn=(!isOff && pins[g]&&pins[g].member===m)?pins[g]:null;
       var pinTxt=pn?("置顶 · 剩 "+dur(pn.left)+(pn.active===false?"（未生效）":"")):"";
-      return '<div class="mem'+(isOff?" off":"")+'" data-pinrow="1" data-group="'+esc(g)+'" data-member="'+esc(m)+'">'+
+      return '<div class="mem'+(isOff?" off":"")+'" data-pinrow="1" data-group="'+esc(g)+'" data-member="'+esc(m)+'" data-i="'+i+'">'+
+        '<span class="grip" data-act="grip" title="按住这里上下拖，松手换位置（要保存才生效）" aria-label="拖动排序 '+esc(m)+'">⋮⋮</span>'+
         '<span class="idx">'+(i+1)+'</span>'+
         '<span class="name">'+esc(m)+(bad?' <span class="tag bad">供应商不存在</span>':'')+'</span>'+
         '<span class="tag brand ptag" title="只影响新的请求，不动配置里的顺序"'+(pn?'':' style="display:none"')+'>'+esc(pinTxt)+'</span>'+
@@ -1640,6 +1704,64 @@ async function save(force){
 }
 
 /* ---------------- 事件 ---------------- */
+/* 拖动排序：按住小把手上下拖。
+   用 pointer 事件而不是 HTML5 drag 的原因：drag 在触屏上基本不工作，
+   而手机是最需要"懒得点八次上移"的场景。setPointerCapture 之后即使
+   手指滑出那一行，事件也还送到这个把手上，不会中途丢失。 */
+(function(){
+  var DRAG=null;
+  function rowsOf(g){ return [].slice.call(document.querySelectorAll('.mem[data-pinrow][data-group="'+CSS.escape(g)+'"]')); }
+  function clearMarks(){
+    [].forEach.call(document.querySelectorAll(".mem.dragging,.mem.dropbefore,.mem.dropafter"), function(el){
+      el.classList.remove("dragging","dropbefore","dropafter");
+    });
+  }
+  document.addEventListener("pointerdown", function(ev){
+    var grip=ev.target.closest && ev.target.closest(".mem .grip");
+    if(!grip || ev.button>0) return;
+    var row=grip.closest(".mem");
+    var g=row.dataset.group, i=+row.dataset.i;
+    if(!g || isNaN(i)) return;
+    ev.preventDefault();
+    DRAG={g:g, from:i, to:i, el:row, rows:rowsOf(g), y0:ev.clientY, moved:false};
+    try{ grip.setPointerCapture(ev.pointerId); }catch(e){}
+    row.classList.add("dragging");
+  });
+  document.addEventListener("pointermove", function(ev){
+    if(!DRAG) return;
+    if(!DRAG.moved && Math.abs(ev.clientY-DRAG.y0)<4) return;   // 手抖不算拖
+    DRAG.moved=true;
+    ev.preventDefault();
+    var others=DRAG.rows.filter(function(r){ return r!==DRAG.el; });
+    var to=0;
+    others.forEach(function(r){
+      var b=r.getBoundingClientRect();
+      if(ev.clientY > b.top+b.height/2) to++;
+    });
+    DRAG.to=Math.max(0, Math.min(to, DRAG.rows.length-1));
+    others.forEach(function(r){ r.classList.remove("dropbefore","dropafter"); });
+    var anchor=others[DRAG.to];
+    if(anchor){
+      anchor.classList.add("dropbefore");
+    }else if(others.length){
+      others[others.length-1].classList.add("dropafter");
+    }
+  });
+  document.addEventListener("pointerup", function(ev){
+    if(!DRAG) return;
+    var d=DRAG; DRAG=null;
+    clearMarks();
+    if(!d.moved || d.to===d.from) return;
+    var arr=S.cfg && S.cfg.chains && S.cfg.chains[d.g];
+    if(!arr) return;
+    var moved=arr.splice(d.from,1)[0];
+    arr.splice(d.to,0,moved);
+    touch(); render();
+    toast("顺序已调整，点「保存并生效」写入配置","ok");
+  });
+  document.addEventListener("pointercancel", function(){ DRAG=null; clearMarks(); });
+})();
+
 document.addEventListener("mousedown", function(ev){
   // 输入框已经持焦点时再点它不会触发 focusin，得靠 mousedown 把列表拉出来
   var inp0=ev.target.closest && ev.target.closest("[data-minput]");
@@ -1793,6 +1915,14 @@ document.addEventListener("input", function(ev){
 });
 document.addEventListener("change", function(ev){
   var el=ev.target;
+  // 最近调用的「每页 N 条」：只影响这张表，不是配置，别走 touch()/保存条
+  if(el.classList && el.classList.contains("pgsize")){
+    var n=parseInt(el.value,10);
+    S.logSize=isNaN(n)?50:n;
+    S.logPage=1;          // 换每页条数后停在原页码会看到空白页，回到第一页
+    render();
+    return;
+  }
   if(el.tagName==="SELECT" && el.dataset.path!==undefined){
     setPath(S.cfg, JSON.parse(el.dataset.path), el.value);
     touch(); render();
@@ -1842,7 +1972,16 @@ document.addEventListener("click", async function(ev){
     });
   }
   var b=ev.target.closest("[data-act]"); if(!b) return;
+  // 拖拽把手由自己的 pointer 逻辑处理，别当成一次点击（否则拖动后还会弹一次提示）
+  if(b.dataset.act==="grip") return;
   var act=b.dataset.act, c=S.cfg;
+
+  if(act==="logpage"){
+    // 翻页：只换页码重绘这张表，不重新拉配置（正在填的表单不受影响）
+    S.logPage=parseInt(b.dataset.page,10)||1;
+    render();
+    return;
+  }
 
   if(act==="tab"||act==="jump"||act==="goto"){
     S.tab=b.dataset.tab;
@@ -2126,7 +2265,9 @@ document.addEventListener("click", async function(ev){
     await loadState(); render();
     // 用服务端算出来的剩余时间说话，避免"我填 2000 分钟，它其实只认 1440"
     var left=res.pins&&res.pins[g5]?res.pins[g5].left:mins*60;
-    toast("已置顶 "+mem7+"，"+dur(left)+"后自动取消。","ok",
+    // 这里必须明说"不用保存"：页面顶部有保存条，凡是改了什么都会亮起来；
+    // 置顶偏不亮，人就会以为没生效、一直找保存按钮。
+    toast("已置顶 "+mem7+"，"+dur(left)+"后自动取消。已立即生效，不用点保存（置顶只存内存里，重启服务就恢复原顺序）","ok",
       {label:"取消置顶", fn:function(){
         doPin(mem7,0).then(function(){ return loadState(); }).then(render);
       }});

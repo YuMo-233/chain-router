@@ -499,10 +499,12 @@ class Handler(BaseHTTPRequestHandler):
                              "disabled": is_off})
             groups.append({"name": name, "members": rows})
         with LOG_LOCK:
+            total = len(LOG)
             logs = [{"time": x.get("time") or "", "group": x.get("group") or "",
                      "ask": ask_view(x.get("ask")), "member": x.get("member") or "",
-                     "result": x.get("result") or "", "ms": x.get("ms") or 0}
-                    for x in LOG[:40]]
+                     "result": x.get("result") or "", "ms": x.get("ms") or 0,
+                     "tok": x.get("tok") or 0, "ts": x.get("ts") or 0}
+                    for x in LOG]
         # 停用的成员不该算进"冷却中/还没测过"——它们本来就不参与，
         # 算进去会让人以为有活要干。active 是"各组里没被停用"的成员。
         cooling = len({m for m in active if (health.get(m) or {}).get("left")})
@@ -525,6 +527,7 @@ class Handler(BaseHTTPRequestHandler):
                            "key_set": bool((v or {}).get("key"))}
                           for k, v in provs.items()],
             "logs": logs,
+            "logs_total": total,
             "pins": pins_snapshot(),
             # 测速读数：排序时看它，比"感觉这家快"靠谱
             "speed": speed_snapshot(),
@@ -1104,6 +1107,8 @@ class Handler(BaseHTTPRequestHandler):
         self.stream_error = None   # 上游在流里报的错，原样转给客户端
         self.stream_error_kind = ""  # keep-alive 下 Handler 实例跨请求复用，不重置会把上一请求的记账类型带过来
         self._dsml_woke = False    # 同上：DSML 唤醒每请求最多一次
+        self.last_tok = 0          # 本轮成功时上游报的输出 token 数（写进调用记录供自动测速）
+        self.last_est = False      # 那个 token 数是上游给的还是我们自己估的
         members = (cfg.get("chains") or {}).get(group) or []
         # 拷贝一份：后面的停用过滤/置顶/亲和都要就地改顺序，cfg 是浅快照，
         # 嵌套的成员列表和 live CONFIG 是同一个 list，直接改会篡改全局配置
@@ -1202,10 +1207,15 @@ class Handler(BaseHTTPRequestHandler):
                             return
                         HEALTH.settle(member, True, tok=tok, cfg=self.cfg)
                         record_affinity(sess + "\x00" + group, member)
-                        remember({"time": time.strftime("%H:%M:%S"), "group": group,
+                        row_ok = {"time": time.strftime("%H:%M:%S"), "group": group,
                                   "member": member,
                                   "result": "成功（已裁剪重试）" if trimmed else "成功",
-                                  "ms": int((time.time() - t0) * 1000), "ask": ask})
+                                  "ms": int((time.time() - t0) * 1000), "ask": ask}
+                        # 自动测速读的就是这些行：有 token 数才算得出 tps
+                        if getattr(self, "last_tok", 0):
+                            row_ok["tok"] = int(self.last_tok)
+                            row_ok["est"] = bool(getattr(self, "last_est", False))
+                        remember(row_ok)
                         return
                     last_kind = kind or "other"
                     HEALTH.settle(member, False, kind or "other", reason, tok)
@@ -1321,11 +1331,13 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- 非流式 ----
     def sample_speed(self, member, tok, ms, est):
-        """真实请求成功 → 喂一个样本给自动测速，并节流落盘（凑满 N 次立即写）。
+        """真实请求跑完一轮：把这轮的 token 数/耗时记在 Handler 上，写调用记录时
+        一起落盘。自动测速的读数就是从这里算的（speed.auto_stats 读 LOG），
+        不再单独维护一份滑窗——两份数据迟早早晚会对不上。
         采样失败绝不能影响正常请求，所以整个包裹在 try 里。"""
         try:
-            newly_full = record_auto_sample(member, tok, ms, est)
-            flush_auto_speed(force=bool(newly_full))
+            self.last_tok = int(tok or 0)
+            self.last_est = bool(est)
         except Exception:
             pass
 
@@ -2118,6 +2130,7 @@ def main():
     ensure_listen_key()       # 从没设过口令就补一个随机的；设过（含清空）不碰
     load_speed()          # 上次测出来的速度接着用，不用每次开服务都重测一遍
     migrate_speed_keys()   # 停机期间改过供应商名的话，把测速读数跟着搬过去
+    load_calls()          # 调用记录也接着用：概览能往前翻，自动测速不用重新攒样本
 
     SLOTS.reset(int(CONFIG.get("max_concurrency") or 64))
     port = int(CONFIG.get("listen_port") or 18800)

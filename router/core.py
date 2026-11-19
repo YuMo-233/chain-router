@@ -29,16 +29,100 @@ def remember(row, count=True):
     """
     记一条调用。count=False 用于页面上的「测一下」——那是体检，不是真实流量，
     算进成功率会让概览显示"成功 1 / 100%"，人还以为自己跑通了什么。
+
+    每条都落盘（calls.jsonl）：概览的「最近调用」能往前翻、自动测速也直接
+    从这些记录里算，不用再单独维护一份滑窗。
     """
+    snap = None
+    row.setdefault("ts", int(time.time()))   # 跨天以后只靠 "HH:MM:SS" 认不出是哪一天
     with LOG_LOCK:
         LOG.insert(0, row)
-        del LOG[80:]
+        del LOG[CALLS_KEEP:]
+        _CALLS_WRITTEN[0] += 1
+        if _CALLS_WRITTEN[0] >= CALLS_ROTATE:
+            snap = list(LOG)        # 攒够了：整表重写一次，顺带把本条写进去
+    if snap is not None:
+        _calls_rewrite(snap)
+    else:
+        _calls_append(row)
     if not count:
         return
     if row.get("result") == "成功":
         STATS["ok"] += 1
     else:
         STATS["fail"] += 1
+
+
+_CALLS_WRITTEN = [0]      # 自上次压缩重写以来追加了多少行（模块级 list 免得 global）
+
+
+def _calls_append(row):
+    """追加一行到 calls.jsonl。写失败绝不影响正常请求。
+    文件不会无限长：行数涨到 CALLS_ROTATE 就整表重写（见 remember）。"""
+    e = dict(row)
+    e.setdefault("ts", int(time.time()))
+    try:
+        line = json.dumps(e, ensure_ascii=False)
+        with CALLS_LOCK:
+            with open(CALLS_PATH, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+    except Exception:
+        pass       # 磁盘满 / 只读：记录丢了就丢了，请求照样要过去
+
+
+def _calls_rewrite(rows):
+    """把文件压成 rows（调用方给的快照，新的在前）。只在 CALLS_LOCK 里做文件活，
+    LOG_LOCK 已经在外面释放过了——两把锁不套着拿，就不会有死锁。"""
+    tmp = None
+    try:
+        with CALLS_LOCK:
+            fd, tmp = tempfile.mkstemp(prefix=".calls-", suffix=".tmp",
+                                       dir=os.path.dirname(CALLS_PATH) or ".")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                for r in reversed(rows):       # LOG 是新的在前，文件里按时间正序
+                    e = dict(r)
+                    e.setdefault("ts", int(time.time()))
+                    f.write(json.dumps(e, ensure_ascii=False) + "\n")
+            os.replace(tmp, CALLS_PATH)
+            _CALLS_WRITTEN[0] = len(rows)
+            tmp = None
+    except Exception:
+        pass
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+
+
+def load_calls():
+    """启动时把上次的调用记录读回来（最多 CALLS_KEEP 条，新的在前）。
+    文件坏了就当成空的：记录是附属品，不能拦住服务启动。"""
+    rows = []
+    try:
+        with open(CALLS_PATH, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except Exception:
+                    continue          # 断电写了半行：跳过这一行，别丢整份
+                if isinstance(e, dict):
+                    rows.append(e)
+    except FileNotFoundError:
+        rows = []
+    except Exception as e:
+        log("calls.jsonl 读不出来（%s），调用记录从空的开始" % e)
+        rows = []
+    rows = rows[-CALLS_KEEP:]
+    rows.reverse()
+    with LOG_LOCK:
+        del LOG[:]
+        LOG.extend(rows)
+    _CALLS_WRITTEN[0] = len(rows)
 
 
 

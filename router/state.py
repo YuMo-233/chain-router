@@ -28,6 +28,13 @@ CONFIG_GONE_WARNED = False
 CONFIG = {}
 LOG = []
 LOG_LOCK = threading.Lock()
+# 调用记录要落盘：「最近调用」翻页翻到两天前还看得见，自动测速也直接
+# 从这些记录里读，不另外维护一份滑窗。存成 JSONL 追加写——
+# 每次请求只追加一行，不用把 500 条整表重写一遍。
+CALLS_PATH = os.path.join(APP_ROOT, "calls.jsonl")
+CALLS_KEEP = 500            # 内存和界面上最多保留多少条
+CALLS_ROTATE = 1200         # 文件长到这个行数就压缩重写一次
+CALLS_LOCK = threading.Lock()
 SLOTS = None
 LIST_CACHE = {}      # (供应商, 地址, 密钥) -> (时间, [模型 id])，缓存 5 分钟
 LIST_LOCK = threading.Lock()
@@ -65,8 +72,8 @@ AFFINITY = {}
 AFFINITY_TTL = 600          # 秒。上游提示缓存一般几分钟到十几分钟，10 分钟够吃
 AFFINITY_LOCK = threading.Lock()   # take/record/清理都要包锁：并发迭代 dict 会炸
 
-# ---- 自动测速（真实请求采样）：凑够 N 次才出读数，减少短请求的抖动误差
-AUTO_SPEED_N = 10           # 滑动窗口大小；不满这个数页面不显示自动读数
+# ---- 自动测速（真实请求采样）：读数直接从调用记录（LOG / calls.jsonl）里算，
+# 不再单独维护一份滑动窗口——两份数据迟早会对不上。口径见 speed.auto_stats
 SPEED_PROMPT = "Count from 1 to 20. Output only the numbers, separated by spaces."
 SPEED_TOTAL_CAP = 90
 

@@ -2,6 +2,7 @@
 config.json
 config.json.bak
 speed.json
+calls.jsonl
 backups/
 *.log
 

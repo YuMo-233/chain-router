@@ -62,13 +62,14 @@ def load_speed():
                     continue
                 if v.get("err"):
                     continue          # 失败记录不该落盘，读到了也丢
+                # 老版本把自动采样滑窗存在这里（auto.samples）。现在自动读数改成
+                # 直接从调用记录算，文件里这份留着只会和真实数据打架，读进来就剥掉
+                v.pop("auto", None)
                 # 字段类型校验：手改过的 speed.json 若把 tps 写成字符串，
                 # 前端排序会静默变成 NaN。坏一条别拖垮整张表。
-                # 自动测速条目可能只有 auto 没有手动 tps——那不是坏数据，留着
                 tps = v.get("tps")
-                has_auto = isinstance(v.get("auto"), dict) and (v["auto"].get("samples"))
-                if not has_auto and (not isinstance(tps, (int, float)) or tps <= 0):
-                    continue
+                if not isinstance(tps, (int, float)) or tps <= 0:
+                    continue          # 只剩自动读数的那种条目，剥掉 auto 后就是空的
                 SPEED[k] = v
     except Exception as e:
         set_speed({})
@@ -128,61 +129,81 @@ def save_speed():
 
 
 def speed_snapshot(cfg=None):
-    """只下发还活着的成员，删掉的成员不会在页面上留下幽灵读数。"""
+    """只下发还活着的成员，删掉的成员不会在页面上留下幽灵读数。
+
+    顺手把「自动测速」一起算进 auto 字段：它的数据源是调用记录（calls.jsonl
+    落盘、重启还在），不单独存一份滑窗——两份数据迟早会对不上。
+    """
     cfg = cfg if cfg is not None else CONFIG
     live = {m for ms in (cfg.get("chains") or {}).values() for m in ms}
     with SPEED_LOCK:
-        return {m: dict(v) for m, v in SPEED.items() if m in live}
+        out = {m: dict(v) for m, v in SPEED.items() if m in live}
+    with LOG_LOCK:
+        rows = list(LOG)
+    for m in list(out.keys()) + list(live):
+        a = auto_stats(m, rows)
+        row = out.get(m)
+        if a:
+            if row is None:
+                row = out[m] = {}
+            row["auto"] = a
+        elif row is not None:
+            # 没有足够样本就别留着 speed.json 里那份旧滑窗读数：
+            # 自动读数只有一个来源（调用记录），两份数据迟早对不上
+            row.pop("auto", None)
+    return out
 
 
-_AUTO_LAST_SAVE = [0.0]   # 上次自动采样落盘时刻，节流用（模块级 list 免得 global）
+# 自动测速直接读调用记录：真实请求每次成功都会带 tok/ms 落一行
+AUTO_MIN_N = 3        # 少于这么多次不出读数：一两次短请求的 tps 虚高得离谱
+AUTO_WINDOW = 100     # 最多用最近这么多次算平均，更久以前的参考价值不大
 
 
-def record_auto_sample(member, tok, ms, est):
-    """真实请求成功后采一个样本（token 数 + 整轮耗时），滑动窗口最近 N 次。
-    不满 AUTO_SPEED_N 次不出读数——短请求 tps 虚高，10 次平均才稳。
-    tok 优先上游 usage（est=False），没有就 est_tokens 估的（est=True）。
-    返回 True 表示本次让该成员「首次凑满 N 次、读数刚出现」——调用方据此强制落盘。
+def auto_stats(member, rows=None):
+    """从调用记录里算这个成员的自动读数：「总 token ÷ 总耗时」，与手动测速同口径。
+
+    只认真正跑完整的成功轮（截断/失败不记 tok）。返回 None 表示样本不够，
+    页面就不显示——宁可空着，也别拿两次短请求算出来的 500 tok/s 骗人。
     """
-    if not member or tok <= 0:
-        return False
-    # 缓存命中/本地假上游可能整轮 <1ms，取整后是 0——别因为 0ms 把样本丢了，
-    # 钳到 1ms。真实上游几十上百 ms，这点误差可忽略。
-    ms = max(1, int(ms))
-    n = AUTO_SPEED_N
-    with SPEED_LOCK:
-        row = SPEED.get(member)
-        if not isinstance(row, dict):
-            row = {}
-            SPEED[member] = row
-        auto = row.get("auto")
-        if not isinstance(auto, dict):
-            auto = {}
-            row["auto"] = auto
-        samples = auto.get("samples")
-        if not isinstance(samples, list):
-            samples = []
-            auto["samples"] = samples
-        had_tps = "tps" in auto
-        samples.append([int(tok), int(ms), bool(est)])
-        if len(samples) > n:
-            del samples[:-n]          # 滑动：只留最近 N 次
-        auto["at"] = int(time.time())
-        if len(samples) < n:
-            auto.pop("tps", None)     # 没凑够：明确无读数，页面不显示
-            return False
-        total_tok = sum(s[0] for s in samples)
-        total_ms = sum(s[1] for s in samples)
-        # 公式与手动测速同口径：总 token ÷ 总耗时（含首字等待），不取逐次平均
-        auto["tps"] = round(total_tok / (total_ms / 1000.0), 1) if total_ms > 0 else 0
-        auto["n"] = len(samples)
-        auto["est"] = any(s[2] for s in samples)   # 只要有估的就标估
-        return not had_tps
+    if rows is None:
+        with LOG_LOCK:
+            rows = list(LOG)
+    picked = []
+    for x in rows:                      # LOG 是新的在前，所以走到够数就停
+        if x.get("member") != member:
+            continue
+        if not str(x.get("result") or "").startswith("成功"):
+            continue
+        tok = x.get("tok")
+        ms = x.get("ms")
+        if not isinstance(tok, (int, float)) or tok <= 0:
+            continue
+        if not isinstance(ms, (int, float)) or ms <= 0:
+            continue
+        picked.append((tok, ms, bool(x.get("est"))))
+        if len(picked) >= AUTO_WINDOW:
+            break
+    if len(picked) < AUTO_MIN_N:
+        return None
+    total_tok = sum(p[0] for p in picked)
+    total_ms = sum(p[1] for p in picked)
+    if total_ms <= 0:
+        return None
+    at = 0
+    for x in rows:
+        if x.get("member") == member and x.get("ts"):
+            at = int(x["ts"])
+            break
+    return {"tps": round(total_tok / (total_ms / 1000.0), 1),
+            "n": len(picked), "est": any(p[2] for p in picked), "at": at}
+
+
+_AUTO_LAST_SAVE = [0.0]   # 保留：老 speed.json 里的滑窗读数还在用，落盘节流还是要它
 
 
 def flush_auto_speed(force=False):
-    """自动采样节流写盘：首次凑满 N 次（force）立刻写，其余每 2 秒最多写一次。
-    高频路由下不能每个请求都 dump JSON，2 秒节流够守住「重启保留」又不伤性能。
+    """节流写盘：手动测速和自动读数都走这里。高频路由下不能每个请求都 dump JSON，
+    2 秒节流够守住「重启保留」又不伤性能。
     """
     now = time.time()
     if not force and now - _AUTO_LAST_SAVE[0] < 2.0:
