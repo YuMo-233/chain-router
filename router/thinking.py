@@ -282,6 +282,153 @@ def split_embedded_think(data):
         pass
 
 
+# ------------------------------------------------------------ DSML 残片过滤
+# DeepSeek V4 系（含 OFM、trae 这些中转）用一套内部标记 DSML 表示工具调用：
+#     <｜｜DSML｜｜ tool_calls> … <｜｜DSML｜｜ invoke name="x"> … </｜｜DSML｜｜ invoke>
+# 上游该把这套标记解析成结构化的 tool_calls 再删掉，但流式场景下常常只解析掉
+# 开头、把**收尾的几个闭合标签**漏进正文（vLLM 的 issue #40801 / PR #40805 就
+# 是这个）。客户端看到正文里冒出 `</｜｜DSML｜｜ invoke>`，同时这一轮既没工具
+# 调用也没正文，就停在那儿——「模型卡死了」的真相。
+#
+# 注意标记里的竖线是**全角** ｜（U+FF5C），不是半角 |。两种都认，有的中转会换。
+_SEP = r"(?:｜|\|){1,2}"
+DSML_TAG = re.compile(
+    r"[<＜]\s*/?\s*" + _SEP + r"\s*DSML\s*" + _SEP +
+    r"[^<>＜＞]{0,200}[>＞]", re.I)
+"""单个 DSML 标签（开/闭都算，含中间的属性）。属性长度封顶 200 字：万一
+正文里孤零零出现一个没闭合的标记头，也不至于把后面一大段正文一起吃掉。"""
+
+DSML_BLOCK = re.compile(
+    r"[<＜]\s*/?\s*" + _SEP + r"\s*DSML\s*" + _SEP +
+    r"\s*tool[_\s-]?calls[^>＞]*[>＞].*?"
+    r"[<＜]\s*/\s*" + _SEP + r"\s*DSML\s*" + _SEP +
+    r"\s*tool[_\s-]?calls[^>＞]*[>＞]", re.I | re.S)
+"""整块 tool_calls（开标签到闭标签之间的一切）——漏整块时一起删，别留言。"""
+
+
+DSML_HEAD = re.compile(
+    r"[<＜]\s*/?\s*" + _SEP + r"\s*DSML\s*" + _SEP, re.I)
+"""标记的头（到第二个 ｜｜ 为止）。用来认出「开了头但还没闭合」的半个标记。"""
+
+
+def _dsml_partials():
+    """标记的**前缀**集合。流可能把 `<｜｜DSML｜｜ invo` 切在两帧中间，
+    尾部命中这些前缀就先扣着不发，等下一帧拼全再判。"""
+    out = set()
+    for sep in ("｜｜", "||", "｜", "|"):
+        for lead in ("<", "</", "< ", "</ "):
+            head = lead + sep + "DSML" + sep
+            for k in range(2, len(head) + 1):
+                out.add(head[:k])
+    out.add("<")
+    return frozenset(out)
+
+
+DSML_PARTIALS = _dsml_partials()
+DSML_HOLD_MAX = 16          # 最多扣这么多字符，再多就不是标记了
+
+
+class DsmlFilter:
+    """流式用：吃掉正文里的 DSML 残片，同时扣住可能是「半个标记」的尾巴。
+
+    两件事必须一起做，分开做都会漏：
+    - 只删完整标记不行：`<｜｜DSML｜｜ invo` 和 `ke>` 分两帧到，删的时候两边
+      都匹配不上，结果整块原样发给客户端。
+    - 只扣尾巴不行：完整的标记永远比尾巴长，扣不住。
+    """
+
+    def __init__(self):
+        self.tail = ""      # 扣着没发的尾巴（可能是半个标记）
+        self.dropped = 0    # 这一轮一共删掉几个标记
+
+    def feed(self, text):
+        """喂一帧正文，返回这一帧能安全下发的部分。"""
+        if not text:
+            return ""
+        s = self.tail + text
+        self.tail = ""
+        s, n1 = DSML_BLOCK.subn("", s)
+        s, n2 = DSML_TAG.subn("", s)
+        if n1 or n2:
+            self.dropped += n1 + n2
+            # 标签删掉后只剩换行（`\\n</…>\\n</…>` → `\\n\\n`）：一起吞掉，
+            # 否则客户端正文里会多出一截空行。正文中间的空行不动。
+            if not s.strip():
+                s = ""
+            else:
+                s = s.rstrip()
+        hold = -1
+        # ①开了头但还没闭合的标记（`<｜｜DSML｜｜ invo` 后面跟 `ke>`）：
+        #    属性还没到齐，先扣住，等下一帧拼全了再删
+        last = None
+        for last in DSML_HEAD.finditer(s):
+            pass
+        if last is not None and not re.search(r"[>＞]", s[last.start():]):
+            hold = last.start()
+        # ②尾巴正好是标记的开头（`<｜｜DS`）：也扣住，别抢着发
+        if hold < 0:
+            for kk in range(min(len(s), DSML_HOLD_MAX), 0, -1):
+                if s[-kk:] in DSML_PARTIALS:
+                    hold = len(s) - kk
+                    break
+        if hold >= 0:
+            self.tail = s[hold:]
+            s = s[:hold]
+        if not s.strip() and (self.tail or n1 or n2):
+            # 剩下的只有空白、而且有标记在中间/旁边：空白也一起扣着，
+            # 不然客户端正文里会多出一截空行
+            self.tail = s + self.tail
+            s = ""
+        return s
+
+    def flush(self):
+        """流末把扣着的尾巴冲出去。尾巴若是半个标记（`<｜｜DS`）后面不会再来了，
+        留着只会污染正文——直接丢；只扣下的换行同理（它原本紧挨着被删的标记）。"""
+        t, self.tail = self.tail, ""
+        if self.dropped and not t.strip():
+            return ""
+        if len(t) >= 2 and t.strip() in DSML_PARTIALS:
+            return ""
+        return t
+
+
+def strip_dsml_junk(text):
+    """非流式用：把正文里的 DSML 残片删干净。返回 (正文, 删掉几个标记)。
+
+    只认带 `｜｜DSML｜｜`（或 `||DSML||`）的形状，正文里单纯聊 DSML 这个词
+    不会被误伤。"""
+    if not isinstance(text, str) or not text:
+        return text, 0
+    if "dsml" not in text.lower():
+        return text, 0
+    s, n1 = DSML_BLOCK.subn("", text)
+    s, n2 = DSML_TAG.subn("", s)
+    n = n1 + n2
+    if not n:
+        return text, 0
+    if not s.strip():
+        return "", n
+    return s.rstrip(), n
+
+
+DSML_WAKE_NOTE = ("（系统提示：你上一轮的输出没有产生任何可见内容，"
+                  "看起来是工具调用没有正确发出。）\n"
+                  "请接着继续完成任务：需要调用工具就直接调用，"
+                  "不需要就直接写出正文。")
+
+
+def dsml_wake_body(body, said=""):
+    """造一个「接着往下说」的请求：把上一轮已经说出去的正文（如果有）补成
+    assistant 消息，再追一条 user 提示。只动这一次请求，不回写、不落盘。"""
+    nb = dict(body)
+    msgs = list(body.get("messages") or [])
+    if isinstance(said, str) and said.strip():
+        msgs.append({"role": "assistant", "content": said})
+    msgs.append({"role": "user", "content": DSML_WAKE_NOTE})
+    nb["messages"] = msgs
+    return nb
+
+
 def fill_thinking(data):
     """
     思考型模型可能只给思考内容、正文是空的。

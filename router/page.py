@@ -975,6 +975,8 @@ function viewSettings(){
       '高级项（思考字段名 / 历史思考回传）改 config.json 可调，平时不用动。</div></div>'+
     '<div class="swrow"><div class="txt"><b>分离内嵌思考标签</b><span>有些渠道把思考用 &lt;think&gt; 标签直接混在正文里，打开后剥出来转成标准的 reasoning 字段，正文保持干净（改完要保存）</span></div>'+
       '<label class="sw"><input type="checkbox" '+P("split_embedded_think")+'" '+((c.split_embedded_think!==false)?"checked":"")+'><i></i></label></div>'+
+    '<div class="swrow"><div class="txt"><b>残片自动唤醒</b><span>模型想调工具、标记没发干净就收场（正文里冒出 &lt;｜｜DSML｜｜…），自动再要一次「接着说」。只在整轮什么都没产出时触发（改完要保存）</span></div>'+
+      '<label class="sw"><input type="checkbox" '+P("dsml_wakeup")+'" '+((c.dsml_wakeup!==false)?"checked":"")+'><i></i></label></div>'+
   '</div></div>';
 
   var cd=c.cooldown||{};

@@ -1103,6 +1103,7 @@ class Handler(BaseHTTPRequestHandler):
         self.truncated = False
         self.stream_error = None   # 上游在流里报的错，原样转给客户端
         self.stream_error_kind = ""  # keep-alive 下 Handler 实例跨请求复用，不重置会把上一请求的记账类型带过来
+        self._dsml_woke = False    # 同上：DSML 唤醒每请求最多一次
         members = (cfg.get("chains") or {}).get(group) or []
         # 拷贝一份：后面的停用过滤/置顶/亲和都要就地改顺序，cfg 是浅快照，
         # 嵌套的成员列表和 live CONFIG 是同一个 list，直接改会篡改全局配置
@@ -1395,6 +1396,28 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         split_embedded_think(data)      # <think> 内嵌正文 → reasoning_content
+        # DSML 残片（DeepSeek 系的内部工具标记漏进正文）：先删干净。删完正文
+        # 什么都不剩、也没有工具调用，就是这一轮白跑了——唤醒一次让它接着说。
+        # 必须放在 fill_thinking 之前：否则思考会被当成正文补进来，把问题盖住。
+        try:
+            chd = (data.get("choices") or [{}])[0]
+            msgd = chd.get("message") or {}
+            junk = 0
+            if isinstance(msgd, dict) and isinstance(msgd.get("content"), str):
+                body_d, junk = strip_dsml_junk(msgd["content"])
+                if junk:
+                    msgd["content"] = body_d
+                    chd["message"] = msgd
+                    log("正文里删掉 %d 个 DSML 残片" % junk)
+            if (junk and not (msgd.get("content") or "").strip()
+                    and not msgd.get("tool_calls")
+                    and not getattr(self, "_dsml_woke", False)):
+                self._dsml_woke = True
+                if cfg.get("dsml_wakeup", True):
+                    log("整轮只有 DSML 残片，唤醒一次让它接着说")
+                    return self.try_plain(member, dsml_wake_body(body, ""), deliver=deliver)
+        except Exception:
+            pass
         if merge_reasoning_on():
             merge_thinking_into_content(data)   # 反向合并：思考包进 content（替代 fill）
         else:
@@ -1436,6 +1459,27 @@ class Handler(BaseHTTPRequestHandler):
         return True, "", ""
 
     # ---- 流式 ----
+    def _dsml_wake(self, member, body, said, cfg, wait0):
+        """整轮只剩 DSML 残片（模型想调工具、标记没发干净就收场）→ 再要一次
+        「接着说」。成功返回新的响应对象，失败返回 None（调用方照常收场）。
+
+        这里只做「能不能再要一次」，改不改已发出去的内容不归它管——那时还
+        一个字都没发（d_out 为空），所以补一条 user 提示是安全的。"""
+        wb = dsml_wake_body(body, said)
+        try:
+            resp = upstream(member, wb, True, budget=self.budget(), cfg=cfg)
+            read_timeout(resp, wait0)
+            return resp
+        except Exception as e:
+            # 唤醒是补救，不是主路径：要不到就按原来的结局收场，别把它变成新错误
+            log("唤醒请求没发出去（%s），按原结局收场" % explain(e))
+            try:
+                if isinstance(e, urllib.error.HTTPError):
+                    e.close()
+            except Exception:
+                pass
+            return None
+
     def try_stream(self, member, body):
         log("试 %s（流式）" % member)
         cfg = self.cfg or CONFIG
@@ -1453,6 +1497,12 @@ class Handler(BaseHTTPRequestHandler):
         # s_split_any = 已经分离出过思考（补正文的兜底就别再掺和，免得思考重复）
         s_tail, s_in_think, s_split_any = "", False, False
         s_think_out = ""        # 分离出的思考（独立缓冲，不与上游结构化思考混流）
+        # DSML 残片过滤（DeepSeek 系的内部工具标记漏进正文）：带尾巴缓存的
+        # 状态机放在 thinking 模块里，这里只管喂/收。d_out 记真正发出去的正文，
+        # 用来判断「这一轮是不是什么都没干、只漏了几个标记」。
+        d_flt = DsmlFilter()
+        d_out = []
+        woke = 0                # 已经自动唤醒过几次（最多 1 次，防死循环）
         # 反向合并（LiteLLM 同款）：思考包进 content——首帧前缀 <think>，
         # 首个正文帧前补 </think>，全程没正文就流末补闭合。状态只有两个
         merge_mode = merge_reasoning_on()
@@ -1509,6 +1559,51 @@ class Handler(BaseHTTPRequestHandler):
         resp = upstream(member, body, True, budget=self.budget(), cfg=cfg)
         read_timeout(resp, wait0)
         t_conn = time.time()
+
+        def dsml_wake_now():
+            """这一轮是不是「只漏了几个 DSML 标记、什么都没干」。
+            是的话关掉旧连接，换个请求再要一次「接着说」，成功返回 True。
+            判定条件故意收紧——误判的代价是整个任务被重说一遍：
+              · 真的删掉过标记（没标记就不关我们事）
+              · 一个字正文都没发出去（有正文说明它干过活了，删掉标记就够）
+              · 没出现过工具调用（有工具调用说明它正常工作，标记只是尾巴）
+              · 还没唤醒过，上游也没报过错
+            """
+            nonlocal resp, d_flt, d_out, think_buf, woke
+            nonlocal s_tail, s_in_think, s_split_any, s_think_out
+            nonlocal saw_finish, rep_last, rep_n, buf
+            if (woke or not d_flt.dropped or saw_tool
+                    or "".join(d_out).strip() or self.stream_error
+                    or self.truncated):
+                return False
+            if not cfg.get("dsml_wakeup", True):
+                return False
+            if self.deadline and self.deadline - time.time() <= 5:
+                log("整组快到期，不再唤醒，直接收场")
+                return False
+            woke += 1
+            log("%s 整轮只有 DSML 残片（%d 个标记），唤醒一次让它接着说"
+                % (member, d_flt.dropped))
+            try:
+                resp.close()
+            except Exception:
+                pass
+            q = float(cfg.get("silent_timeout") or 45)
+            if self.deadline:
+                q = max(2.0, min(q, self.deadline - time.time()))
+            new = self._dsml_wake(member, body, "", cfg, q)
+            if new is None:
+                return False
+            resp = new
+            # 新一轮从零开始算：上一轮的思考/标记不该混进来
+            d_flt, d_out = DsmlFilter(), []
+            think_buf = []
+            s_tail, s_in_think, s_split_any, s_think_out = "", False, False, ""
+            saw_finish, rep_last, rep_n = False, "", 0
+            if not started:
+                buf = []
+            return True
+
         try:
             while True:
                 try:
@@ -1523,6 +1618,9 @@ class Handler(BaseHTTPRequestHandler):
                     log("流式读超时，连接不可再读，按断流收尾")
                     break
                 if not line:
+                    # 上游没发 [DONE] 就断：先看要不要唤醒，不唤醒再往下收场
+                    if dsml_wake_now():
+                        continue
                     break
                 if not line.startswith(b"data:"):
                     continue
@@ -1552,6 +1650,8 @@ class Handler(BaseHTTPRequestHandler):
                             else:
                                 buf.append(cf)
                         s_tail, s_in_think = "", False
+                    if dsml_wake_now():
+                        continue
                     break
                 # 帧与帧的分隔是「空行」。上游发的是 "data: {...}\n\n"，而 readline
                 # 只读到前一段，那个空行会被下面的 startswith 判断丢掉。要是原样转发，
@@ -1666,6 +1766,7 @@ class Handler(BaseHTTPRequestHandler):
                 # <think> 内嵌标签分离：正文 piece 先过状态机，
                 # 思考部分以 reasoning_content 帧发给客户端（标准 DeepSeek 形状）
                 think_frame = None
+                text_piece = piece
                 if isinstance(piece, str) and piece:
                     out = []
                     s_buf = s_tail + piece
@@ -1709,6 +1810,12 @@ class Handler(BaseHTTPRequestHandler):
                                     break
                         s_tail = s_buf
                         text_piece = "".join(out)
+                    # DSML 残片：漏进正文的 DeepSeek 内部工具标记，删掉再发。
+                    # 尾巴上可能是半个标记，先扣着（下一帧拼全再判）
+                    if isinstance(text_piece, str) and text_piece:
+                        text_piece = d_flt.feed(text_piece)
+                        if text_piece:
+                            d_out.append(text_piece)
                     if text_piece != piece:
                         if text_piece:
                             # merge 模式下思考可能是在本帧内刚分离出来的：open 要么
@@ -1728,7 +1835,7 @@ class Handler(BaseHTTPRequestHandler):
                         if tf:
                             think_frame = tf
                         s_think_out = ""
-                if isinstance(piece, str) and piece.strip():
+                if isinstance(text_piece, str) and text_piece.strip():
                     saw_content = True
                 if think:
                     if merge_mode:
@@ -1818,6 +1925,16 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             resp.close()
         if started:
+            if d_flt.dropped:
+                log("%s 正文里删掉 %d 个 DSML 残片" % (member, d_flt.dropped))
+            # DSML 过滤扣下的尾巴：流到头了后面不会再来，能留的就吐出去
+            rest = d_flt.flush()
+            if rest:
+                try:
+                    self.write(body_tail_frame(rest))
+                except ClientGone:
+                    raise
+                saw_content = True
             # 整段只有思考、没有一个字正文：补一帧，别让客户端显示空白
             # （分离过的除外：思考已经以 reasoning_content 发出去了）
             if (not saw_content and not saw_tool and not filled and not s_split_any

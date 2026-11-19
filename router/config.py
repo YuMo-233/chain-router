@@ -444,7 +444,7 @@ UI_KEYS = ("listen_port", "listen_key", "providers", "chains", "aliases",
            "max_concurrency", "open_browser", "show_prompt", "thinking_as_content",
            "split_embedded_think", "listen_key_auto", "reasoning_field",
            "drop_thinking", "keep_reasoning_in_history", "merge_reasoning_content",
-           "thinking_mode",
+           "thinking_mode", "dsml_wakeup",
            "disabled", "cooldown", "cooldown_by_member",
            "fail_threshold", "heal_on_success", "speed_max_tokens",
            "speed_think_headroom", "session_affinity")
@@ -455,6 +455,7 @@ DEFAULTS = {
     "silent_timeout": 45, "plain_first_timeout": 90,
     "request_timeout": 180, "chain_timeout": 120,
     "session_affinity": True,
+    "dsml_wakeup": True,
 }
 
 NAME_BAD = re.compile(r"[/\\<>\"\']")     # 组名/供应商名里出现这些，拼出来的成员没法解析
@@ -518,6 +519,7 @@ def public_config():
         "keep_reasoning_in_history": CONFIG.get("keep_reasoning_in_history", False),
         "merge_reasoning_content": CONFIG.get("merge_reasoning_content", False),
         "thinking_mode": thinking_mode_of(CONFIG),
+        "dsml_wakeup": CONFIG.get("dsml_wakeup", True),
         "disabled": {g: list(v) for g, v in (CONFIG.get("disabled") or {}).items() if v},
         # 下发"合并后的实际生效值"，页面上看到的就是真的在用的
         "cooldown": cooldown_table(CONFIG),
@@ -733,6 +735,9 @@ def config_from_ui(raw, old):
                                            old.get("session_affinity", True)))
     cfg["thinking_as_content"] = bool(raw.get("thinking_as_content", True))
     cfg["split_embedded_think"] = bool(raw.get("split_embedded_think", True))
+    # DSML 残片自动唤醒：模型想调工具、标记没发干净就收场时，再要一次「接着说」。
+    # 默认开——它只在「整轮只剩残片、没有任何产出」时触发，正常轮碰不到。
+    cfg["dsml_wakeup"] = bool(raw.get("dsml_wakeup", old.get("dsml_wakeup", True)))
     # 思考处理：页面只传模式单选（thinking_mode），drop/merge 两个键由
     # normalize 里的 apply_thinking_mode 按模式覆写。低频高级项页面不显示，
     # 从旧配置继承——用户手改 config.json 的值不会被页面保存冲掉。
