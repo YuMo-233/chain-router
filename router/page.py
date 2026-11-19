@@ -1139,19 +1139,23 @@ function viewSettings(){
       '</div>'+
       '<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)">'+
         '<label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:6px">单独给某个模型设冷却</label>'+
-        '<div class="hint" style="margin-bottom:8px">个别模型想雪藏久一点（比如贵的那家，挂一次就停一小时），在这里加一条，会盖掉上面的类型设置。</div>'+
+        '<div class="hint" style="margin-bottom:8px">想给某个模型单独定冷却就加一条，可以比上面的通用设置<b>长</b>（贵的那家挂一次就停半小时），'+
+          '也可以比它<b>短</b>（便宜又稳的那家，挂完 10 秒就让它再试，不用跟着一起等）。'+
+          '填秒数是固定值，不再按失败次数往上翻；这一条会盖掉上面的类型设置。</div>'+
         (allm.length?
         '<div class="flexrow" style="flex-wrap:wrap">'+
           '<select class="inp cdsel" id="cdsel">'+
             allm.map(function(m){ return '<option value="'+esc(m)+'">'+esc(m)+'</option>'; }).join("")+
           '</select>'+
-          '<div class="numwrap cdsecwrap"><input class="inp" id="cdsec" type="number" min="1" placeholder="例如 600">'+
+          '<div class="numwrap cdsecwrap"><input class="inp" id="cdsec" type="number" min="1" placeholder="例如 10 或 600">'+
             '<span class="unit">秒</span></div>'+
           '<button class="btn" data-act="add-cd">添加</button>'+
         '</div>':'<div class="hint">还没有可选的模型（先建路由组并加成员）。')+
         (Object.keys(ovs).length?'<div style="margin-top:10px">'+Object.keys(ovs).map(function(m){
           var v=ovs[m];
-          var txt = (typeof v==="object") ? ("起始 "+v.base+" 秒"+(v.max?" / 封顶 "+v.max+" 秒":"")+(v.mult?" / ×"+v.mult:"")) : (v+" 秒");
+          // 标清「固定」：这条不跟着失败次数翻倍，填多少就是多少（填 10 也不会涨）
+          var txt = (typeof v==="object") ? ("起始 "+v.base+" 秒"+(v.max?" / 封顶 "+v.max+" 秒":"")+(v.mult?" / ×"+v.mult:""))
+                                          : ("固定 "+v+" 秒");
           return '<span class="chip" style="cursor:default">'+esc(m)+' → '+txt+
             '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-cd" data-member="'+esc(m)+'" title="删掉这条单独设置，这个模型改回按错误类型的通用冷却">删除</button></span>';
         }).join("")+'</div>':'')+
@@ -2202,7 +2206,7 @@ document.addEventListener("click", async function(ev){
     if(!c.cooldown_by_member) c.cooldown_by_member={};
     c.cooldown_by_member[mm]=nn;
     touch(); render();
-    toast("已给 "+mm+" 单独设成失败后冷却 "+nn+" 秒 · 保存后生效","ok");
+    toast("已给 "+mm+" 单独设成失败后固定冷却 "+nn+" 秒（不随失败次数翻倍）· 保存后生效","ok");
     return;
   }
   if(act==="del-cd"){
