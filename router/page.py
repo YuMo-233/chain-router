@@ -281,6 +281,17 @@ tr:last-child td{border-bottom:0}
 .pager .dim2{font-size:11.5px;margin:0 2px}
 .pager .btn.sm[disabled]{opacity:.4;cursor:default}
 .pgsize{width:auto;height:28px;font-size:12px;padding:0 24px 0 8px}
+/* 点得开的调用行：转过人的才有手形和悬停底色，一次过的别假装能点 */
+.logrow.canopen{cursor:pointer}
+.logrow.canopen:hover td{background:#f6f8fb}
+.logrow.open td{background:#f6f8fb}
+.logrow.open td:first-child{box-shadow:inset 3px 0 0 var(--brand)}
+.attbox{padding:10px 14px 12px 20px;background:#f8fafc;border-top:1px dashed var(--line2)}
+.atth{font-size:11.5px;color:var(--dim);margin-bottom:6px}
+.att{display:flex;align-items:center;gap:8px;padding:3px 0;font-size:12.5px;flex-wrap:wrap}
+.attn{width:16px;flex:none;text-align:right;color:var(--dim);font-size:11px}
+.attm{min-width:180px;flex:none}
+.attw{color:var(--dim);flex:1;min-width:120px;word-break:break-word}
 
 /* 保存条 */
 .savebar{position:fixed;left:0;right:0;bottom:0;z-index:50;display:none;align-items:center;gap:12px;
@@ -401,7 +412,8 @@ tr:last-child td{border-bottom:0}
 "use strict";
 var S = {tab:"overview", cfg:null, state:null, dirty:false, errors:[], models:{}, lastTest:{},
          lastProv:{}, busy:false, savedAt:0, lastErr:null,
-         logPage:1, logSize:50};   /* 最近调用：第几页、每页几条（只存内存，刷新回第一页） */
+         logPage:1, logSize:50, logOpen:{}};   /* 最近调用：第几页、每页几条（只存内存，刷新回第一页）；
+                                                  logOpen 记哪些行被点开了（键是 logKey，不是行号） */
 
 function $(s){ return document.querySelector(s); }
 function esc(s){
@@ -712,6 +724,48 @@ function pagerHtml(lp){
   h+='<button class="btn sm" data-act="logpage" data-page="'+lp.pages+'"'+(lp.page>=lp.pages?' disabled':'')+'>最后一页</button>';
   return h+'</div>';
 }
+/* 这一行要不要带「转了 N 次 / 跳过 M 个」，以及能不能点开。
+   分开算：跳过不算转，但跳过本身也是要看的信息（否则「为什么直接从 trae 开始」永远查不到）。
+   能点开的条件不是「转过人」，而是「点开有东西看」：一次就成功的不行。 */
+function logMeta(x){
+  var att=x.attempts||[];
+  var turns=att.filter(function(a){ return !a.ok && !a.skip; }).length;
+  var skips=att.filter(function(a){ return a.skip; }).length;
+  var badge=[];
+  if(turns) badge.push("转了 "+turns+" 次");
+  if(skips) badge.push("跳过 "+skips+" 个");
+  return {turns:turns, skips:skips, badge:badge.join(" · "),
+          canopen: att.length>1 || (att.length===1 && !att[0].ok)};
+}
+/* 展开状态按「哪一条记录」记，不按行号：轮询每 5 秒重绘一次，
+   按行号记的话翻个页、来了条新记录，展开的位置就跑到别人身上去了。 */
+function logKey(x){
+  return (x.ts||0)+"|"+(x.time||"")+"|"+(x.member||"")+"|"+(x.ms||0);
+}
+var KIND_CN={quota:"额度用尽",auth:"密钥不对",transient:"网络/服务抖动",
+             missing:"模型不存在",request:"请求被拒",context:"上下文超长",other:"其他"};
+/* 点开一行后长出来的灰底小表：这一轮内部到底试了谁、谁先倒、为什么换人。
+   收起时一个字都不多占，表格宽度不变。 */
+function attemptsRow(x, lp){
+  var list=x.attempts||[];
+  var h='<tr class="logdetail"><td colspan="6"><div class="attbox">'+
+        '<div class="atth">这次请求内部试了 '+list.length+' 个（从上往下按先后顺序）</div>';
+  list.forEach(function(a,i){
+    var cls = a.skip ? "dim2" : (a.ok ? "ok" : "bad");
+    var tag = a.skip ? "跳过" : (a.ok ? "成功" : "失败");
+    var why = a.why||"";
+    if(!a.skip && a.kind && KIND_CN[a.kind]) why = KIND_CN[a.kind]+(why?"："+why:"");
+    // 上游有时回一整段 HTML 错误页，铺满格子没法看：屏幕上截短，原文放 title
+    var show = why.length>70 ? why.slice(0,70)+"…" : why;
+    h+='<div class="att"><span class="attn">'+(i+1)+'</span>'+
+       '<span class="attm mono">'+esc(a.member||"")+'</span>'+
+       '<span class="tag '+cls+'">'+tag+'</span>'+
+       '<span class="attw" title="'+esc(a.why||"")+'">'+esc(show||"——")+'</span>'+
+       '<span class="dim2" style="white-space:nowrap">'+(a.ms?a.ms+"ms":"")+'</span></div>';
+  });
+  if(!list.length) h+='<div class="att dim2">这条记录没存内部明细（是本功能上线前的旧记录）</div>';
+  return h+'</div></td></tr>';
+}
 function ago(ts){
   var s=Math.max(0, Math.floor(Date.now()/1000-ts));
   if(s<60) return "刚刚";
@@ -798,11 +852,18 @@ function viewOverview(){
   var lp=logPageState();
   h+='<div class="tw"><table><tr><th>时间</th><th>组</th><th class="hs">问的什么</th><th>最终用的模型</th><th>结果</th><th>耗时</th></tr>';
   if(!lp.rows.length) h+='<tr><td colspan="6" class="dim" style="padding:16px 12px">还没有调用</td></tr>';
-  lp.rows.forEach(function(x){
-    h+='<tr><td class="dim2" style="white-space:nowrap">'+esc(logWhen(x))+'</td><td>'+esc(x.group)+'</td>'+
+  lp.rows.forEach(function(x,ri){
+    var okk=(x.ok===true)||(x.ok==null&&(x.result==="成功"||x.result==="成功（已裁剪重试）"));
+    var m=logMeta(x);
+    var open = S.logOpen && S.logOpen[logKey(x)];
+    h+='<tr class="logrow'+(m.canopen?" canopen":"")+(open?" open":"")+'"'+
+       (m.canopen?' data-act="logopen" data-row="'+ri+'" title="点开看这一次内部过了哪些模型、为什么换人"':'')+'>'+
+       '<td class="dim2" style="white-space:nowrap">'+esc(logWhen(x))+'</td><td>'+esc(x.group)+'</td>'+
        '<td class="dim hs">'+esc(x.ask||"—")+'</td><td class="mono">'+esc(x.member||"—")+'</td>'+
-       '<td><span class="tag '+(x.result==="成功"||x.result==="成功（已裁剪重试）"?"ok":"bad")+'">'+esc(x.result)+'</span></td>'+
+       '<td><span class="tag '+(okk?"ok":"bad")+'">'+esc(x.result)+'</span>'+
+         (m.badge?' <span class="dim2" style="font-size:11.5px">'+m.badge+'</span>':'')+'</td>'+
        '<td class="dim2">'+x.ms+'ms</td></tr>';
+    if(open) h+=attemptsRow(x);
   });
   h+='</table></div>'+pagerHtml(lp)+'</div>';
 
@@ -1979,6 +2040,16 @@ document.addEventListener("click", async function(ev){
   if(act==="logpage"){
     // 翻页：只换页码重绘这张表，不重新拉配置（正在填的表单不受影响）
     S.logPage=parseInt(b.dataset.page,10)||1;
+    render();
+    return;
+  }
+  if(act==="logopen"){
+    // 点行展开/收起内部明细。键用这条记录自己的时间+成员，不用行号：
+    // 轮询每 5 秒重绘，行号会漂到别人身上
+    var lp=logPageState(), rr=lp.rows[parseInt(b.dataset.row,10)||0];
+    if(!rr) return;
+    var k=logKey(rr);
+    if(S.logOpen[k]) delete S.logOpen[k]; else S.logOpen[k]=1;
     render();
     return;
   }

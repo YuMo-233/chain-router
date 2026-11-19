@@ -47,7 +47,13 @@ def remember(row, count=True):
         _calls_append(row)
     if not count:
         return
-    if row.get("result") == "成功":
+    # 成功/失败按「请求」计一次：一行一次请求，成功就是成功。
+    # 以前是拿 result 字符串比 "成功"，结果 "成功（已裁剪重试）" 被算成失败，
+    # 顶部成功率平白无故被打折。行里带了 ok 字段就听它的，老记录才回落字符串。
+    ok = row.get("ok")
+    if ok is None:
+        ok = str(row.get("result") or "").startswith("成功")
+    if ok:
         STATS["ok"] += 1
     else:
         STATS["fail"] += 1

@@ -503,7 +503,11 @@ class Handler(BaseHTTPRequestHandler):
             logs = [{"time": x.get("time") or "", "group": x.get("group") or "",
                      "ask": ask_view(x.get("ask")), "member": x.get("member") or "",
                      "result": x.get("result") or "", "ms": x.get("ms") or 0,
-                     "tok": x.get("tok") or 0, "ts": x.get("ts") or 0}
+                     "tok": x.get("tok") or 0, "ts": x.get("ts") or 0,
+                     "ok": x.get("ok"),
+                     # 内部的每次尝试：点开这一行才看，不点就是一个数字
+                     "tries": len(x.get("attempts") or []),
+                     "attempts": x.get("attempts") or []}
                     for x in LOG]
         # 停用的成员不该算进"冷却中/还没测过"——它们本来就不参与，
         # 算进去会让人以为有活要干。active 是"各组里没被停用"的成员。
@@ -1109,6 +1113,8 @@ class Handler(BaseHTTPRequestHandler):
         self._dsml_woke = False    # 同上：DSML 唤醒每请求最多一次
         self.last_tok = 0          # 本轮成功时上游报的输出 token 数（写进调用记录供自动测速）
         self.last_est = False      # 那个 token 数是上游给的还是我们自己估的
+        self.attempts = []         # 这一轮内部试了谁、为什么倒：跟着调用记录一起存，
+                                   # 「最近调用」点开就能看到（以前只写日志，页面上看不见）
         members = (cfg.get("chains") or {}).get(group) or []
         # 拷贝一份：后面的停用过滤/置顶/亲和都要就地改顺序，cfg 是浅快照，
         # 嵌套的成员列表和 live CONFIG 是同一个 list，直接改会篡改全局配置
@@ -1179,10 +1185,13 @@ class Handler(BaseHTTPRequestHandler):
                 if tok is None:
                     st = HEALTH.snapshot().get(member, {})
                     if st.get("left", 0) > 0:
-                        tried.append("%s（冷却中，还要 %s）"
-                                     % (member, human_left(st["left"])))
+                        why = "冷却中，还要 %s" % human_left(st["left"])
                     else:
-                        tried.append("%s（刚到期，别的会话正在试）" % member)
+                        why = "刚到期，别的会话正在试"
+                    tried.append("%s（%s）" % (member, why))
+                    self.attempts.append({"member": member, "ok": False,
+                                          "skip": True, "kind": "", "why": why,
+                                          "ms": 0})
                     continue
                 fired += 1
                 self.tries += 1
@@ -1201,16 +1210,24 @@ class Handler(BaseHTTPRequestHandler):
                             sreason = ((self.stream_error or {}).get("message")
                                        or "流式中途断开")[:120]
                             HEALTH.settle(member, False, skind, sreason, tok, cfg=self.cfg)
+                            self.attempts.append({"member": member, "ok": False,
+                                                  "kind": skind, "why": sreason,
+                                                  "ms": int((time.time() - t0) * 1000)})
                             remember({"time": time.strftime("%H:%M:%S"), "group": group,
                                       "member": member, "result": "截断",
-                                      "ms": int((time.time() - t0) * 1000), "ask": ask})
+                                      "ms": int((time.time() - t0) * 1000), "ask": ask,
+                                      "ok": False, "attempts": self.attempts})
                             return
                         HEALTH.settle(member, True, tok=tok, cfg=self.cfg)
                         record_affinity(sess + "\x00" + group, member)
+                        self.attempts.append({"member": member, "ok": True,
+                                              "kind": "", "why": "",
+                                              "ms": int((time.time() - t0) * 1000)})
                         row_ok = {"time": time.strftime("%H:%M:%S"), "group": group,
                                   "member": member,
                                   "result": "成功（已裁剪重试）" if trimmed else "成功",
-                                  "ms": int((time.time() - t0) * 1000), "ask": ask}
+                                  "ms": int((time.time() - t0) * 1000), "ask": ask,
+                                  "ok": True, "attempts": self.attempts}
                         # 自动测速读的就是这些行：有 token 数才算得出 tps
                         if getattr(self, "last_tok", 0):
                             row_ok["tok"] = int(self.last_tok)
@@ -1220,6 +1237,9 @@ class Handler(BaseHTTPRequestHandler):
                     last_kind = kind or "other"
                     HEALTH.settle(member, False, kind or "other", reason, tok)
                     tried.append("%s（%s）" % (member, reason))
+                    self.attempts.append({"member": member, "ok": False,
+                                          "kind": kind or "other", "why": reason,
+                                          "ms": int((time.time() - t0) * 1000)})
                     log("%s 不能用：%s" % (member, reason))
                     if kind == "context" and not trimmed:
                         # 超长：裁历史降级重试（LiteLLM trim_messages 同思路）。
@@ -1254,6 +1274,9 @@ class Handler(BaseHTTPRequestHandler):
                         except Exception:
                             pass
                     tried.append("%s（%s）" % (member, reason))
+                    self.attempts.append({"member": member, "ok": False,
+                                          "kind": kind or "other", "why": reason,
+                                          "ms": int((time.time() - t0) * 1000)})
                     log("%s 失败：%s" % (member, reason))
                     if kind == "context" and not trimmed:
                         # 超长：裁历史降级重试（LiteLLM trim_messages 同思路）。
@@ -1272,7 +1295,8 @@ class Handler(BaseHTTPRequestHandler):
                         last_request = (getattr(e, "code", 400), reason)
                         remember({"time": time.strftime("%H:%M:%S"), "group": group,
                                   "member": member, "result": "请求被拒",
-                                  "ms": int((time.time() - t0) * 1000), "ask": ask})
+                                  "ms": int((time.time() - t0) * 1000), "ask": ask,
+                                  "ok": False, "attempts": list(self.attempts)})
                 finally:
                     HEALTH.release(member, tok)
 
@@ -1301,7 +1325,8 @@ class Handler(BaseHTTPRequestHandler):
         probing = HEALTH.busy(members)
         remember({"time": time.strftime("%H:%M:%S"), "group": group, "member": "",
                   "result": "全部冷却" if left else ("恢复中" if probing else "全部失败"),
-                  "ms": int((time.time() - t_start) * 1000), "ask": ask})
+                  "ms": int((time.time() - t_start) * 1000), "ask": ask,
+                  "ok": False, "attempts": list(self.attempts)})
         # 这一轮真的打过上游（fired>0）却全挂了：要把它真实的原因告诉客户端。
         # 额度用尽就回 429，key 错了就回 401——正是它们刚才把成员打进冷却的。
         # 如果此时先判「全在冷却」，客户端只会收到一句 503「服务器错误」，
