@@ -263,18 +263,88 @@ def suggest_group(name):
     return "现有的组：%s" % have
 
 
+# 客户端/代理会往 user 消息里塞包装块：ACPV 的进度标记、system-reminder、
+# 压缩工具的摘要头。它们不是人说的话，拿来当「问的什么」等于表格里全是
+# `<acp tokens="41"…` 这种鬼东西。这里按「成对的开放/闭合标签」整块剥掉——
+# 只剥认识的那几个，别搞通配，免得把用户本来就在讨论的 <div> 也吃了。
+_ASK_STRIP_TAGS = ("acp", "bili", "system-reminder", "local-command-stdout",
+                   "command-name", "command-message", "command-args")
+_ASK_STRIP_RE = re.compile(
+    r"<\s*(%s)\b[^>]*>.*?<\s*/\s*\1\s*>" % "|".join(_ASK_STRIP_TAGS),
+    re.I | re.S)
+# 自闭合的标记（<name …/>）以及裸露的单个开标签（没有闭合对，常见于被截断的
+# 注入块——落盘只存前 26 字，`<acp tokens="41" type="tex` 就是被腰斩的这种）
+# 也一并清掉，否则「先剥再判空」永远判不空。
+_ASK_LONE_RE = re.compile(r"<\s*(?:%s)\b[^>]*(?:>|$)" % "|".join(_ASK_STRIP_TAGS),
+                          re.I)
+# 任何挂到字尾、没闭合的开标签（残留的半个）也算包装
+_ASK_TAIL_TAG_RE = re.compile(r"<\s*[a-zA-Z][\w:-]*\b[^>]*$")
+# 压缩工具写进来的摘要头：`[Compressed conversation section] — 主题` 这种。
+# 落盘只留前 26 字，括号常常被切掉，所以「] 可有可无」。
+_ASK_COMPRESSED_RE = re.compile(r"\[Compressed conversation[^\]]*\]?", re.I)
+ASK_LOOKBACK = 10        # 最多往前翻这么多条 user 消息，够盖住常见的注入层数
+# 翻遍了全是包装、没有一句人话时落盘的标记。单独占一个值而不是空串，是为了
+# 和「压根没有 user 消息」（落盘空串、页面显示「—」）区分开。
+ASK_INJECTED = "（系统注入）"
+
+
+def ask_kind(text):
+    """这句话是哪一类：'' 人话 / 'injected' 全是注入 / 'compressed' 压缩摘要。
+
+    只判「整句都被包装占满」的情况——混着人话的交给 strip 处理，别一刀切。
+    """
+    t = (text or "").strip()
+    if not t:
+        return ""
+    if _ASK_COMPRESSED_RE.match(t):
+        return "compressed"
+    if t.startswith("<"):
+        # 有剩人话吗？剥一遍看看
+        return "" if _strip_ask_tags(t) else "injected"
+    return ""
+
+
+def _strip_ask_tags(t):
+    """剥掉注入块，剩下的就是人话（可能为空）。"""
+    s = t.strip()
+    if _ASK_COMPRESSED_RE.match(s):
+        # 整条都是压缩工具写的摘要（`[Compressed conversation section] — 主题`），
+        # 里面没有一个字是用户当次说的话，整条丢掉。
+        return ""
+    s = _ASK_STRIP_RE.sub(" ", s)
+    s = _ASK_LONE_RE.sub(" ", s)
+    s = _ASK_TAIL_TAG_RE.sub(" ", s)
+    s = _ASK_COMPRESSED_RE.sub(" ", s)
+    return " ".join(s.split())
+
+
 def first_ask(body):
-    """从 messages 里捞最后一句用户说的话，截短，用来在日志里认出是哪次对话。"""
+    """从 messages 里捞最近一句用户说的话，截短，用来在日志里认出是哪次对话。
+
+    不再简单地取「最后一条 user」——那条常常是客户端/代理塞的包装块（`<acp …>`、
+    `<system-reminder>`、压缩摘要），显示出来毫无可读性。现在：从后往前最多看
+    ASK_LOOKBACK 条 user，每条先剥注入块，剥完还有字才算数。全剥空就返回空串，
+    由显示层标成「（系统注入）」。
+    """
     msgs = body.get("messages") or []
+    seen = 0
+    saw_user = False
     for m in reversed(msgs):
         if not isinstance(m, dict) or m.get("role") != "user":
             continue
+        saw_user = True
+        seen += 1
+        if seen > ASK_LOOKBACK:
+            break
         c = m.get("content")
         if isinstance(c, list):
             c = "".join(b.get("text", "") for b in c if isinstance(b, dict))
-        if isinstance(c, str) and c.strip():
-            return c.strip().replace("\n", " ")[:26]
-    return ""
+        if not isinstance(c, str):
+            continue
+        s = _strip_ask_tags(c)
+        if s:
+            return s.replace("\n", " ")[:26]
+    return ASK_INJECTED if saw_user else ""
 
 
 def client_wants_stream(body):

@@ -21,6 +21,17 @@ from unicodedata import east_asian_width
 from .state import *
 from .core import *
 
+# 老记录（first_ask 改造之前落盘的）没经过剥标签，原文只剩前 26 个字符，
+# 救不回人话了，只能按特征打个标签——起码比 `<acp tokens="41" type="tex` 强。
+def _ask_legacy_label(t):
+    s = (t or "").lstrip()
+    if s.startswith("<acp") or s.startswith("<bili"):
+        return "（系统注入）"
+    if s.startswith("[Compressed conversation"):
+        return "（压缩上下文）"
+    return ""
+
+
 def ask_view(t):
     """
     状态页「问的什么」这一列怎么显示。
@@ -29,6 +40,9 @@ def ask_view(t):
     t = (t or "").strip()
     if not t:
         return ""
+    old = _ask_legacy_label(t)
+    if old:
+        return old
     sp = CONFIG.get("show_prompt", "short")
     if sp is True:
         return t
