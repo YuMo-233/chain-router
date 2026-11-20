@@ -147,6 +147,24 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             raise ClientGone()
 
+    def client_gone(self):
+        """
+        等待间隙里客户端是不是已经走了。写响应能发现断线，但「等 5 秒再回头」
+        这段没有任何 IO，agent 掐断后我们还在后台一轮轮敲上游、改健康状态——
+        页面上就看到成员自己左右跳。这里用 MSG_PEEK 看一眼，不吞掉客户端数据：
+        peek 到空字节 = 对面已经关闭；有数据 = 还连着（可能是流水线下一个请求）。
+        """
+        try:
+            import select
+            r, _, _ = select.select([self.connection], [], [], 0)
+            if not r:
+                return False
+            return self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (BlockingIOError, socket.timeout):
+            return False
+        except (OSError, ConnectionError):
+            return True
+
     def send_bytes(self, code, ctype, raw, close=False, headers=None):
         try:
             # /v1 是给网页客户端（LobeChat、Open WebUI）用的，必须让浏览器读得到响应。
@@ -1302,6 +1320,8 @@ class Handler(BaseHTTPRequestHandler):
         last_request = None    # 上游说"你这个请求本身不行"时记下来，最后再透给客户端
         last_kind = ""         # 最后一次失败的类别，决定最后回给客户端的错误形状
         while True:
+            if self.client_gone():
+                raise ClientGone("客户端在回退过程中断开")
             fired = 0
             for i, member in enumerate(members):
                 # 不用 i+1 计数：前面几个成员可能在冷却里被跳过，
@@ -1497,6 +1517,8 @@ class Handler(BaseHTTPRequestHandler):
                     if self.deadline:
                         give_up = min(give_up, self.deadline)
                     while time.time() < give_up:
+                        if self.client_gone():
+                            raise ClientGone("客户端在等待成员空闲时断开")
                         if wait_busy:
                             if not HEALTH.saturated(members):
                                 break
@@ -1518,6 +1540,8 @@ class Handler(BaseHTTPRequestHandler):
                     log("组 %s 全挂，%s，%.0f 秒后回头再扫一轮" % (group, why, wait_s))
                     ended = time.time() + wait_s
                     while time.time() < ended:
+                        if self.client_gone():
+                            raise ClientGone("客户端在回头等待时断开")
                         if self.deadline and time.time() > self.deadline:
                             break
                         time.sleep(0.05)

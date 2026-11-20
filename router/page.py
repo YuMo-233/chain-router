@@ -832,12 +832,22 @@ function healthTag(m){
     return '<span class="tag bad" data-coolleft="'+m.left+'" title="'+esc(m.last||"")+
            '；预计 '+hh+' 自动解冻（手动点「测试」测通了会提前解除）">'+txt+'</span>';
   }
+  // 降权：刚抖过一次，不记故障，但短时间排到队尾。
+  // 这里必须单独占一档、并且覆盖整个 demote 窗口（默认 60 秒）：
+  // 只画「避让 5 秒」的话，5 秒一到、ok_at 还是 0 的成员会立刻掉回
+  // 「未测试」，看起来就像几个模型自己在黄/灰之间左右跳。
+  // 现在从避让结束后接上黄灯「降权」，到点才回正常状态，中间不再变色。
+  if(m.demote>0){
+    var tip=(m.last||"上游没给原因")+"；不记故障，排到队尾 "+m.demote+" 秒，照样能用";
+    if(m.ok_at) tip="上次成功："+ago(m.ok_at)+"；"+tip;
+    return '<span class="tag warn" data-coolleft="'+m.demote+'" data-coolword="降权" title="'+
+           esc(tip)+'">降权 '+m.demote+' 秒</span>';
+  }
   if(m.fails>0) return '<span class="tag warn" title="'+esc(m.last||"")+'">待探测</span>';
   // 一次都没跑过就标"正常"，等于骗人：用户会以为已经验证过了。
   if(!m.ok_at) return '<span class="tag plain" title="还没真正请求过这个模型">未测试</span>';
-  // 降权（刚抖过、暂时排队尾）不是故障，绿灯照旧——但得让人知道"为什么它老排在后面"
+  // 走到这儿：没在冷却、没被降权、也没失败过，才是真·可用
   var tip="上次成功："+ago(m.ok_at);
-  if(m.demote>0) tip+="；刚抖过一次，暂时排在队尾（还剩 "+m.demote+" 秒），照样能用";
   return '<span class="tag ok" title="'+esc(tip)+'">可用</span>';
 }
 function viewOverview(){
