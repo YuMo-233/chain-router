@@ -1,4 +1,4 @@
-"""speed：测速（整轮耗时 ÷ 输出 token）、speed.json 读写。"""
+"""speed：测速（输出 token ÷ 整轮耗时，即 token/s）、speed.json 读写。"""
 import hashlib
 import http.client
 import json
@@ -26,7 +26,7 @@ from . import members        # 近期没攒够样本时回落到成员快照
 
 # ------------------------------------------------------------ 测速
 
-# 「这个模型大概多快」＝ 整轮总耗时 ÷ 输出 token 数。
+# 「这个模型大概多快」＝ 输出 token 数 ÷ 整轮总耗时（token/s，越大越快）。
 # 总耗时从"请求发出去"算到"最后一个字到"，所以等首字的时间也算在里面——
 # 按用户的原话，这就是"这一轮的平均 token 速度"。
 # 测速的全局态（SPEED/SPEED_LOCK/SPEED_GATE/SPEED_BUSY 等）在 state.py：
@@ -183,10 +183,18 @@ def speed_snapshot(cfg=None):
 AUTO_MIN_N = 3        # 少于这么多次不出读数：一两次短请求的 tps 虚高得离谱
 AUTO_WINDOW = 12      # 只取最近 12 次：上游速度和时段关系很大，攒 100 次等于
                       # 拿半天前的读数冒充现在，反应不出「刚才变快了/变卡了」
+# 单条样本的输出 token 下限（用户定的：1000）。理由：只有长篇回答/写代码这种
+# 「连续生成」才量得出真实生成速度——输出几十个 token 的短轮里，一次网络往返＋
+# 等首字（几百 ms）的固定开销摊不平，tps 会被系统性低估好几倍（实测：tok<32
+# 的轮合并 tps 9.8，tok≥256 的 66.8）；典型短轮如只调了一次工具的 agent 轮，
+# 量的是「开销」不是「生成速度」。代价是样本变稀：一成员近 12 条里凑不满 3 条
+# 长输出就不出读数，宁可没有，不给假的。
+AUTO_MIN_TOK = 1000
 
 
 def auto_stats(member, rows=None):
-    """从调用记录里算这个成员的自动读数：「总 token ÷ 总耗时」，与手动测速同口径。
+    """从调用记录里算这个成员的自动读数：「输出 token 总数 ÷ 总耗时」（token/s），
+    与手动测速同口径。
 
     只认真正跑完整的成功轮（截断/失败不记 tok）。近期样本不够时回落到该成员的
     快照（老的 12 条成功记录）——长期不用的成员靠它找回自己的速度记忆。回落出的
@@ -208,6 +216,8 @@ def auto_stats(member, rows=None):
             continue
         if not isinstance(ms, (int, float)) or ms <= 0:
             continue
+        if tok < AUTO_MIN_TOK:
+            continue                        # 极短输出量的是网络开销，不是生成速度
         picked.append((tok, ms, bool(x.get("est"))))
         if len(picked) >= AUTO_WINDOW:
             break
@@ -219,6 +229,8 @@ def auto_stats(member, rows=None):
             if not members.snap_qualifies(x):
                 continue
             tok, ms = x.get("tok"), x.get("ms")
+            if not isinstance(tok, (int, float)) or tok < AUTO_MIN_TOK:
+                continue                            # 与近期样本同口径
             picked.append((tok, ms, bool(x.get("est"))))
             if len(picked) >= AUTO_MIN_N:
                 break
@@ -263,6 +275,37 @@ def flush_auto_speed(force=False):
         pass
 
 
+def out_tokens(u):
+    """从上游 usage 里取「输出 token 数」，对「思考是否算在 completion_tokens 里」做兜底。
+
+    OpenAI / DeepSeek / Anthropic 的 completion_tokens 本来就含思考；
+    但有的网关把思考单列（completion_tokens_details.reasoning_tokens，或只计进
+    total_tokens）——那种情况下 completion_tokens 漏掉思考、而总耗时照样含思考，
+    算出来的速度会被系统性低估，思考型模型白排到队尾。
+
+    兜底：取 max(completion_tokens, total_tokens - prompt_tokens)。
+    正常时两者相等（差额就是 completion 本身）；思考被单列时后者更大，自动补齐。
+    输入侧字段名各家不一，复用 usage_fields 的认法（prompt_tokens / input_tokens）。
+    两个都拿不到就返回 0，交给调用方走估算。
+    """
+    if not isinstance(u, dict):
+        return 0
+    n = 0
+    ct = u.get("completion_tokens")
+    if isinstance(ct, (int, float)) and not isinstance(ct, bool) and ct > 0:
+        n = int(ct)
+    try:
+        f = usage_fields(u)
+        pt, tt = f.get("tin"), f.get("ttot")
+        if isinstance(pt, (int, float)) and isinstance(tt, (int, float)):
+            d = int(tt) - int(pt)
+            if d > n:
+                n = d
+    except Exception:
+        pass
+    return n
+
+
 def est_tokens(text):
     """上游没给 usage 时的粗估：汉字约 1 token/字，拉丁字母约 4 字符/token。
     只用来比较快慢，不追求精确，页面上会标「估」。"""
@@ -286,7 +329,9 @@ def probe_once(member, cfg, stream):
     真发一次小请求，量耗时和 token。返回 {tps,ms,tok,ttft,est,rtok,rtok_est}。
 
     思考型模型（o1 / R1 / 开思考的 claude）会先吐一大段 reasoning 再出正文：
-    - usage 里的 completion_tokens 本来就含思考，分子分母都是真账；
+    - usage 里的 completion_tokens 在主流家（OpenAI/DeepSeek/Anthropic）本来就
+      含思考，分子分母都是真账；个别网关把思考单列的，out_tokens 会用
+      total-prompt 兜底补齐（见 out_tokens）；
     - usage 里若带 reasoning_tokens 明细（OpenAI o 系列），原样带回去给页面显示；
     - 没 usage 只能估算时，把 delta 里的思考文本也收进来一起数字符，
       否则"思考 20 秒吐 5 个字"会被算成超快，严重失真。
@@ -355,7 +400,9 @@ def probe_once(member, cfg, stream):
                 u = obj.get("usage")
                 if isinstance(u, dict):
                     try:
-                        n = int(u.get("completion_tokens") or 0)
+                        # out_tokens：思考被网关单列时用 total-prompt 补齐，
+                        # 不然分子漏掉思考、分母照样含思考，读数被低估
+                        n = out_tokens(u)
                         if n > 0:
                             tok = n
                     except Exception:
@@ -393,7 +440,7 @@ def probe_once(member, cfg, stream):
             u = data.get("usage") if isinstance(data, dict) else None
             if isinstance(u, dict):
                 try:
-                    tok = int(u.get("completion_tokens") or 0)
+                    tok = out_tokens(u)     # 含思考兜底，与流式口径一致
                 except Exception:
                     tok = 0
             msg0 = ((data.get("choices") or [{}])[0] or {}).get("message") or {}

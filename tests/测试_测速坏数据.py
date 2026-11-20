@@ -81,14 +81,15 @@ print("---- 快照：只有自动读数的成员会拿到「空壳」，页面�
 state.CONFIG.clear()
 state.CONFIG.update({"chains": {"g": ["fake/auto"]}, "providers": {}})
 # 三次真实请求的成功行 → 够样本，出自动读数
-rows = [{"member": "fake/auto", "result": "成功", "tok": 60, "ms": 1000, "ts": 100 + i}
+# tok 要过 speed.AUTO_MIN_TOK(1000)：极短输出被当"量的是开销不是速度"滤掉
+rows = [{"member": "fake/auto", "result": "成功", "tok": 1200, "ms": 1000, "ts": 100 + i}
         for i in range(3)]
 with speed.LOG_LOCK:
     del speed.LOG[:]
     speed.LOG.extend(rows)
 snap = speed.speed_snapshot(state.CONFIG)
 row = snap.get("fake/auto") or {}
-check("自动读数算出来了", (row.get("auto") or {}).get("tps") == 60.0, row.get("auto"))
+check("自动读数算出来了", (row.get("auto") or {}).get("tps") == 1200.0, row.get("auto"))
 check("空壳里没有 tps（页面据此不画手动徽标）", "tps" not in row, sorted(row.keys()))
 check("空壳里没有 ms/tok（标题不会算出 NaN）",
       "ms" not in row and "tok" not in row, sorted(row.keys()))

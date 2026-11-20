@@ -34,7 +34,8 @@ class Up(BaseHTTPRequestHandler):
             self.wfile.write(sse({"id": "x", "object": "chat.completion.chunk", "model": "m1",
                                   "choices": [{"index": 0, "delta": f,
                                                "finish_reason": f.get("finish_reason")}],
-                                  "usage": {"completion_tokens": 10} if f.get("finish_reason") else None}))
+                                  # 1200：低于 speed.AUTO_MIN_TOK(1000) 会被当"极短输出"滤掉
+                                  "usage": {"completion_tokens": 1200} if f.get("finish_reason") else None}))
             self.wfile.flush()
         self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()
 

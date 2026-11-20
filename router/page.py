@@ -1199,7 +1199,7 @@ function viewChains(){
         '<span class="ops">'+
           '<button class="btn op" title="单独测这一个：发一个最小请求看通不通（停用的也能测，冷却中的也能测；测通了冷却直接解除）" data-act="test-one" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测试 '+esc(m)+'">测试</button>'+
           '<button class="btn op" '+(isOff?'disabled data-offdis="1" title="已停用的成员不参与请求，测了也不会被试到。先点「启用」再测"':'title="测速：发一个只要 '+esc(String(c.speed_max_tokens||512))+
-            ' token 的小请求，量「整轮耗时 ÷ 输出 token」。等首字的时间也算在里面，所以这是你实际感受到的快慢"')+' data-act="speed" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测速 '+esc(m)+'">测速</button>'+
+            ' token 的小请求，量「输出 token ÷ 整轮耗时」。等首字的时间也算在里面，所以这是你实际感受到的快慢"')+' data-act="speed" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测速 '+esc(m)+'">测速</button>'+
           '<button class="btn op pbtn'+(pn?" pinon":"")+'" '+(isOff?'disabled title="这个成员已停用，置顶也不会被试到。先点「启用」再置顶"':('title="'+(pn?"取消置顶：恢复配置里原来的顺序":"临时置顶：接下来的一段时间，新请求都会先试它，到点自动恢复。只影响请求顺序，不改配置")+'"'))+' data-act="pin" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(pn?"取消置顶 ":"临时置顶 ")+esc(m)+'">'+(pn?"取消置顶":"置顶")+'</button>'+
           '<button class="btn op" title="'+(isOff?"重新启用：保存后它会重新参与这个组":"停用：留在组里但不参与请求，保存后生效。想删干净请点右边的「删除」")+'" data-act="toggle-off" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(isOff?"启用 ":"停用 ")+esc(m)+'">'+(isOff?"启用":"停用")+'</button>'+
           '<button class="btn op" title="上移：排得更靠前，请求失败时会更先试到它" data-act="move" data-group="'+esc(g)+'" data-i="'+i+'" data-d="-1" aria-label="上移 '+esc(m)+'"'+(i===0?" disabled":"")+'>上移</button>'+
@@ -1437,7 +1437,7 @@ function viewSettings(){
     '</div></div>';
 
   h+='<div class="card"><div class="card-h"><b>测速</b><span class="grow"></span>'+
-      '<span class="dim2" style="font-size:11.5px">量「整轮耗时 ÷ 输出 token」</span></div>'+
+      '<span class="dim2" style="font-size:11.5px">量「输出 token ÷ 整轮耗时」</span></div>'+
     '<div class="card-b">'+
       row("测速请求最多输出","测速就是发一个极小的请求让它数 20 个数。越小越省额度；"+
           "太小样本少、抖动大，量出来不准，所以最少给 64", "speed_max_tokens","token")+
@@ -1724,7 +1724,7 @@ function syncTestButtons(){
   });
 }
 /* ---------------- 测速读数 ----------------
-   速度＝整轮总耗时 ÷ 输出 token 数。等首字那几秒也算在总耗时里，
+   速度＝输出 token 数 ÷ 整轮总耗时（token/s）。等首字那几秒也算在总耗时里，
    所以它回答的是"用户实际感受到的快慢"，不是"纯生成速度"。 */
 function speedOf(m){
   var st=(S.state&&S.state.speed)||{};
@@ -1805,7 +1805,7 @@ function autoSpdTitle(a){
   var s=a.stale
     ? "自动测速（旧数据）：来自快照里最近 "+n+" 条成功记录，近期没有新流量\n"
     : "自动测速：最近 "+n+" 次真实请求的平均速度（不是手动测的）\n";
-  s+="口径和手动一样：总 token ÷ 总耗时（含等首字），只是把 "+n+" 次合起来算，减少抖动\n";
+  s+="口径和手动一样：输出 token ÷ 总耗时（含等首字），只是把 "+n+" 次合起来算，减少抖动\n";
   s+=(a.est?"含估算样本：上游没给 usage 的次数按字数估的，只求比较快慢，别当精确值\n"
            :"全部来自上游 usage 的实测 token 数\n");
   s+=a.stale?"这个数是当时真实流量算出来的，最近没用它所以标为旧数据":"这个读数来自平时真实对话，不额外发请求";

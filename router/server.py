@@ -1171,7 +1171,7 @@ class Handler(BaseHTTPRequestHandler):
     def _run_speed_inner(self):
         """
         页面上的「测速」按钮打到这里：给指定成员（或整组）发一个极小的请求，
-        量出「整轮总耗时 ÷ 输出 token 数」。
+        量出「输出 token 数 ÷ 整轮总耗时」（token/s）。
 
         为什么用这么小的请求体：测速是为了排序时有个参考，不该比正经请求还费额度。
         默认只要 32 token，价格是正常对话的零头。
@@ -1827,13 +1827,14 @@ class Handler(BaseHTTPRequestHandler):
         if not ok:
             return False, reason, kind
         # 自动测速采样：在字段规范化之前抓原始 usage / 文本（规范化会剥思考）。
-        # tok 优先上游明报的 completion_tokens；没有就读正文+思考原文估算。
+        # tok 优先上游明报的 output token（out_tokens 对「思考单列不并入
+        # completion_tokens」的网关做兜底）；没有就读正文+思考原文估算。
         auto_tok, auto_est = 0, True
         try:
             u = data.get("usage") or {}
-            ct = u.get("completion_tokens")
-            if isinstance(ct, (int, float)) and ct > 0:
-                auto_tok, auto_est = int(ct), False
+            n = out_tokens(u)
+            if n > 0:
+                auto_tok, auto_est = n, False
             # 完整用量（输入/输出/合计）原样留下：页面「最近调用」要按次看花费，
             # 只留输出 token 的话，一次 3 万字的请求看起来像只花了 200 token。
             self.last_usage = usage_fields(u)
@@ -1918,7 +1919,10 @@ class Handler(BaseHTTPRequestHandler):
         if deliver:
             self.send_json(200, data, headers=self.trace_headers(member))
         if auto_tok > 0:
-            self.sample_speed(member, auto_tok, int((time.time() - t0) * 1000), auto_est)
+            # 耗时钳到至少 1ms：缓存命中/极快回包整轮可能 <1ms，取整成 0 的话
+            # 这行会被 auto_stats 的 ms<=0 静默跳过，白白丢样本（与手动测速同口径）
+            self.sample_speed(member, auto_tok,
+                              max(1, int((time.time() - t0) * 1000)), auto_est)
         return True, "", ""
 
     # ---- 流式 ----
@@ -2176,12 +2180,12 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 delta = ((obj.get("choices") or [{}])[0] or {}).get("delta") or {}
                 # 自动测速：在字段规范化之前累计原始 usage / 正文 / 思考。
-                # usage 走流末帧（completion_tokens），没有就靠文本估。
+                # usage 走流末帧（out_tokens 含思考兜底），没有就靠文本估。
                 try:
                     u = obj.get("usage") or {}
-                    ct = u.get("completion_tokens")
-                    if isinstance(ct, (int, float)) and ct > 0:
-                        auto_usage = int(ct)
+                    n = out_tokens(u)
+                    if n > 0:
+                        auto_usage = n
                     # 顺手把整份 usage 留下：同一帧里本来就有 prompt_tokens，
                     # 以前只挑走 completion_tokens，输入那一半就丢了
                     if isinstance(u, dict) and u:
@@ -2518,7 +2522,9 @@ class Handler(BaseHTTPRequestHandler):
                     stoks = est_tokens(raw) if raw.strip() else 0
                     est = True
                 if stoks > 0:
-                    self.sample_speed(member, stoks, int((time.time() - t0) * 1000), est)
+                    # 耗时钳到至少 1ms：取整成 0 的行会被 auto_stats 静默跳过丢样本
+                    self.sample_speed(member, stoks,
+                                      max(1, int((time.time() - t0) * 1000)), est)
             return True, "", ""
         return False, "一帧内容都没出", "transient"
 

@@ -108,7 +108,8 @@ print("---- 自动测速：近期没样本时回落到快照并标旧 ----")
 reset()
 import router.speed as sp
 # 让近期全局记录为空，但给成员塞 3 条快照旧账
-osnap = [row("p/m2", tok=200, ms=1000, ts=2000 + i) for i in range(3)]
+# tok 要过 speed.AUTO_MIN_TOK(1000) 才参与自动测速：用 2000 tok / 10s 保持 tps=200
+osnap = [row("p/m2", tok=2000, ms=10000, ts=2000 + i) for i in range(3)]
 with state.MEMBER_SNAP_LOCK:
     state.MEMBER_SNAP["p/m2"] = [dict(r) for r in reversed(osnap)]
 a = sp.auto_stats("p/m2", [])
@@ -118,7 +119,7 @@ check("回落读数时间取快照最新那条 ts", a and a["at"] == 2002, a and
 check("回落 tps 正确（3 条 × 200 tok / 3.0s = 200）", a and a["tps"] == 200.0, a and a.get("tps"))
 
 # 近期样本够了：用近期的，不带 stale
-fresh = [row("p/m2", tok=50, ms=500, ts=3000 + i) for i in range(3)]
+fresh = [row("p/m2", tok=2000, ms=1000, ts=3000 + i) for i in range(3)]
 a2 = sp.auto_stats("p/m2", list(reversed(fresh)))
 check("近期够 3 条：不回落", a2 is not None and not a2.get("stale"), a2)
 

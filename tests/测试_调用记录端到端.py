@@ -29,7 +29,9 @@ class Up(BaseHTTPRequestHandler):
             self.wfile.write(sse({"id": "x", "object": "chat.completion.chunk", "model": "m1",
                                   "choices": [{"index": 0, "delta": f,
                                                "finish_reason": f.get("finish_reason")}],
-                                  "usage": {"completion_tokens": 20} if f.get("finish_reason") else None}))
+                                  # 1200：低于 speed.AUTO_MIN_TOK(1000) 的样本会被自动测速
+                                  # 当"极短输出"滤掉，这里要够长才测得出读数
+                                  "usage": {"completion_tokens": 1200} if f.get("finish_reason") else None}))
             self.wfile.flush()
         self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()
 
@@ -78,7 +80,7 @@ try:
     check("/_state 下发全部记录而不是截断 40 条", len(logs) == 4, "实际 %d 条" % len(logs))
     check("logs_total 等于条数", st.get("logs_total") == 4, str(st.get("logs_total")))
     check("记录带 ts", all(x.get("ts") for x in logs))
-    check("记录带 tok", all(x.get("tok") == 20 for x in logs), str([x.get("tok") for x in logs]))
+    check("记录带 tok", all(x.get("tok") == 1200 for x in logs), str([x.get("tok") for x in logs]))
     check("新的在前", logs[0]["ask"].startswith("第 3"))
 
     cp = os.path.join(tmp, "runtime", "calls.jsonl")

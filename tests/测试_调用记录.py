@@ -60,10 +60,10 @@ check("坏行跳过、好行保留", len(core.LOG) == 1 and core.LOG[0]["member"
 
 # 5) 自动测速：样本不够不出读数
 reset()
-core.remember({"time":"t","group":"g","member":"prov/a","result":"成功","ms":1000,"ask":"a","tok":100})
-core.remember({"time":"t","group":"g","member":"prov/a","result":"成功","ms":1000,"ask":"a","tok":100})
+core.remember({"time":"t","group":"g","member":"prov/a","result":"成功","ms":10000,"ask":"a","tok":1000})
+core.remember({"time":"t","group":"g","member":"prov/a","result":"成功","ms":10000,"ask":"a","tok":1000})
 check("两次样本不出读数", speed.auto_stats("prov/a") is None)
-core.remember({"time":"t","group":"g","member":"prov/a","result":"成功","ms":1000,"ask":"a","tok":100})
+core.remember({"time":"t","group":"g","member":"prov/a","result":"成功","ms":10000,"ask":"a","tok":1000})
 a = speed.auto_stats("prov/a")
 check("三次样本出读数 100 tok/s (得到 %s)" % (a and a["tps"]), a and a["tps"] == 100.0)
 check("n=3", a and a["n"] == 3)
@@ -73,21 +73,32 @@ check("截断轮不计入", speed.auto_stats("prov/a")["n"] == 3)
 core.remember({"time":"t","group":"g","member":"prov/a","result":"成功","ms":1,"ask":"a"})
 check("没 tok 的成功轮不计入", speed.auto_stats("prov/a")["n"] == 3)
 # 裁剪重试成功也算成功
-core.remember({"time":"t","group":"g","member":"prov/b","result":"成功（已裁剪重试）","ms":1000,"ask":"a","tok":10})
-core.remember({"time":"t","group":"g","member":"prov/b","result":"成功（已裁剪重试）","ms":1000,"ask":"a","tok":10})
-core.remember({"time":"t","group":"g","member":"prov/b","result":"成功（已裁剪重试）","ms":1000,"ask":"a","tok":10})
+core.remember({"time":"t","group":"g","member":"prov/b","result":"成功（已裁剪重试）","ms":1000,"ask":"a","tok":1200})
+core.remember({"time":"t","group":"g","member":"prov/b","result":"成功（已裁剪重试）","ms":1000,"ask":"a","tok":1200})
+core.remember({"time":"t","group":"g","member":"prov/b","result":"成功（已裁剪重试）","ms":1000,"ask":"a","tok":1200})
 check("裁剪重试也算成功样本", speed.auto_stats("prov/b")["n"] == 3)
 
 # 窗口只取最近 AUTO_WINDOW 次：更早的样本不该拉平均（先灌一批慢的，再灌一批快的）
 reset()
 for _ in range(20):
-    core.remember({"time":"t","group":"g","member":"prov/w","result":"成功","ms":1000,"ask":"a","tok":1})
+    core.remember({"time":"t","group":"g","member":"prov/w","result":"成功","ms":12000,"ask":"a","tok":1200})
 for _ in range(speed.AUTO_WINDOW):
-    core.remember({"time":"t","group":"g","member":"prov/w","result":"成功","ms":1000,"ask":"a","tok":100})
+    core.remember({"time":"t","group":"g","member":"prov/w","result":"成功","ms":1000,"ask":"a","tok":1200})
 a = speed.auto_stats("prov/w")
 check("窗口只取最近 %d 次 (n=%s)" % (speed.AUTO_WINDOW, a and a["n"]),
       a and a["n"] == speed.AUTO_WINDOW)
-check("更早的慢样本没算进平均 (tps=%s)" % (a and a["tps"]), a and a["tps"] == 100.0)
+check("更早的慢样本没算进平均 (tps=%s)" % (a and a["tps"]), a and a["tps"] == 1200.0)
+
+# 极短输出（< AUTO_MIN_TOK）不参与：那量的是网络开销，不是生成速度
+reset()
+for _ in range(6):
+    core.remember({"time":"t","group":"g","member":"prov/s","result":"成功","ms":300,"ask":"a","tok":30})
+check("极短输出凑不够数就不出读数", speed.auto_stats("prov/s") is None)
+core.remember({"time":"t","group":"g","member":"prov/s","result":"成功","ms":3000,"ask":"a","tok":3000})
+core.remember({"time":"t","group":"g","member":"prov/s","result":"成功","ms":3000,"ask":"a","tok":3000})
+core.remember({"time":"t","group":"g","member":"prov/s","result":"成功","ms":3000,"ask":"a","tok":3000})
+a = speed.auto_stats("prov/s")
+check("长输出够数才出读数 (n=%s)" % (a and a["n"]), a and a["n"] == 3)
 
 print("\n失败 %d 项" % len(fails))
 sys.exit(1 if fails else 0)
