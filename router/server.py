@@ -501,6 +501,8 @@ class Handler(BaseHTTPRequestHandler):
                              # avoid：只是短暂让开（不是故障）。页面靠它把黄灯和
                              # 红灯分开——少了这个字段，页面只能当"可用"或"冷却"
                              "avoid": bool(h.get("avoid")),
+                             # demote：刚抖过、暂时排在队尾的剩余秒数（不是故障）
+                             "demote": int(h.get("demote") or 0),
                              "disabled": is_off,
                              # 并发：cap=0 表示不限；src 说明这个数是人填的还是自己学的
                              "concur": {"cap": int(cc.get("cap") or 0),
@@ -1199,6 +1201,12 @@ class Handler(BaseHTTPRequestHandler):
                 members.insert(0, warm)
                 log("会话亲和：优先 %s（近 %d 分钟跑过）"
                     % (warm, state.AFFINITY_TTL // 60))
+        # 降权：刚抖过的成员一律排到队尾——它还在队里，只是不该再被优先挑中。
+        # 这一步必须放在亲和之后：同一个会话即使亲和在它身上，也别一直往
+        # 刚抖过的那家撞（用户定的是「不稳定比慢更严重」）。
+        # 手动置顶时让位：人明确点了「先试它」，系统就别偷偷改顺序。
+        if not has_pin:
+            members = order_by_demote(members)
 
         stream = bool(body.get("stream"))
         tried = []
@@ -1213,6 +1221,9 @@ class Handler(BaseHTTPRequestHandler):
         trimmed = False        # 超长裁剪重试只做一次
         retrim_round = 0       # 裁剪后的重跑计数（独立于探路等待的 rounds，
                                # 两者共用会把探路等待永久挤掉）
+        retry_round = 0        # 「全挂后等几秒再回头」的轮数（也是独立计数器）
+        rr_total, _retry_wait, _retry_mode = retry_policy(cfg)
+        dead_set = {}          # 本轮已确认「换谁都没用」的成员（余额/鉴权/模型/请求）
         last_request = None    # 上游说"你这个请求本身不行"时记下来，最后再透给客户端
         last_kind = ""         # 最后一次失败的类别，决定最后回给客户端的错误形状
         while True:
@@ -1225,6 +1236,14 @@ class Handler(BaseHTTPRequestHandler):
                     log("整组超时，停止回退")
                     timed_out = True
                     break
+                if member in dead_set:
+                    # 回头重扫时跳过「刚被确认不可用」的那些：它上一轮说的是
+                    # "没额度/没 key/模型没了"，再敲一遍纯属白烧，还要多等一轮
+                    why = "本轮已确认不可用（%s），不再重试" % dead_set[member]
+                    tried.append("%s（%s）" % (member, why))
+                    self.attempts.append({"member": member, "ok": False, "skip": True,
+                                          "kind": dead_set[member], "why": why, "ms": 0})
+                    continue
                 tok = HEALTH.acquire(member)
                 if tok is None:
                     st = HEALTH.snapshot().get(member, {})
@@ -1289,6 +1308,8 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     last_kind = kind or "other"
                     HEALTH.settle(member, False, kind or "other", reason, tok, inflight=inf0)
+                    if kind in NO_RETRY_KINDS:
+                        dead_set[member] = kind
                     tried.append("%s（%s）" % (member, reason))
                     self.attempts.append({"member": member, "ok": False,
                                           "kind": kind or "other", "why": reason,
@@ -1322,6 +1343,8 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         HEALTH.settle(member, False, kind, reason, tok,
                                       cfg=self.cfg, inflight=inf0)
+                    if kind in NO_RETRY_KINDS:
+                        dead_set[member] = kind
                     if isinstance(e, urllib.error.HTTPError):
                         try:
                             e.close()      # 不关的话，每失败一次漏一个 socket
@@ -1385,6 +1408,25 @@ class Handler(BaseHTTPRequestHandler):
                         time.sleep(0.05)
                 tried = []
                 continue
+            # ---- 全挂之后：只差几秒就解冻的，等一等再回头扫一轮 ----
+            # 一次请求里每个成员只试一次，而限流/抖动往往几秒就恢复。不等，就
+            # 等于把"马上就能用的成员"判死——实测免费池就是这样：冷却 1 秒到期时，
+            # 请求早已失败收场，客户端收到一句余额不足就不再重试。
+            if not timed_out and fired > 0 and retry_round < rr_total:
+                round_kinds = [a.get("kind") for a in self.attempts
+                               if not a.get("ok") and not a.get("skip")]
+                wait_s, why = retry_plan(members, cfg, self.deadline, round_kinds)
+                if wait_s > 0:
+                    retry_round += 1
+                    log("组 %s 全挂，%s，%.0f 秒后回头再扫一轮" % (group, why, wait_s))
+                    ended = time.time() + wait_s
+                    while time.time() < ended:
+                        if self.deadline and time.time() > self.deadline:
+                            break
+                        time.sleep(0.05)
+                    members = order_by_demote(members)
+                    tried = []
+                    continue
             break
 
         left = HEALTH.soonest(members)
@@ -1425,7 +1467,11 @@ class Handler(BaseHTTPRequestHandler):
             # 一个都没打出去（全在冷却）：只有全组异口同声才照实说，
             # 两种硬原因混着就降级成"过几秒再试"。
             snap = HEALTH.snapshot()
-            cool_kinds = [(snap.get(m) or {}).get("kind") or "" for m in members]
+            # 只有真的在冷却里的成员才投票：降权/避让留下的 kind 是"这次抖了一下"，
+            # 不是"它坏了"，拿它去拼最后那句话会吓到客户端
+            cool_kinds = [(snap.get(m) or {}).get("kind") or "" for m in members
+                          if (snap.get(m) or {}).get("left")
+                          and not (snap.get(m) or {}).get("avoid")]
             agg2 = worst_kind(cool_kinds, "", strict=True)
             # 冷却原因一致时用真实类别：额度用尽就回 429，key 错就回 401。
             # 否则同一时刻同一组，先到的客户端收到 429、后到的收到 503，

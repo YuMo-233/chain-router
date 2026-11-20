@@ -758,6 +758,12 @@ KIND_TO_CODE = {"quota": 429, "auth": 401, "missing": 404, "request": 400,
 # context 排在 request 旁边：超长也是请求属性，但换人可能有救（窗口更大的成员）。
 KIND_RANK = ["auth", "quota", "missing", "request", "context", "transient", "other"]
 
+# 这几种失败一旦出现，同一个成员在本次请求里就不该再敲第二遍：不是它这一下
+# 状态不好，而是「换 key / 换配置 / 换请求」才能解决。回头重扫时跳过它们，
+# 既不浪费额度，也不会把 429 越撞越高。context 故意不在里面——超长是裁剪后
+# 还能重试的，跳过了裁剪重试就永远轮不到。
+NO_RETRY_KINDS = ("auth", "quota", "missing", "request")
+
 
 # 超长（上下文窗口超限）的跨厂商识别字符串表——LiteLLM exception_mapping 同款思路。
 # 只收高置信度的标记，太宽泛的（"too long" 之类）容易把参数错误误判成超长。

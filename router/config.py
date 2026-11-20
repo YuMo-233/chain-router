@@ -372,6 +372,23 @@ def normalize(cfg):
         log("heal_on_success 只能是 step（成功降一级）或 reset（成功即清零），"
             "现在写的是 %r，已按 step 处理" % (hs,))
         cfg["heal_on_success"] = "step"
+    # 回头重扫 / 降权：手改 config.json 把数写歪了也不该拦住启动，clamp 到合法区间
+    for _k, _lo, _hi, _dflt in (("retry_rounds", 0, 3, 1),
+                                ("retry_wait", 0, 60, 6),
+                                ("demote_seconds", 0, 600, 60)):
+        _v = cfg.get(_k)
+        if _v is None:
+            continue
+        try:
+            cfg[_k] = max(_lo, min(int(_v), _hi))
+        except Exception:
+            log("%s 要写 %d~%d 的整数，已按 %d 处理" % (_k, _lo, _hi, _dflt))
+            cfg[_k] = _dflt
+    _md = cfg.get("retry_wait_mode")
+    if _md is not None and _md not in ("short", "soonest"):
+        log("retry_wait_mode 只能是 short（只等几秒的）或 soonest（等到最近解冻），"
+            "现在写的是 %r，已按 short 处理" % (_md,))
+        cfg["retry_wait_mode"] = "short"
 
     # disabled 是"按组停用"：{"组名": ["供应商/模型", ...]}。
     # 老版本存的是全局数组，这里自动翻译成按组（语义不变：以前就是全停）。
@@ -472,7 +489,9 @@ UI_KEYS = ("listen_port", "listen_key", "providers", "chains", "aliases",
            "thinking_mode", "dsml_wakeup",
            "disabled", "cooldown", "cooldown_by_member", "concurrency_by_member",
            "fail_threshold", "heal_on_success", "speed_max_tokens",
-           "speed_think_headroom", "session_affinity")
+           "speed_think_headroom", "session_affinity",
+           # 全挂后的回头重扫 + 抖动降权（2026-11-20 批二）
+           "retry_rounds", "retry_wait", "retry_wait_mode", "demote_seconds")
 
 DEFAULTS = {
     "listen_port": 18800, "max_concurrency": 64, "queue_timeout": 30,
@@ -481,6 +500,10 @@ DEFAULTS = {
     "request_timeout": 180, "chain_timeout": 120,
     "session_affinity": True,
     "dsml_wakeup": True,
+    # 全挂后等几秒回头再扫一轮：0 轮 = 不回头（老行为）
+    "retry_rounds": 1, "retry_wait": 6, "retry_wait_mode": "short",
+    # 抖动降权：这段时间它排在队尾，不记故障；0 = 关掉降权
+    "demote_seconds": 60,
 }
 
 NAME_BAD = re.compile(r"[/\\<>\"\']")     # 组名/供应商名里出现这些，拼出来的成员没法解析
@@ -554,6 +577,11 @@ def public_config():
         "heal_on_success": CONFIG.get("heal_on_success") or "step",
         "speed_max_tokens": speed_max_tokens(CONFIG),
         "speed_think_headroom": bool(CONFIG.get("speed_think_headroom")),
+        # 下发实际生效值（clamp 过的），页面上看到的和真在跑的一致
+        "retry_rounds": retry_policy(CONFIG)[0],
+        "retry_wait": int(retry_policy(CONFIG)[1]),
+        "retry_wait_mode": retry_policy(CONFIG)[2],
+        "demote_seconds": demote_seconds(CONFIG),
     }
 
 
@@ -956,6 +984,31 @@ def config_from_ui(raw, old):
         smt = 32
     cfg["speed_max_tokens"] = smt
     cfg["speed_think_headroom"] = bool(raw.get("speed_think_headroom", False))
+
+    # ---- 全挂后回头重扫 / 抖动降权 ----
+    # 页面只放前两个（常用）；后两个是技术项，手改 config.json 即可，
+    # 页面保存时从旧配置继承，不会被表单覆盖掉
+    def _int_key(key, lo, hi, dflt, label):
+        v = raw.get(key)
+        if v is None or v == "":
+            v = old.get(key, dflt)
+        try:
+            n = int(float(v))
+        except Exception:
+            errs.append("「%s」要填整数" % label)
+            n = dflt
+        if not (lo <= n <= hi):
+            errs.append("「%s」要在 %d ~ %d 之间" % (label, lo, hi))
+            n = dflt
+        return n
+
+    cfg["retry_rounds"] = _int_key("retry_rounds", 0, 3, 1, "全挂后回头几轮")
+    cfg["retry_wait"] = _int_key("retry_wait", 0, 60, 6, "回头前最多等")
+    cfg["demote_seconds"] = _int_key("demote_seconds", 0, 600, 60, "抖动后降权多久")
+    md_in = raw.get("retry_wait_mode")
+    if md_in is None or md_in == "":
+        md_in = old.get("retry_wait_mode") or "short"
+    cfg["retry_wait_mode"] = "soonest" if md_in == "soonest" else "short"
 
     return cfg, errs, warns
 

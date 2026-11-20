@@ -793,7 +793,10 @@ function healthTag(m){
   if(m.fails>0) return '<span class="tag warn" title="'+esc(m.last||"")+'">待探测</span>';
   // 一次都没跑过就标"正常"，等于骗人：用户会以为已经验证过了。
   if(!m.ok_at) return '<span class="tag plain" title="还没真正请求过这个模型">未测试</span>';
-  return '<span class="tag ok" title="上次成功：'+ago(m.ok_at)+'">可用</span>';
+  // 降权（刚抖过、暂时排队尾）不是故障，绿灯照旧——但得让人知道"为什么它老排在后面"
+  var tip="上次成功："+ago(m.ok_at);
+  if(m.demote>0) tip+="；刚抖过一次，暂时排在队尾（还剩 "+m.demote+" 秒），照样能用";
+  return '<span class="tag ok" title="'+esc(tip)+'">可用</span>';
 }
 function viewOverview(){
   var st=S.state;
@@ -1132,6 +1135,8 @@ function viewSettings(){
       '<span class="grow"></span><span class="dim2" style="font-size:11.5px">模型失败后的“冻结”时长</span></div>'+
     '<div class="card-b">'+
       row("连续失败几次才冷却","1 = 失败一次就冷却（默认）；2 = 连续挂两次才冷却，第一次只是记一笔","fail_threshold","次")+
+      row("全挂后回头几轮","一圈都没人应答时，先歇一会儿再从第一个重试。0 = 不回头（试完就报错）；1 = 回头一轮（推荐）","retry_rounds","轮")+
+      row("回头前最多等","只等「几秒就解冻」的成员——等太久不如让客户端自己退避。这个值同时也是 soonest 模式的上限","retry_wait","秒")+
       '<div class="field"><label>成功一次之后</label><div class="seg">'+
         '<button data-act="seg" '+P("heal_on_success")+' data-val="step" class="'+(c.heal_on_success!=="reset"?"on":"")+'">降一级（推荐）</button>'+
         '<button data-act="seg" '+P("heal_on_success")+' data-val="reset" class="'+(c.heal_on_success==="reset"?"on":"")+'">成功即清零</button>'+
@@ -1705,6 +1710,12 @@ function localCheck(){
   var smt=Number(c.speed_max_tokens);
   if(!(smt>=8&&smt<=512))
     e.push({msg:"「测速请求最多输出」要在 8 ~ 512 token 之间",tab:"settings",path:["speed_max_tokens"]});
+  var rr=Number(c.retry_rounds);
+  if(!(rr>=0&&rr<=3))
+    e.push({msg:"「全挂后回头几轮」要在 0 ~ 3 之间",tab:"settings",path:["retry_rounds"]});
+  var rw=Number(c.retry_wait);
+  if(!(rw>=0&&rw<=60))
+    e.push({msg:"「回头前最多等」要在 0 ~ 60 秒之间",tab:"settings",path:["retry_wait"]});
   Object.keys(c.cooldown_by_member||{}).forEach(function(m){
     var v=c.cooldown_by_member[m];
     if(typeof v==="object"){

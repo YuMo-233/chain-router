@@ -169,6 +169,9 @@ shutil.copytree(os.path.join(ROOT, "router"), os.path.join(tmp, "router"),
 cfg = {
     "listen_port": RT_PORT, "listen_key": KEY, "max_concurrency": 8,
     "fail_threshold": 99,       # 别让冷却把后面的成员挡住：这里只验口径
+    # 这套只验「怎么说」，回头重扫归 测试_抖动降权.py 管。关掉它，
+    # 明细条数才稳定（否则会多一轮重试，断言跟着飘）
+    "retry_rounds": 0, "demote_seconds": 0,
     "silent_timeout": 10, "plain_first_timeout": 10,
     "request_timeout": 20, "chain_timeout": 30, "session_affinity": False,
     "providers": {"fake": {"base": "http://127.0.0.1:%d/v1" % UP_PORT, "key": "k"}},

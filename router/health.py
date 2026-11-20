@@ -119,6 +119,76 @@ CAP_MIN = 1
 # 跟拥挤没关系，任何时候都是真故障。
 BUSY_KINDS = ("transient", "other")
 
+# ---- 降权（demote）：抖动不是故障 ----
+# 用户的原话：「不稳定比慢更严重」。所以一次抖动不该记成故障（记了就会冷却、
+# 就会换人、就会把错误甩给客户端），只该让它在这一小段时间里排到队尾。
+#   demote  —— 降权到期时间。到期前排序靠后，但仍然可以被敲（队尾也是队里）
+#   until   —— 顺便歇几秒，让本次请求先去试别人，别原地再撞一次
+DEMOTE_AVOID = 5
+SOFT_KINDS = ("transient",)   # 只降权的类别；quota/auth/missing 是硬故障，照常冷却
+
+
+def demote_seconds(cfg):
+    """降权持续多久。0 = 关掉降权，退回「一次失败就记一笔」的老行为。"""
+    try:
+        n = int((cfg or {}).get("demote_seconds", 60))
+    except Exception:
+        n = 60
+    return max(0, min(n, 600))
+
+
+def retry_policy(cfg):
+    """全挂之后要不要原地等一会儿再回头扫一轮：(轮数, 单轮最多等, 模式)。"""
+    def _n(key, lo, hi, dflt):
+        try:
+            v = float((cfg or {}).get(key, dflt))
+        except Exception:
+            return float(dflt)
+        return max(float(lo), min(v, float(hi)))
+
+    mode = ((cfg or {}).get("retry_wait_mode") or "short")
+    if mode not in ("short", "soonest"):
+        mode = "short"
+    return int(_n("retry_rounds", 0, 3, 1)), _n("retry_wait", 0, 60, 6), mode
+
+
+def order_by_demote(members):
+    """把刚抖过的成员挪到队尾。稳定的保持原来的顺序（排序要稳，不然
+    配置里精心排的顺序每 5 秒就变一次，人根本记不住谁是谁）。"""
+    hot, cold = [], []
+    for m in members:
+        (cold if HEALTH.demote_left(m) > 0 else hot).append(m)
+    return hot + cold if cold else list(members)
+
+
+def retry_plan(members, cfg, deadline=None, kinds=None):
+    """
+    全挂以后该不该原地等一会儿再回头。返回 (秒数, 说明)；0 表示不值得等。
+
+    只有「软故障」才值得等：全组都是没钱 / 没 key / 模型没了，等到天亮也一样。
+    等多久看最早解冻的那个：
+      short   —— 它必须够快（≤ retry_wait），否则不如直接报错让客户端退避
+      soonest —— 等到它解冻为止，retry_wait 就是它的上限
+    整组还有总时限时，等完连一次像样的请求都跑不完就别等了——那种等待只是把
+    "立刻失败"换成"晚几秒再失败"。
+    """
+    if kinds is not None and not any(k in ("transient", "other", "") for k in kinds):
+        return 0.0, ""
+    soon = HEALTH.soonest(members)
+    if not soon:
+        return 0.0, ""
+    _rounds, cap, mode = retry_policy(cfg)
+    if cap <= 0:
+        return 0.0, ""
+    if mode != "soonest" and soon > cap:
+        return 0.0, ""
+    wait = min(float(soon), float(cap))
+    if deadline:
+        left = deadline - time.time()
+        if left <= wait + 2:
+            return 0.0, ""
+    return max(1.0, wait), "最早 %s后解冻" % human_left(soon)
+
 
 def busy_error(kind, reason, inflight):
     """这次错误能不能解释成「挤」而不是「坏」。返回 True 就该当忙处理。"""
@@ -276,7 +346,8 @@ class Health(object):
                   "gen": 0, "last": "", "ok_at": 0.0, "cooling": False,
                   # inflight：此刻本机有几个请求正在打它。判断「忙 vs 坏」的唯一依据。
                   # busy_streak：连续几次报忙。到 BUSY_STREAK 就认输，改成真失败冷却。
-                  "inflight": 0, "busy_streak": 0}
+                  # demote：降权到期时间。抖动不记故障，只让它排到队尾（见 SOFT_KINDS）
+                  "inflight": 0, "busy_streak": 0, "demote": 0.0, "demote_why": ""}
             self.state[member] = st
         return st
 
@@ -373,6 +444,11 @@ class Health(object):
         with self.lock:
             return self._get(member).get("inflight", 0)
 
+    def demote_left(self, member):
+        """这个成员还要在队尾待多少秒（抖动降权）。0 = 正常排队。"""
+        with self.lock:
+            return max(0.0, self._get(member).get("demote", 0.0) - time.time())
+
     def settle(self, member, ok, kind="", reason="", tok=None, cfg=None, manual=False,
                inflight=None):
         """
@@ -398,6 +474,8 @@ class Health(object):
                 st["probing"] = False
             if ok:
                 st["busy_streak"] = 0     # 成功一次就重置「连续报忙」计数
+                st["demote"] = 0.0        # 跑通一次立刻回原位：降权是可以随时洗掉的
+                st["demote_why"] = ""
                 learned = self._cap_heal(member, cfg)
                 if learned:
                     st["last"] = learned
@@ -434,6 +512,7 @@ class Health(object):
             if inflight is None:
                 inf = max(0, inf - 1)
             busy_stop = False
+            give_up_busy = False      # 连续报忙到上限：认输，按真失败走
             if busy_error(kind, reason, inf):
                 st["busy_streak"] = st.get("busy_streak", 0) + 1
                 if st["busy_streak"] < BUSY_STREAK:
@@ -456,11 +535,30 @@ class Health(object):
                 else:
                     # 连续报忙到上限：认输。真限流的模型不能无限重试白烧额度，
                     # 落到下面按真失败正常冷却一次
+                    give_up_busy = True
                     st["last"] = "连续 %d 次都说忙，按真失败处理：%s" % (
                         st["busy_streak"], (reason or "")[:80])
             else:
                 st["busy_streak"] = 0
             if not busy_stop:
+                # ---- 抖一下不记故障，只降权 ----
+                # 记成故障的代价是三重的：冷却、换人、把错误甩给客户端。
+                # 而一次限流/超时，几秒后大概率就能用。所以这里只留两个记号：
+                # 排到队尾（demote）、先歇几秒（until，但 cooling 保持 False，
+                # 页面上是黄灯「避让」而不是红灯「冷却」）。
+                dsec = demote_seconds(cfg)
+                if kind in SOFT_KINDS and dsec > 0 and not give_up_busy:
+                    st["demote"] = now + dsec
+                    st["demote_why"] = (reason or "")[:120]
+                    if st["until"] <= now:
+                        # 已经在长冷却里的别动它的 until/cooling——那是硬故障
+                        # 留下的，改掉会变成"避让 3600 秒"这种自相矛盾的读数
+                        st["until"] = now + DEMOTE_AVOID
+                        st["cooling"] = False
+                        st["kind"] = kind
+                        st["last"] = ("刚抖了一下（%s）→ 歇 %d 秒，之后排到队尾；不记故障"
+                                      % ((reason or "")[:70], DEMOTE_AVOID))
+                    return
                 # 并发风暴：第一个失败已经把 until 推到未来，同一瞬间进来的其他会话
                 # 会陆续带回同样的错误。这时候再累加 fails，就等于"N 个并发把 60 秒
                 # 冷却撞成半小时"——自己吓自己，还会把本来能用很久的恢复时间拖爆。
@@ -522,7 +620,9 @@ class Health(object):
                         # avoid：被短暂避让挡着，但这不是故障（同一把 key 在别处被用了）。
                         # 页面必须单独一档黄色——判成"冷却"会夸大，判成"可用"是骗人：
                         # 绿灯亮着，门其实锁着，人就会问"明明还有一个可用，怎么全挂了"
-                        "avoid": bool(s["until"] > now and not s.get("cooling"))}
+                        "avoid": bool(s["until"] > now and not s.get("cooling")),
+                        # demote：排在队尾的剩余秒数（抖动降权）。0 = 正常排队
+                        "demote": left_seconds(s.get("demote", 0.0) - now)}
                     for m, s in self.state.items()}
 
     def soonest(self, members):
