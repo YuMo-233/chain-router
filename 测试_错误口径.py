@@ -230,6 +230,14 @@ def ask(model):
 
 try:
     check("路由起来了", wait_port(RT_PORT))
+    # 状态接口必须把 avoid 一路下发到成员行：少了这个字段，页面只能二选一，
+    # 黄灯永远点不亮（改完后端忘了下发，是这套改动最容易漏的一环）
+    st0 = json.loads(urllib.request.urlopen(
+        "http://127.0.0.1:%d/_state" % RT_PORT, timeout=10).read().decode())
+    rows0 = (st0.get("groups") or [{}])[0].get("members") or []
+    check("状态下发的成员行都带 avoid 字段",
+          bool(rows0) and all("avoid" in r for r in rows0),
+          [sorted(r.keys()) for r in rows0[:1]])
 
     print("---- 端到端：一挤一没钱（你截图那一刻）----")
     code, body, hdr = ask("mix")

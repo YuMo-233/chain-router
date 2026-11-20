@@ -498,6 +498,9 @@ class Handler(BaseHTTPRequestHandler):
                              "kind": h.get("kind") or "",
                              "last": h.get("last") or "",
                              "ok_at": h.get("ok_at") or 0,
+                             # avoid：只是短暂让开（不是故障）。页面靠它把黄灯和
+                             # 红灯分开——少了这个字段，页面只能当"可用"或"冷却"
+                             "avoid": bool(h.get("avoid")),
                              "disabled": is_off,
                              # 并发：cap=0 表示不限；src 说明这个数是人填的还是自己学的
                              "concur": {"cap": int(cc.get("cap") or 0),
@@ -518,7 +521,11 @@ class Handler(BaseHTTPRequestHandler):
                     for x in LOG]
         # 停用的成员不该算进"冷却中/还没测过"——它们本来就不参与，
         # 算进去会让人以为有活要干。active 是"各组里没被停用"的成员。
-        cooling = len({m for m in active if (health.get(m) or {}).get("left")})
+        # 「避让」也不算冷却：那只是让开几秒，算进去顶部的数字会虚高，
+        # 人一看"3 个冷却中"就去翻页面，结果全是绿色黄灯
+        cooling = len({m for m in active
+                       if (health.get(m) or {}).get("left")
+                       and not (health.get(m) or {}).get("avoid")})
         # 一次都没跑过的成员：不能说它"正常"，只能说"不知道"
         untested = len([m for m in active
                         if not (health.get(m) or {}).get("ok_at")
