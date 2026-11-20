@@ -777,7 +777,7 @@ def member_timeout(member, cfg=None):
     cfg = cfg if cfg is not None else CONFIG
     out = {"silent": float(cfg.get("silent_timeout") or 45),
            "plain_first": float(cfg.get("plain_first_timeout") or 90),
-           "request": float(cfg.get("request_timeout") or 180)}
+           "request": float(cfg.get("request_timeout") or 360)}
     raw = (cfg.get("timeout_by_member") or {}).get(member)
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         # 只写一个数：当成"首字耐心"，流式和非流式都按它来（最常用的用法）
@@ -816,7 +816,7 @@ def upstream(member, body, stream, budget=None, cfg=None):
     mt = member_timeout(member, cfg)
     wait = mt["silent"] if stream else mt["plain_first"]
     if budget:
-        # 整组只剩 20 秒了，就别让这一个成员独占 180 秒
+        # 整组只剩 20 秒了，就别让这一个成员独占整个请求超时
         wait = max(2, min(wait, budget))
     return urllib.request.urlopen(req, timeout=wait)
 

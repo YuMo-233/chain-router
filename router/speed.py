@@ -37,10 +37,11 @@ from . import members        # 近期没攒够样本时回落到成员快照
 def speed_max_tokens(cfg):
     """测速请求最多让它吐多少 token。小是刻意的：测速不该比正经请求还贵。"""
     try:
-        n = int((cfg or {}).get("speed_max_tokens") or 32)
+        n = int((cfg or {}).get("speed_max_tokens") or 512)
     except Exception:
-        n = 32
-    n = max(8, min(n, 512))
+        n = 512
+    # 下限 64：再小就只够吐几个字，样本太少、抖动大，量出来的速度没意义
+    n = max(64, min(n, 512))
     # 思考型模型可能把这一点额度全烧在思考上。开了"思考余量"就抬高到
     # 至少 128，给它留出正文空间——成本还是零头，但量出来的更接近全貌。
     if (cfg or {}).get("speed_think_headroom"):

@@ -85,17 +85,17 @@ check("展开后带 open 属性", f.advOpenAttr() === " open", JSON.stringify(f.
 S.advOpen = false;
 check("再收回去", f.advOpenAttr() === "");
 
-console.log("---- 降权状态不再闪回「未测试」 ----");
+console.log("---- 排队尾状态不再闪回「未测试」 ----");
 let tag = f.healthTag({ left: 0, avoid: false, demote: 55, fails: 0, ok_at: 0, last: "刚抖了一下" });
-check("避让结束后接黄灯降权", tag.indexOf("降权 55 秒") >= 0 && tag.indexOf("tag warn") >= 0, tag);
+check("抖动后接黄灯排队尾", tag.indexOf("排队尾 55 秒") >= 0 && tag.indexOf("tag warn") >= 0, tag);
 check("不再掉回未测试", tag.indexOf("未测试") < 0, tag);
-check("倒计时带降权字样", tag.indexOf('data-coolword="降权"') >= 0, tag);
+check("倒计时带排队尾字样", tag.indexOf('data-coolword="排队尾"') >= 0, tag);
 tag = f.healthTag({ left: 3, avoid: true, demote: 58, fails: 0, ok_at: 0, last: "刚抖了一下" });
-check("避让期内仍显示避让", tag.indexOf("避让 3 秒") >= 0, tag);
+check("暂让期内仍显示暂让", tag.indexOf("暂让 3 秒") >= 0, tag);
 tag = f.healthTag({ left: 0, avoid: false, demote: 0, fails: 0, ok_at: 0, last: "" });
 check("真没测过才显示未测试", tag.indexOf("未测试") >= 0, tag);
 tag = f.healthTag({ left: 0, avoid: false, demote: 0, fails: 0, ok_at: Date.now()/1000, last: "正常" });
-check("降权结束后成功过的显示可用", tag.indexOf("可用") >= 0 && tag.indexOf("降权") < 0, tag);
+check("排队尾结束后成功过的显示可用", tag.indexOf("可用") >= 0 && tag.indexOf("排队尾") < 0, tag);
 
 console.log("---- 接线（静态）：状态真的接到那个 details 上了吗 ----");
 check("面板有 id=advbox 且把状态写回", /id="advbox"'\+advOpenAttr\(\)/.test(body));

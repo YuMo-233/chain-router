@@ -44,7 +44,10 @@ import router.health as H    # noqa: E402
 S.CONCUR_PATH = os.path.join(tmp, "concurrency.json")
 H.CONCUR_PATH = S.CONCUR_PATH
 
-CFG = {"chains": {"g": ["fake/m1", "fake/m2"]}, "concurrency_by_member": {}}
+# fail_threshold=1：这份测试盯的是「撞车学并发」这条线，一次报忙就该按真失败冷却，
+# 出厂默认（2 次）会让这里的断言变成"还没到阈值"
+CFG = {"chains": {"g": ["fake/m1", "fake/m2"]}, "concurrency_by_member": {},
+       "fail_threshold": 1}
 H.CONFIG = CFG            # health 内部很多函数读 CONFIG
 
 

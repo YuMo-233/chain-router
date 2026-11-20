@@ -196,7 +196,9 @@ select.inp{appearance:none;background-image:url("data:image/svg+xml;utf8,<svg xm
   font-size:11px;display:flex;align-items:center;justify-content:center;flex:none}
 .mem .name{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;flex:1;min-width:180px;word-break:break-all}
 .mem .why{font-size:11.5px;color:var(--dim2);max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 删除按钮单独隔开：紧贴一排小按钮时手滑命中率高 */
 .mem .ops{display:flex;gap:1px;opacity:.8;transition:.12s;flex-wrap:wrap;justify-content:flex-end}
+.mem .ops .op.danger-gap{margin-left:7px}
 .mem:hover .ops{opacity:1}
 /* 拖动排序：只有小把手能起拖。整行都能拖的话，手机上上下滑页面会误触成拖动 */
 .mem .grip{width:18px;height:22px;flex:none;display:flex;align-items:center;justify-content:center;
@@ -472,7 +474,16 @@ function dur(s){
 }
 function toast(msg, kind, action, ms, full){
   var box=$("#toasts");
-  while(box.children.length>=3) box.firstChild.remove();
+  // 带撤销按钮的吐司不许被后来者挤掉——那是你反悔的唯一入口。
+  // 只挤掉没撤销按钮的那条；全都是撤销吐司时宁可多留一条也不删
+  while(box.children.length>=3){
+    var victim=null;
+    for(var ci=0;ci<box.children.length;ci++){
+      if(!box.children[ci].dataset.undo){ victim=box.children[ci]; break; }
+    }
+    if(!victim) break;
+    victim.remove();
+  }
   // 报错都记下来：吐司几秒就没了，之后还能从顶栏「上次错误」翻出全文复制
   if(kind==="bad"){
     S.lastErr={text:String(msg), full:String(full||msg), at:Date.now()};
@@ -493,11 +504,12 @@ function toast(msg, kind, action, ms, full){
     btn.className="tact"; btn.textContent=action.label;
     btn.onclick=function(){ action.fn(); el.remove(); };
     el.appendChild(btn);
+    el.dataset.undo="1";
   }
   box.appendChild(el);
   setTimeout(function(){ el.style.transition="opacity .25s"; el.style.opacity="0";
     setTimeout(function(){ el.remove(); },260); },
-    ms || (kind==="bad" ? 8000 : (action ? 8000 : 3600)));
+    ms || (kind==="bad" ? 8000 : (action ? 15000 : 3600)));
 }
 
 /* 报错详情弹窗：全文展示 + 一键复制，方便把错误原样贴给别的 AI 帮忙诊断 */
@@ -692,9 +704,37 @@ var TITLES={overview:["概览","各组的健康状态和最近调用"],chains:["
   settings:["运行参数","超时、并发、隐私开关"],data:["数据与备份","配置文件、回退、导出"],
   rawlog:["运行日志","终端窗口里滚出来的那些字，重启清空"]};
 
+// 临时输入框（没托管到 S.cfg 的那几个：加成员搜索、单独冷却秒数、
+// 并发上限、耐心值）：整页重绘前先记下值，重绘后填回去。
+// 以前它们一被 5 秒刷新整页重建就清空，打着字突然没了
+function grabTempInputs(){
+  var out={};
+  [].forEach.call(document.querySelectorAll("#view [data-minput]"),function(el){
+    if(el.value) out["minput|"+el.dataset.minput]=el.value;
+  });
+  ["cdsec","ccnum","tmnum"].forEach(function(id){
+    var el=document.getElementById(id);
+    if(el && el.value) out["id|"+id]=el.value;
+  });
+  return out;
+}
+function putTempInputs(st){
+  var refill=[];
+  [].forEach.call(document.querySelectorAll("#view [data-minput]"),function(el){
+    var v=st["minput|"+el.dataset.minput];
+    if(v){ el.value=v; refill.push(el.dataset.minput); }
+  });
+  ["cdsec","ccnum","tmnum"].forEach(function(id){
+    var el=document.getElementById(id), v=st["id|"+id];
+    if(el && v) el.value=v;
+  });
+  // 搜索框有字就把隐藏的下拉列表也照这个字填好，点开直接是过滤后的结果
+  refill.forEach(function(g){ try{ mdropRefresh(g,false); }catch(_){} });
+}
 function render(){
   if(!S.cfg) return;
   var y=window.scrollY;
+  var keepTemp=grabTempInputs();
   var t=TITLES[S.tab]||TITLES.overview;
   $("#ttl").textContent=t[0];
   $("#sub").textContent=t[1];
@@ -732,6 +772,7 @@ function render(){
   }
   else html+=viewData();
   $("#view").innerHTML=html;
+  putTempInputs(keepTemp);
   syncTestButtons();
   window.scrollTo(0,y);
 }
@@ -968,8 +1009,8 @@ function healthTag(m){
   if(m.left>0 && m.avoid){
     // 避让结束≠满血复活：抖动避让几秒一过，往往紧接着还有一段降权（排到队尾）。
     // 提示不能写"照常参与"，否则人会以为第 6 秒就跟没出过事一样。
-    return '<span class="tag warn" data-coolleft="'+m.left+'" data-coolword="避让" title="'+
-           esc(m.last||"")+'；只是暂时让开，不是故障，'+m.left+' 秒后能再用，但可能先排到队尾">避让 '+m.left+' 秒</span>';
+    return '<span class="tag warn" data-coolleft="'+m.left+'" data-coolword="暂让" title="'+
+           esc(m.last||"")+'；只是暂时让开，不是故障，'+m.left+' 秒后能再用，但可能先排到队尾">暂让 '+m.left+' 秒</span>';
   }
   if(m.left>0){
     var thaw=new Date(Date.now()+m.left*1000);
@@ -988,10 +1029,10 @@ function healthTag(m){
   if(m.demote>0){
     var tip=(m.last||"上游没给原因")+"；不记故障，排到队尾 "+m.demote+" 秒，照样能用";
     if(m.ok_at) tip="上次成功："+ago(m.ok_at)+"；"+tip;
-    return '<span class="tag warn" data-coolleft="'+m.demote+'" data-coolword="降权" title="'+
-           esc(tip)+'">降权 '+m.demote+' 秒</span>';
+    return '<span class="tag warn" data-coolleft="'+m.demote+'" data-coolword="排队尾" title="'+
+           esc(tip)+'">排队尾 '+m.demote+' 秒</span>';
   }
-  if(m.fails>0) return '<span class="tag warn" title="'+esc(m.last||"")+'">待探测</span>';
+  if(m.fails>0) return '<span class="tag warn" title="'+esc(m.last||"")+'">刚才失败·观察中</span>';
   // 一次都没跑过就标"正常"，等于骗人：用户会以为已经验证过了。
   if(!m.ok_at) return '<span class="tag plain" title="还没真正请求过这个模型">未测试</span>';
   // 走到这儿：没在冷却、没被降权、也没失败过，才是真·可用
@@ -1011,8 +1052,17 @@ function viewOverview(){
   '</div>';
 
   if(!st.groups.length){
-    h+='<div class="card"><div class="empty">还没有路由组。去「路由组」新建一个，或者先看看下面三步。<br><br>'+
-       '<button class="btn primary" data-act="tab" data-tab="chains">新建路由组</button></div></div>';
+    h+='<div class="card"><div class="empty">还没有路由组。跟着下面三步走，一分钟就能用起来：<br><br>'+
+       '<div style="text-align:left;max-width:560px;margin:0 auto">'+
+       '<b>① 添加供应商</b>　去「供应商」页，填上游的地址和密钥（就是给你提供模型的那家）。'+
+       '点「拉取模型」能直接把它家的模型列表抓回来。<br><br>'+
+       '<b>② 建路由组</b>　去「路由组」页新建一个组，把刚加的模型拖进去。'+
+       '排在越前面的越先用，挂了自动换下一个。<br><br>'+
+       '<b>③ 复制地址到客户端</b>　客户端里接口地址填本页顶部那个 <code>/v1</code> 地址，'+
+       '模型名填路由组的名字（名字随便起，客户端写哪个就用哪个组）。'+
+       '接口口令留空就不用填。<br><br></div>'+
+       '<button class="btn primary" data-act="tab" data-tab="providers">先去添加供应商</button>'+
+       '　<button class="btn" data-act="tab" data-tab="chains">直接建路由组</button></div></div>';
   }
 
   // 临时置顶：不写进配置，也不改顺序，只是"接下来这段时间先试它"。
@@ -1148,13 +1198,13 @@ function viewChains(){
         spdHtml(m)+
         '<span class="ops">'+
           '<button class="btn op" title="单独测这一个：发一个最小请求看通不通（停用的也能测，冷却中的也能测；测通了冷却直接解除）" data-act="test-one" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测试 '+esc(m)+'">测试</button>'+
-          '<button class="btn op" '+(isOff?'disabled data-offdis="1" title="已停用的成员不参与请求，测了也不会被试到。先点「启用」再测"':'title="测速：发一个只要 '+esc(String(c.speed_max_tokens||32))+
+          '<button class="btn op" '+(isOff?'disabled data-offdis="1" title="已停用的成员不参与请求，测了也不会被试到。先点「启用」再测"':'title="测速：发一个只要 '+esc(String(c.speed_max_tokens||512))+
             ' token 的小请求，量「整轮耗时 ÷ 输出 token」。等首字的时间也算在里面，所以这是你实际感受到的快慢"')+' data-act="speed" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测速 '+esc(m)+'">测速</button>'+
           '<button class="btn op pbtn'+(pn?" pinon":"")+'" '+(isOff?'disabled title="这个成员已停用，置顶也不会被试到。先点「启用」再置顶"':('title="'+(pn?"取消置顶：恢复配置里原来的顺序":"临时置顶：接下来的一段时间，新请求都会先试它，到点自动恢复。只影响请求顺序，不改配置")+'"'))+' data-act="pin" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(pn?"取消置顶 ":"临时置顶 ")+esc(m)+'">'+(pn?"取消置顶":"置顶")+'</button>'+
           '<button class="btn op" title="'+(isOff?"重新启用：保存后它会重新参与这个组":"停用：留在组里但不参与请求，保存后生效。想删干净请点右边的「删除」")+'" data-act="toggle-off" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(isOff?"启用 ":"停用 ")+esc(m)+'">'+(isOff?"启用":"停用")+'</button>'+
           '<button class="btn op" title="上移：排得更靠前，请求失败时会更先试到它" data-act="move" data-group="'+esc(g)+'" data-i="'+i+'" data-d="-1" aria-label="上移 '+esc(m)+'"'+(i===0?" disabled":"")+'>上移</button>'+
           '<button class="btn op" title="下移：往后挪，前面的成员都挂了才会轮到它" data-act="move" data-group="'+esc(g)+'" data-i="'+i+'" data-d="1" aria-label="下移 '+esc(m)+'"'+(i===c.chains[g].length-1?" disabled":"")+'>下移</button>'+
-          '<button class="btn op" title="从这个组里删除 '+esc(m)+'（不会动供应商本身，别的组还在用它就没影响）" data-act="del-member" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="从组里删除 '+esc(m)+'">删除</button>'+
+          '<button class="btn op danger-gap" title="从这个组里删除 '+esc(m)+'（不会动供应商本身，别的组还在用它就没影响）" data-act="del-member" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="从组里删除 '+esc(m)+'">删除</button>'+
         '</span></div>';
     }).join("");
     var lastP=S.lastProv[g]||"";
@@ -1285,13 +1335,10 @@ function viewSettings(){
       '</div></div>';
   }
   var h='<div class="card"><div class="card-h"><b>超时与并发</b><span class="grow"></span>'+
-    '<span class="dim2" style="font-size:11.5px">单位：秒</span></div><div class="card-b">'+
+    '<span class="dim2" style="font-size:11.5px">平时不用动</span></div><div class="card-b">'+
     row("同时进行的请求数","超过这个数的请求会排队，不会当场拒绝","max_concurrency","个")+
     row("排队最多等","排太久还没轮到就返回 503，避免客户端一直卡着","queue_timeout","秒")+
-    row("流式首字超时","流式回答多久没吐出第一个字，就判定这个模型死了、换下一个","silent_timeout","秒")+
-    row("非流式首字超时","一次性回答（stream=false）多久没回音就换人","plain_first_timeout","秒")+
-    row("单次读取超时","一个成员最长读多久","request_timeout","秒")+
-    row("整组总时限","一组试下来最多花多久，超了就不试了。填 0 = <b>不限</b>（慢模型排在后面时不会被前面的人吃光时间），兜底交给「高级 → 保险丝」","chain_timeout","秒")+
+    row("流式首字超时","流式回答多久没吐出第一个字，就判定这个模型没响应、换下一个","silent_timeout","秒")+
   '</div></div>';
 
   h+='<div class="card"><div class="card-h"><b>服务</b></div><div class="card-b">'+
@@ -1326,10 +1373,6 @@ function viewSettings(){
       '<b>兼容</b>：思考包成 &lt;think&gt;…&lt;/think&gt; 混进正文——给只认正文的客户端。'+
       '带工具的请求（agent 类）始终会回传历史思考，工具循环不受影响。'+
       '高级项（思考字段名 / 历史思考回传）改 config.json 可调，平时不用动。</div></div>'+
-    '<div class="swrow"><div class="txt"><b>分离内嵌思考标签</b><span>有些渠道把思考用 &lt;think&gt; 标签直接混在正文里，打开后剥出来转成标准的 reasoning 字段，正文保持干净（改完要保存）</span></div>'+
-      '<label class="sw"><input type="checkbox" '+P("split_embedded_think")+'" '+((c.split_embedded_think!==false)?"checked":"")+'><i></i></label></div>'+
-    '<div class="swrow"><div class="txt"><b>残片自动唤醒</b><span>模型想调工具、标记没发干净就收场（正文里冒出 &lt;｜｜DSML｜｜…），自动再要一次「接着说」。只在整轮什么都没产出时触发（改完要保存）</span></div>'+
-      '<label class="sw"><input type="checkbox" '+P("dsml_wakeup")+'" '+((c.dsml_wakeup!==false)?"checked":"")+'><i></i></label></div>'+
   '</div></div>';
 
   var cd=c.cooldown||{};
@@ -1347,49 +1390,17 @@ function viewSettings(){
   var ovs=c.cooldown_by_member||{};
   var allm=[];
   Object.keys(c.chains).forEach(function(g){ c.chains[g].forEach(function(m){ if(allm.indexOf(m)<0) allm.push(m); }); });
-  h+='<div class="card"><div class="card-h"><b>冷却与恢复</b>'+
-      '<span class="grow"></span><span class="dim2" style="font-size:11.5px">模型失败后的“冻结”时长</span></div>'+
+  h+='<div class="card"><div class="card-h"><b>失败了怎么办</b>'+
+      '<span class="grow"></span><span class="dim2" style="font-size:11.5px">模型失败后先歇一会儿再试它</span></div>'+
     '<div class="card-b">'+
-      row("连续失败几次才冷却","1 = 失败一次就冷却（默认）；2 = 连续挂两次才冷却，第一次只是记一笔","fail_threshold","次")+
-      row("全挂后回头几轮","一圈都没人应答时，先歇一会儿再从第一个重试（0 ~ 10）。0 = 不回头（试完就报错）；1 = 回头一轮（推荐）。轮数再多也受整组总时限/保险丝管着，不会无限拖","retry_rounds","轮")+
-      row("回头前最多等","只等「几秒就解冻」的成员——等太久不如让客户端自己退避（0 ~ 180 秒）。这个值同时也是 soonest 模式的上限；真到点时还会被整组总时限/保险丝截断","retry_wait","秒")+
+      row("连续失败几次才冷却","2 = 连着挂两次才歇（默认，抖一下不至于少一个能用的人）；1 = 挂一次就歇","fail_threshold","次")+
       '<div class="field"><label>成功一次之后</label><div class="seg">'+
-        '<button data-act="seg" '+P("heal_on_success")+' data-val="step" class="'+(c.heal_on_success!=="reset"?"on":"")+'">降一级（推荐）</button>'+
-        '<button data-act="seg" '+P("heal_on_success")+' data-val="reset" class="'+(c.heal_on_success==="reset"?"on":"")+'">成功即清零</button>'+
-      '</div><div class="hint">降一级：失败两次的模型成功一次会变成“失败一次”，再成功一次才恢复满血。'+
-        '这样能避免时好时坏的线路在“最短冷却 ↔ 满血”之间来回抖。成功即清零更宽松，适合偶发抖动的线路。</div></div>'+
-      '<div style="margin-top:14px;padding-top:4px;border-top:1px solid var(--line2)">'+
-        '<div class="hint" style="margin:10px 0 2px">按失败类型分别设置。起始＝第一次冷却多久，之后每多失败一次乘一次倍数，封顶是不管多少次都不超过这个值。</div>'+
-        cdRow("quota","额度用完 / 429","上游说你没额度了")+
-        cdRow("auth","密钥不对 / 401、403","换 key 之前怎么试都没用")+
-        cdRow("transient","网络 / 5xx","连不上、超时、上游 500")+
-        cdRow("missing","模型没了 / 404","下架了、拼错了、地址多写一层")+
-        cdRow("request","请求被拒 / 400","上游不收这个请求，比如参数它不认")+
-        cdRow("other","其它","返回看不懂的东西、说不清的错误")+
-      '</div>'+
-      '<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)">'+
-        '<label style="display:block;font-size:12.5px;font-weight:600;margin-bottom:6px">单独给某个模型设冷却</label>'+
-        '<div class="hint" style="margin-bottom:8px">想给某个模型单独定冷却就加一条，可以比上面的通用设置<b>长</b>（贵的那家挂一次就停半小时），'+
-          '也可以比它<b>短</b>（便宜又稳的那家，挂完 10 秒就让它再试，不用跟着一起等）。'+
-          '填秒数是固定值，不再按失败次数往上翻；这一条会盖掉上面的类型设置。</div>'+
-        (allm.length?
-        '<div class="flexrow" style="flex-wrap:wrap">'+
-          '<select class="inp cdsel" id="cdsel">'+
-            allm.map(function(m){ return '<option value="'+esc(m)+'">'+esc(m)+'</option>'; }).join("")+
-          '</select>'+
-          '<div class="numwrap cdsecwrap"><input class="inp" id="cdsec" type="number" min="1" placeholder="例如 10 或 600">'+
-            '<span class="unit">秒</span></div>'+
-          '<button class="btn" data-act="add-cd">添加</button>'+
-        '</div>':'<div class="hint">还没有可选的模型（先建路由组并加成员）。')+
-        (Object.keys(ovs).length?'<div style="margin-top:10px">'+Object.keys(ovs).map(function(m){
-          var v=ovs[m];
-          // 标清「固定」：这条不跟着失败次数翻倍，填多少就是多少（填 10 也不会涨）
-          var txt = (typeof v==="object") ? ("起始 "+v.base+" 秒"+(v.max?" / 封顶 "+v.max+" 秒":"")+(v.mult?" / ×"+v.mult:""))
-                                          : ("固定 "+v+" 秒");
-          return '<span class="chip" style="cursor:default">'+esc(m)+' → '+txt+
-            '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-cd" data-member="'+esc(m)+'" title="删掉这条单独设置，这个模型改回按错误类型的通用冷却">删除</button></span>';
-        }).join("")+'</div>':'')+
-      '</div>'+
+        '<button data-act="seg" '+P("heal_on_success")+' data-val="reset" class="'+(c.heal_on_success!=="step"?"on":"")+'">直接恢复（推荐）</button>'+
+        '<button data-act="seg" '+P("heal_on_success")+' data-val="step" class="'+(c.heal_on_success==="step"?"on":"")+'">一级一级恢复</button>'+
+      '</div><div class="hint">直接恢复：成功一次就清零，从头算。'+
+        '一级一级恢复：失败两次的模型成功一次只是变成“失败一次”，再成功一次才算好。'+
+        '时好时坏的线路用这个，省得它在「刚解冻 ↔ 又冻上」之间来回抖。</div></div>'+
+      '<div class="hint" style="margin-top:12px">各种失败分别歇多久、给某个模型单独定冷却时长——都在下面「高级」里，默认值够用。</div>'+
     '</div></div>';
 
   var ccs=c.concurrency_by_member||{};
@@ -1429,7 +1440,7 @@ function viewSettings(){
       '<span class="dim2" style="font-size:11.5px">量「整轮耗时 ÷ 输出 token」</span></div>'+
     '<div class="card-b">'+
       row("测速请求最多输出","测速就是发一个极小的请求让它数 20 个数。越小越省额度；"+
-          "太小（比如 8）样本太少、抖动大，量出来不准", "speed_max_tokens","token")+
+          "太小样本少、抖动大，量出来不准，所以最少给 64", "speed_max_tokens","token")+
       '<div class="swrow"><div class="txt"><b>给思考模型留余量</b>'+
         '<span>o1 / R1 这类模型会先思考再出正文。注意：思考 token 不受 max_tokens 约束，'+
         '模型想多久就想多久，提示词也拦不住——所以测速成本对思考型模型封不住顶，'+
@@ -1477,17 +1488,59 @@ function viewSettings(){
   // 用户刚展开、读着读着就自己收回去了（原生 details 的 open 只活在这一份 DOM 上）。
   h+='<div class="card"><div class="card-h"><b>高级</b><span class="grow"></span>'+
       '<span class="dim2" style="font-size:11.5px">低频、偏技术，不确定就别动</span></div>'+
-    '<div class="card-b"><details id="advbox"'+advOpenAttr()+'><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">展开这几项</summary>'+
+    '<div class="card-b"><details id="advbox"'+advOpenAttr()+'><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">展开看（12 项）</summary>'+
       '<div style="margin-top:14px">'+
-        '<div class="field"><label>全挂后等多久再回头</label><div class="seg">'+
-          '<button data-act="seg" '+P("retry_wait_mode")+' data-val="short" class="'+(c.retry_wait_mode!=="soonest"?"on":"")+'">只等几秒的（推荐）</button>'+
-          '<button data-act="seg" '+P("retry_wait_mode")+' data-val="soonest" class="'+(c.retry_wait_mode==="soonest"?"on":"")+'">等到最近解冻</button>'+
-        '</div><div class="hint">只等几秒的：解冻时间超过上面的「回头前最多等」就直接报错，让客户端自己退避。'+
-          '等到最近解冻：哪怕要等十几秒也等，上限还是「回头前最多等」。</div></div>'+
-        row("抖动后降权多久","抖一下不记故障，只是这段时间它排在队尾。0 = 关掉降权（退回「一次失败就记一笔」）","demote_seconds","秒")+
-        row("抖动时原地重试次数","抖一下（限流 / 超时 / 5xx / 连不上）时，同一个模型先原地重试几次再换下一个。0 = 关掉（一抖就换人）。适合「额度多但不稳」的上方模型，少浪费它的额度、也少把提示缓存炸掉","inline_retry","次")+
+        row("单次读取超时","一个成员最长读多久。慢模型排前面时可以给大点","request_timeout","秒")+
+        row("整组总时限","一组试下来最多花多久，超了就不试了。填 0 = <b>不限</b>（慢模型排在后面时不会被前面的人吃光时间），兜底交给下面的「保险丝」","chain_timeout","秒")+
+        row("非流式首字超时","一次性回答（stream=false）多久没回音就换人","plain_first_timeout","秒")+
+        '<div class="swrow"><div class="txt"><b>分离内嵌思考标签</b><span>有的上游把思考直接混在正文里，打开后剥出来放进标准的思考字段，正文保持干净（改完要保存）</span></div>'+
+          '<label class="sw"><input type="checkbox" '+P("split_embedded_think")+'" '+((c.split_embedded_think!==false)?"checked":"")+'><i></i></label></div>'+
+        '<div class="swrow"><div class="txt"><b>残片自动唤醒</b><span>模型想把一半的话说成内部指令、标记没发完就收场，导致整轮什么都没产出。打开后会自动再要一次「接着说」（改完要保存）</span></div>'+
+          '<label class="sw"><input type="checkbox" '+P("dsml_wakeup")+'" '+((c.dsml_wakeup!==false)?"checked":"")+'><i></i></label></div>'+
+        row("全挂后重试几轮","一圈都没人应答时，先歇一会儿再从第一个重新试（0 ~ 10）。0 = 不重试（试完就报错）","retry_rounds","轮")+
+        row("重试前最多等","只等「几秒就解冻」的成员——等太久不如让客户端自己退避（0 ~ 180 秒）。真到点时还会被整组总时限/保险丝截断","retry_wait","秒")+
+        '<div class="field"><label>重试时等哪种</label><div class="seg">'+
+          '<button data-act="seg" '+P("retry_wait_mode")+' data-val="short" class="'+(c.retry_wait_mode!=="soonest"?"on":"")+'">只等几秒就解冻的（推荐）</button>'+
+          '<button data-act="seg" '+P("retry_wait_mode")+' data-val="soonest" class="'+(c.retry_wait_mode==="soonest"?"on":"")+'">等到最近那个解冻</button>'+
+        '</div><div class="hint">只等几秒的：解冻时间超过上面的「重试前最多等」就直接报错，让客户端自己退避。'+
+          '等到最近解冻：哪怕要等十几秒也等，上限还是「重试前最多等」。</div></div>'+
+        row("抖动后排队尾多久","抖一下不算故障，只是这段时间它排在队尾、最后才轮到。0 = 关掉（抖一下就按失败记一笔）","demote_seconds","秒")+
+        row("抖动时原地重试次数","抖一下（限流 / 超时 / 5xx / 连不上）时，同一个模型先原地重试几次再换下一个。0 = 关掉（一抖就换人）。适合「额度多但不稳」的上游模型，少浪费它的额度、也少把提示缓存炸掉","inline_retry","次")+
         row("原地重试间隔","每次原地重试前先歇几秒。0 = 不等待、立刻连打（上游可能更反感这个刚被限流的模型）","inline_retry_wait","秒")+
-        row("保险丝","整组总时限填 0（不限）时才生效：只为防一个卡死的连接永远占着并发槽。到点停止回退，不记任何成员失败","chain_fuse","秒")+
+        row("保险丝","整组总时限填 0（不限）时才生效：只为防一个卡死的连接永远占着并发槽。到点停止重试，不记任何成员失败","chain_fuse","秒")+
+        // 失败冷却：按类型三格 × 6 类，一屏塞不下，再折一层
+        '<details style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">各种失败分别歇多久</summary>'+
+          '<div class="hint" style="margin:10px 0 2px">按失败类型分别设置。起始＝第一次冷却多久，之后每多失败一次乘一次倍数，封顶是不管多少次都不超过这个值。</div>'+
+          '<div style="margin:0 0 8px"><button class="btn sm op" data-act="reset-cooldown" title="把上面 6 类×3 格全部填回出厂推荐值（不影响「单独给某个模型设冷却」那几条）">全部恢复默认</button></div>'+
+          cdRow("quota","额度用完 / 429","上游说你没额度了")+
+          cdRow("auth","密钥不对 / 401、403","换 key 之前怎么试都没用")+
+          cdRow("transient","网络 / 5xx","连不上、超时、上游 500")+
+          cdRow("missing","模型没了 / 404","下架了、拼错了、地址多写一层")+
+          cdRow("request","请求被拒 / 400","上游不收这个请求，比如参数它不认")+
+          cdRow("other","其它","返回看不懂的东西、说不清的错误")+
+        '</details>'+
+        '<details style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">单独给某个模型设冷却</summary>'+
+          '<div class="hint" style="margin:10px 0 8px">想给某个模型单独定冷却就加一条，可以比上面的通用设置<b>长</b>（贵的那家挂一次就停半小时），'+
+            '也可以比它<b>短</b>（便宜又稳的那家，挂完 10 秒就让它再试，不用跟着一起等）。'+
+            '填秒数是固定值，不再按失败次数往上翻；这一条会盖掉上面的类型设置。</div>'+
+          (allm.length?
+          '<div class="flexrow" style="flex-wrap:wrap">'+
+            '<select class="inp cdsel" id="cdsel">'+
+              allm.map(function(m){ return '<option value="'+esc(m)+'">'+esc(m)+'</option>'; }).join("")+
+            '</select>'+
+            '<div class="numwrap cdsecwrap"><input class="inp" id="cdsec" type="number" min="1" placeholder="例如 10 或 600">'+
+              '<span class="unit">秒</span></div>'+
+            '<button class="btn" data-act="add-cd">添加</button>'+
+          '</div>':'<div class="hint">还没有可选的模型（先建路由组并加成员）。')+
+          (Object.keys(ovs).length?'<div style="margin-top:10px">'+Object.keys(ovs).map(function(m){
+            var v=ovs[m];
+            // 标清「固定」：这条不跟着失败次数翻倍，填多少就是多少（填 10 也不会涨）
+            var txt = (typeof v==="object") ? ("起始 "+v.base+" 秒"+(v.max?" / 封顶 "+v.max+" 秒":"")+(v.mult?" / ×"+v.mult:""))
+                                            : ("固定 "+v+" 秒");
+            return '<span class="chip" style="cursor:default">'+esc(m)+' → '+txt+
+              '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-cd" data-member="'+esc(m)+'" title="删掉这条单独设置，这个模型改回按错误类型的通用冷却">删除</button></span>';
+          }).join("")+'</div>':'')+
+        '</details>'+
       '</div></details></div></div>';
 
   h+='<div class="card"><div class="card-h"><b>隐私</b></div><div class="card-b">'+
@@ -2083,15 +2136,15 @@ function localCheck(){
     e.push({msg:"「连续失败几次才冷却」要在 1 ~ 10 之间",tab:"settings",path:["fail_threshold"]});
   var smt=Number(c.speed_max_tokens);
   if(!(smt>=8&&smt<=512))
-    e.push({msg:"「测速请求最多输出」要在 8 ~ 512 token 之间",tab:"settings",path:["speed_max_tokens"]});
+    e.push({msg:"「测速请求最多输出」要在 64 ~ 512 token 之间",tab:"settings",path:["speed_max_tokens"]});
   // 这两个上限跟 health.RETRY_ROUNDS_MAX / RETRY_WAIT_MAX 一一对应，
   // 改一边必须改另一边（测试_回头上限.py 会盯着）
   var rr=Number(c.retry_rounds);
   if(!(rr>=0&&rr<=10))
-    e.push({msg:"「全挂后回头几轮」要在 0 ~ 10 之间",tab:"settings",path:["retry_rounds"]});
+    e.push({msg:"「全挂后重试几轮」要在 0 ~ 10 之间",tab:"settings",path:["retry_rounds"]});
   var rw=Number(c.retry_wait);
   if(!(rw>=0&&rw<=180))
-    e.push({msg:"「回头前最多等」要在 0 ~ 180 秒之间",tab:"settings",path:["retry_wait"]});
+    e.push({msg:"「重试前最多等」要在 0 ~ 180 秒之间",tab:"settings",path:["retry_wait"]});
   var ir=Number(c.inline_retry);
   if(!(ir>=0&&ir<=5))
     e.push({msg:"「抖动时原地重试次数」要在 0 ~ 5 之间",tab:"settings",path:["inline_retry"]});
@@ -2675,10 +2728,12 @@ document.addEventListener("click", async function(ev){
   }
   if(act==="clear-key"){
     var n=b.dataset.name;
+    if(!await confirmBox("清除「"+n+"」的密钥？","保存后这个供应商就没密钥了，请求会被上游拒。重新输入密钥、或在保存前点「放弃改动」都能取消。","清除",true)) return;
     c.providers[n].key_clear=true; c.providers[n].key="";
     touch(); render(); toast("保存后清除（重新输入密钥可取消）","warn"); return;
   }
   if(act==="clear-key2"){
+    if(!await confirmBox("清除接口口令？","保存后客户端不用口令也能调这个服务（局域网里谁都能用）。重新输入口令、或在保存前放弃改动都能取消。","清除",true)) return;
     c.listen_key_clear=true; c.listen_key="";
     touch(); render(); toast("保存后清除口令（重新输入可取消）","warn"); return;
   }
@@ -2689,6 +2744,17 @@ document.addEventListener("click", async function(ev){
   if(act==="reset"){
     c[b.dataset.key]=S.meta.defaults[b.dataset.key];
     touch(); render(); return;
+  }
+  if(act==="reset-cooldown"){
+    var cdd=S.meta.cooldown_defaults;
+    if(!cdd){ toast("这版服务端没带冷却出厂值，重启一下服务再来","bad"); return; }
+    // 只填回 6 类 × 3 格；「单独给某个模型设冷却」那几条原样留着
+    var nb={};
+    Object.keys(cdd).forEach(function(k){ nb[k]={base:cdd[k].base,max:cdd[k].max,mult:cdd[k].mult}; });
+    c.cooldown=nb;
+    touch(); render();
+    toast("冷却时长已全部填回推荐值 · 保存后生效","ok");
+    return;
   }
   if(act==="add-cd"){
     var sel=$("#cdsel"), secEl=$("#cdsec");
@@ -2806,11 +2872,15 @@ document.addEventListener("click", async function(ev){
   if(act==="del-member"){
     var g3=b.dataset.group, i3=+b.dataset.i;
     var item=c.chains[g3][i3]; if(item===undefined) return;
+    var emptied3=c.chains[g3].length===1;
+    if(!await confirmBox("从「"+g3+"」移出 "+item+"？",
+        emptied3?"这个组只剩它一个了，移出后组会变空。保存前随时可以撤销。":"移出后这个组不再把请求发给它（不动供应商本身，别的组还在用它就没影响）。保存前可撤销。",
+        "移出", emptied3))
+      return;
     c.chains[g3].splice(i3,1);
-    var emptied=!c.chains[g3].length;
     touch(); render();
-    toast(emptied?("已移出 "+item+"，组「"+g3+"」现在空了"):("已从「"+g3+"」移出 "+item),
-      emptied?"bad":"warn",
+    toast(emptied3?("已移出 "+item+"，组「"+g3+"」现在空了"):("已从「"+g3+"」移出 "+item),
+      emptied3?"bad":"warn",
       {label:"撤销", fn:function(){
         var arr2=S.cfg.chains[g3];
         if(!arr2 || arr2.indexOf(item)>=0) return;
@@ -2962,9 +3032,8 @@ document.addEventListener("click", async function(ev){
   }
   if(act==="del-alias"){
     var ak=b.dataset.name, av=c.aliases[ak];
+    if(!await confirmBox("删除别名「"+ak+"」？","它指向「"+esc(av)+"」。删掉后客户端里这个别名从此不再可用（组本身不受影响）。保存前可撤销。","删除",true)) return;
     delete c.aliases[ak]; touch(); render();
-    // 与删成员同等待遇：可撤销。误删别名想找回只能「放弃改动」，
-    // 那会把其它所有未保存修改一起丢掉
     toast("已删除别名「"+ak+"」","warn",{label:"撤销",fn:function(){
       if(S.cfg.aliases && S.cfg.aliases[ak]===undefined){
         S.cfg.aliases[ak]=av; touch(); render(); toast("已恢复");
@@ -3080,7 +3149,7 @@ Promise.all([loadState(), loadCfg()]).then(function(){
       }
       else x.removeAttribute("data-coolleft");
     });
-    if(!document.querySelector("[data-coolleft]") && (S.tab==="overview"||S.tab==="chains") && !busy)
+    if(!document.querySelector("[data-coolleft]") && (S.tab==="overview"||S.tab==="chains") && !busyNow())
       loadState().then(render);
   }, 1000);
   // 后台标签页的定时器被浏览器钳到分钟级：切回来时倒计时虚高、状态发旧。

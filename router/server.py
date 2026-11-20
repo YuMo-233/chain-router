@@ -667,10 +667,13 @@ class Handler(BaseHTTPRequestHandler):
         return [f for _, f in found]
 
     def get_config(self):
+        from .health import COOLDOWN_DEFAULT
         self.send_json(200, {
             "ok": True,
             "config": public_config(),
             "defaults": DEFAULTS,
+            # 冷却矩阵的出厂值：页面「恢复默认」要拿它把 18 个格子填回去
+            "cooldown_defaults": COOLDOWN_DEFAULT,
             "path": CONFIG_PATH,
             "has_backup": os.path.exists(CONFIG_PATH + ".bak"),
             "backups": self._backup_list()[:10],
@@ -2671,7 +2674,7 @@ def main():
     raw(" 超时    流式 %s 秒没出字算死 / 非流式 %s 秒没回算死 / 整组 %s 秒"
         % (CONFIG.get("silent_timeout", 45),
            CONFIG.get("plain_first_timeout", 90),
-           CONFIG.get("chain_timeout", 120)))
+           CONFIG.get("chain_timeout", 0)))
     raw(" 提示    改完 config.json 会自动生效，不用重启")
     raw("=" * 62)
 

@@ -25,12 +25,12 @@ from .core import *
 # 冷却（"冻结"）的默认曲线。页面「运行参数 → 冷却与恢复」能改，
 # 也可以在 config.json 里写 cooldown / cooldown_by_member 精细控制。
 COOLDOWN_DEFAULT = {
-    "quota":     {"base": 60,  "max": 3600, "mult": 2},   # 额度/429
-    "auth":      {"base": 300, "max": 3600, "mult": 2},   # 401/403
-    "transient": {"base": 15,  "max": 300,  "mult": 2},   # 网络、5xx
-    "missing":   {"base": 60,  "max": 3600, "mult": 2},   # 404：模型下架了或地址多写了一层
-    "request":   {"base": 10,  "max": 300,  "mult": 2},   # 400/422：请求本身上游不吃
-    "other":     {"base": 30,  "max": 600,  "mult": 2},
+    "quota":     {"base": 15,  "max": 180,  "mult": 2},   # 额度/429：免费池的限流窗口通常很短
+    "auth":      {"base": 300, "max": 360,  "mult": 2},   # 401/403：换 key 之前怎么试都没用
+    "transient": {"base": 15,  "max": 180,  "mult": 2},   # 网络、5xx
+    "missing":   {"base": 60,  "max": 360,  "mult": 2},   # 404：模型下架了或地址多写了一层
+    "request":   {"base": 10,  "max": 180,  "mult": 2},   # 400/422：请求本身上游不吃
+    "other":     {"base": 15,  "max": 180,  "mult": 2},
 }
 
 
@@ -84,11 +84,11 @@ def cooldown_wait(cfg, member, kind, fails):
 
 
 def fail_threshold(cfg):
-    """连续失败几次才真正冷却。1 = 失败一次就冷却（旧行为）。"""
+    """连续失败几次才真正冷却。2 = 抖一次不算故障，连着两次才冷却。"""
     try:
-        t = int((cfg or {}).get("fail_threshold") or 1)
+        t = int((cfg or {}).get("fail_threshold") or 2)
     except Exception:
-        t = 1
+        t = 2
     return max(1, min(t, 10))
 
 
@@ -163,8 +163,8 @@ def retry_policy(cfg):
     mode = ((cfg or {}).get("retry_wait_mode") or "short")
     if mode not in ("short", "soonest"):
         mode = "short"
-    return (int(_n("retry_rounds", 0, RETRY_ROUNDS_MAX, 1)),
-            _n("retry_wait", 0, RETRY_WAIT_MAX, 6), mode)
+    return (int(_n("retry_rounds", 0, RETRY_ROUNDS_MAX, 10)),
+            _n("retry_wait", 0, RETRY_WAIT_MAX, 90), mode)
 
 
 INLINE_RETRY_MAX = 5      # 抖动时同一成员原地重试的上限（再多就该换人了）
@@ -569,7 +569,7 @@ class Health(object):
                 # 记下"最后一次真跑通"的时间：页面据此区分「没测过」和「刚刚可用」，
                 # 否则刚启动、一次请求都没发过，也会全绿显示"正常"。
                 st["ok_at"] = now
-                if (cfg.get("heal_on_success") or "step") == "reset":
+                if (cfg.get("heal_on_success") or "reset") == "reset":
                     # 成功即清零：适合"偶发抖动"的线路，一次成功就完全恢复
                     st["fails"] = 0
                 elif st["fails"] > 0:
@@ -577,7 +577,7 @@ class Health(object):
                     # 最短冷却和满血之间来回抖，既不升级也不退役。
                     st["fails"] -= 1
                 if st["fails"] > 0:
-                    st["last"] = "刚成功一次，继续观察（再成功 %d 次恢复满血）" % st["fails"]
+                    st["last"] = "刚成功一次，继续观察（再成功 %d 次才算彻底恢复）" % st["fails"]
                 else:
                     st.update({"until": 0.0, "kind": "", "last": "正常", "cooling": False})
                 return

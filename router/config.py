@@ -53,9 +53,13 @@ DEMO_CONFIG = {
 
     "silent_timeout": 45,
     "plain_first_timeout": 90,
-    "request_timeout": 180,
-    "chain_timeout": 120,
+    "request_timeout": 360,
+    "chain_timeout": 0,
     "max_concurrency": 64,
+    "fail_threshold": 2,
+    "speed_max_tokens": 512,
+    "retry_rounds": 10,
+    "retry_wait": 90,
     "open_browser": True
 }
 
@@ -183,7 +187,7 @@ def reload_config(force=False):
 # 五个超时项的默认值（normalize 坏值兜底 + 文档口径统一）。DEMO_CONFIG 里
 # 不一定全有，所以单独列一份，别靠 .get 兜出 None 来。
 TIMEOUT_DEFAULTS = {"silent_timeout": 45, "plain_first_timeout": 90,
-                    "request_timeout": 180, "chain_timeout": 120,
+                    "request_timeout": 360, "chain_timeout": 0,
                     "queue_timeout": 30}
 
 
@@ -366,24 +370,24 @@ def normalize(cfg):
         try:
             cfg["fail_threshold"] = max(1, min(int(ft), 10))
         except Exception:
-            log("fail_threshold 要写 1~10 的整数，已按 1 处理")
-            cfg["fail_threshold"] = 1
+            log("fail_threshold 要写 1~10 的整数，已按 2 处理")
+            cfg["fail_threshold"] = 2
     smt = cfg.get("speed_max_tokens")
     if smt is not None:
         try:
-            cfg["speed_max_tokens"] = max(8, min(int(smt), 512))
+            cfg["speed_max_tokens"] = max(64, min(int(smt), 512))
         except Exception:
-            log("speed_max_tokens 要写 8~512 的整数，已按 32 处理")
-            cfg["speed_max_tokens"] = 32
+            log("speed_max_tokens 要写 64~512 的整数，已按 512 处理")
+            cfg["speed_max_tokens"] = 512
     hs = cfg.get("heal_on_success")
     if hs is not None and hs not in ("step", "reset"):
         log("heal_on_success 只能是 step（成功降一级）或 reset（成功即清零），"
-            "现在写的是 %r，已按 step 处理" % (hs,))
-        cfg["heal_on_success"] = "step"
+            "现在写的是 %r，已按 reset 处理" % (hs,))
+        cfg["heal_on_success"] = "reset"
     # 回头重扫 / 降权：手改 config.json 把数写歪了也不该拦住启动，clamp 到合法区间。
     # 上限直接用 health 里那一份，别在这儿再抄一遍数字——抄一次就多一个漂移点
-    for _k, _lo, _hi, _dflt in (("retry_rounds", 0, RETRY_ROUNDS_MAX, 1),
-                                ("retry_wait", 0, RETRY_WAIT_MAX, 6),
+    for _k, _lo, _hi, _dflt in (("retry_rounds", 0, RETRY_ROUNDS_MAX, 10),
+                                ("retry_wait", 0, RETRY_WAIT_MAX, 90),
                                 ("inline_retry", 0, INLINE_RETRY_MAX, 0),
                                 ("inline_retry_wait", 0, INLINE_RETRY_WAIT, 2),
                                 ("demote_seconds", 0, 600, 60)):
@@ -551,13 +555,14 @@ UI_KEYS = ("listen_port", "listen_key", "providers", "chains", "aliases",
 
 DEFAULTS = {
     "listen_port": 18800, "max_concurrency": 64, "queue_timeout": 30,
-    "fail_threshold": 1, "speed_max_tokens": 32,
+    # 连续失败 2 次才冷却：免费池抖动多，一次抖动就冻起来等于少一个可用成员
+    "fail_threshold": 2, "speed_max_tokens": 512,
     "silent_timeout": 45, "plain_first_timeout": 90,
-    "request_timeout": 180, "chain_timeout": 120,
+    "request_timeout": 360, "chain_timeout": 0,
     "session_affinity": True,
     "dsml_wakeup": True,
-    # 全挂后等几秒回头再扫一轮：0 轮 = 不回头（老行为）
-    "retry_rounds": 1, "retry_wait": 6, "retry_wait_mode": "short",
+    # 全挂后等一会儿再从头扫一轮：限流窗口动辄几分钟，多回头几轮比直接报错好
+    "retry_rounds": 10, "retry_wait": 90, "retry_wait_mode": "short",
     # 抖动降权：这段时间它排在队尾，不记故障；0 = 关掉降权
     "demote_seconds": 60,
     # 抖动时同一成员原地重试几次再换人：0 = 关掉（一抖就换人）
@@ -616,9 +621,9 @@ def public_config():
         "queue_timeout": CONFIG.get("queue_timeout") or 30,
         "silent_timeout": CONFIG.get("silent_timeout") or 45,
         "plain_first_timeout": CONFIG.get("plain_first_timeout") or 90,
-        "request_timeout": CONFIG.get("request_timeout") or 180,
+        "request_timeout": CONFIG.get("request_timeout") or 360,
         # 0 是合法值（整组不限），别用 or 120——那样 0 会被悄悄改成 120，人还以为生效了
-        "chain_timeout": (120 if CONFIG.get("chain_timeout") is None
+        "chain_timeout": (0 if CONFIG.get("chain_timeout") is None
                           else CONFIG.get("chain_timeout")),
         "show_prompt": "full" if sp is True else ("off" if sp in (False, "off", "none") else "short"),
         "open_browser": CONFIG.get("open_browser", True),
@@ -636,7 +641,7 @@ def public_config():
         "cooldown_by_member": dict(CONFIG.get("cooldown_by_member") or {}),
         "concurrency_by_member": dict(CONFIG.get("concurrency_by_member") or {}),
         "fail_threshold": fail_threshold(CONFIG),
-        "heal_on_success": CONFIG.get("heal_on_success") or "step",
+        "heal_on_success": CONFIG.get("heal_on_success") or "reset",
         "speed_max_tokens": speed_max_tokens(CONFIG),
         "speed_think_headroom": bool(CONFIG.get("speed_think_headroom")),
         # 下发实际生效值（clamp 过的），页面上看到的和真在跑的一致
@@ -1034,26 +1039,26 @@ def config_from_ui(raw, old):
         thr = int(thr_in)
     except Exception:
         errs.append("「连续失败几次才冷却」要填整数")
-        thr = 1
+        thr = 2
     if not (1 <= thr <= 10):
         errs.append("「连续失败几次才冷却」要在 1 ~ 10 之间")
-        thr = 1
+        thr = 2
     cfg["fail_threshold"] = thr
     hs_in = raw.get("heal_on_success")
     if hs_in is None or hs_in == "":
-        hs_in = old.get("heal_on_success") or "step"
-    cfg["heal_on_success"] = "reset" if hs_in == "reset" else "step"
+        hs_in = old.get("heal_on_success") or "reset"
+    cfg["heal_on_success"] = "step" if hs_in == "step" else "reset"
     smt_in = raw.get("speed_max_tokens")
     if smt_in is None or smt_in == "":
-        smt_in = old.get("speed_max_tokens") or 32
+        smt_in = old.get("speed_max_tokens") or 512
     try:
         smt = int(smt_in)
     except Exception:
         errs.append("「测速请求最多输出」要填整数")
-        smt = 32
-    if not (8 <= smt <= 512):
-        errs.append("「测速请求最多输出」要在 8 ~ 512 之间（太小量不准，太大会费额度）")
-        smt = 32
+        smt = 512
+    if not (64 <= smt <= 512):
+        errs.append("「测速请求最多输出」要在 64 ~ 512 之间（太小量不准，太大会费额度）")
+        smt = 512
     cfg["speed_max_tokens"] = smt
     cfg["speed_think_headroom"] = bool(raw.get("speed_think_headroom", False))
 

@@ -52,7 +52,10 @@ def settle_once(member, ok, kind="", reason="", cfg=None):
     tok = HEALTH.acquire(member)
     if tok is None:
         tok = HEALTH.acquire(member, force=True)      # 手动测试那条路：绕过冷却
-    HEALTH.settle(member, ok, kind, reason, tok, cfg=cfg or {"demote_seconds": 60},
+    # fail_threshold=1：这份测试盯的是"降权/避让"这条线，不是"抖几次才冷却"，
+    # 显式压成 1 次就冷却，免得跟出厂默认（2 次）搅在一起
+    HEALTH.settle(member, ok, kind, reason, tok,
+                  cfg=cfg or {"demote_seconds": 60, "fail_threshold": 1},
                   inflight=1)
     HEALTH.release(member, tok)
 
@@ -96,13 +99,13 @@ check("抖过的排到最后", order == ["fake/m4", "fake/m5", "fake/m3"], order
 check("没抖过的保持原顺序", order_by_demote(["fake/m4", "fake/m5"]) == ["fake/m4", "fake/m5"])
 
 print("---- 关掉降权：退回老行为 ----")
-settle_once("fake/m6", False, "transient", "超时", cfg={"demote_seconds": 0})
+settle_once("fake/m6", False, "transient", "超时", cfg={"demote_seconds": 0, "fail_threshold": 1})
 s = HEALTH.snapshot()["fake/m6"]
 check("demote_seconds=0 时照旧记故障", s["fails"] == 1 and s["cooling"] is True,
       (s["fails"], s["cooling"]))
 
 print("---- 回头策略 ----")
-check("retry_policy 默认值", retry_policy({}) == (1, 6.0, "short"), retry_policy({}))
+check("retry_policy 默认值", retry_policy({}) == (10, 90.0, "short"), retry_policy({}))
 check("retry_policy 收非法值（超上限就夹到上限、负数夹到 0）",
       retry_policy({"retry_rounds": 99, "retry_wait": -5})
       == (RETRY_ROUNDS_MAX, 0.0, "short"), retry_policy({"retry_rounds": 99, "retry_wait": -5}))

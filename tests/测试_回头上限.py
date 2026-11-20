@@ -44,7 +44,7 @@ check("轮数上限 10（原来是 3）", RETRY_ROUNDS_MAX == 10, RETRY_ROUNDS_M
 check("单轮等待上限 180 秒（原来是 60）", RETRY_WAIT_MAX == 180, RETRY_WAIT_MAX)
 
 print("---- retry_policy：边界与夹取 ----")
-check("默认值没变：1 轮 / 6 秒 / short", retry_policy({}) == (1, 6.0, "short"), retry_policy({}))
+check("默认值没变：10 轮 / 90 秒 / short", retry_policy({}) == (10, 90.0, "short"), retry_policy({}))
 check("10 轮照收（不再被夹成 3）", retry_policy({"retry_rounds": 10})[0] == 10,
       retry_policy({"retry_rounds": 10})[0])
 check("11 轮夹到 10", retry_policy({"retry_rounds": 11})[0] == RETRY_ROUNDS_MAX,
@@ -56,7 +56,7 @@ check("181 秒夹到 180", retry_policy({"retry_wait": 181})[1] == float(RETRY_W
 check("负数夹到 0", retry_policy({"retry_rounds": -3, "retry_wait": -9})[:2] == (0, 0.0),
       retry_policy({"retry_rounds": -3, "retry_wait": -9})[:2])
 check("写字符串不炸，回落默认", retry_policy({"retry_rounds": "abc", "retry_wait": "x"})[:2]
-      == (1, 6.0), retry_policy({"retry_rounds": "abc", "retry_wait": "x"})[:2])
+      == (10, 90.0), retry_policy({"retry_rounds": "abc", "retry_wait": "x"})[:2])
 
 print("---- normalize：手改 config.json 也按同一把尺子 ----")
 base = {"providers": {"p": {"base": "http://x", "key": "k"}},
