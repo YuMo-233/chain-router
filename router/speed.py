@@ -56,6 +56,7 @@ def load_speed():
         with open(speed_path(), "r", encoding="utf-8") as f:
             d = json.load(f)
         set_speed({})
+        dropped = 0
         if isinstance(d, dict):
             for k, v in d.items():
                 if not isinstance(v, dict):
@@ -68,9 +69,22 @@ def load_speed():
                 # 字段类型校验：手改过的 speed.json 若把 tps 写成字符串，
                 # 前端排序会静默变成 NaN。坏一条别拖垮整张表。
                 tps = v.get("tps")
-                if not isinstance(tps, (int, float)) or tps <= 0:
+                if isinstance(tps, bool) or not isinstance(tps, (int, float)) or tps <= 0:
+                    dropped += 1
                     continue          # 只剩自动读数的那种条目，剥掉 auto 后就是空的
+                # 耗时和 token 数也得在：标题按「整轮 X 秒吐出 Y 个 token」拼，
+                # 缺一个就写成「整轮 NaN 秒吐出 undefined 个 token」，不如不要这条
+                ms, tok = v.get("ms"), v.get("tok")
+                if (isinstance(ms, bool) or not isinstance(ms, (int, float)) or ms <= 0
+                        or isinstance(tok, bool) or not isinstance(tok, (int, float)) or tok <= 0):
+                    dropped += 1
+                    continue
                 SPEED[k] = v
+        if dropped:
+            # 只在真丢了东西时说一句：这是文件被手改坏/旧版本残留的信号，
+            # 闷着丢掉会让人"明明测过怎么没了"
+            log("speed.json 里有 %d 条读数不完整（缺 tps/耗时/token），已丢弃，重测一遍就好"
+                % dropped)
     except Exception as e:
         set_speed({})
         log("speed.json 读不出来（%s），测速记录已清空，重新测一遍就好" % e)
@@ -145,6 +159,9 @@ def speed_snapshot(cfg=None):
         row = out.get(m)
         if a:
             if row is None:
+                # 只有真实流量样本、从没手动测过：这里造的是**空壳**，里面只有
+                # auto，没有 tps/ms/tok。页面必须按"有没有 tps"决定要不要画手动
+                # 徽标，否则那格会写成「undefined tok/s」+「整轮 NaN 秒」
                 row = out[m] = {}
             row["auto"] = a
         elif row is not None:

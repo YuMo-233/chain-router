@@ -1443,27 +1443,41 @@ function speedTitle(v){
   // 关键警示（掐断/样本太小）放最前面，别埋在读数堆里
   var warn = v.cut ? ("【"+(v.reason||"到时间被掐断")+"】\n")
            : (v.weak ? "样本太小，这个数只能参考。\n" : "");
-  var s = warn
-    +(v.est?"估算":"实测")+"：整轮 "+(v.ms/1000).toFixed(1)+" 秒吐出 "+v.tok+" 个 token（含思考 token）";
-  if(v.ttft) s+="，首字用了 "+v.ttft+" ms（思考的时间都算在里面）";
+  // 整轮耗时和 token 数缺一个，就别硬拼那句话——拼出来是
+  // 「整轮 NaN 秒吐出 undefined 个 token」，比不说更糟
+  var ms=Number(v.ms), tok=Number(v.tok);
+  var full = isFinite(ms) && ms>0 && isFinite(tok) && tok>0;
+  var s = warn + (full
+    ? (v.est?"估算":"实测")+"：整轮 "+(ms/1000).toFixed(1)+" 秒吐出 "+tok+" 个 token（含思考 token）"
+    : "这条读数不完整（缺耗时或 token 数），只能拿来看相对快慢");
+  if(full && v.ttft) s+="，首字用了 "+v.ttft+" ms（思考的时间都算在里面）";
   if(v.rtok) s+="；其中思考 "+v.rtok+" token";
   else if(v.rtok_est) s+="；其中思考约 "+v.rtok_est+" token（估的）";
   if(v.think_only) s+="\n注意：这次只有思考内容、正文为空，量到的是思考速度";
   if(v.median_note) s+="\n"+v.median_note+"（不是最新一次的原始读数）";
-  s+="\n"+(v.est?"上游没给 usage，按字数估的":"上游自己报的 usage");
+  if(full) s+="\n"+(v.est?"上游没给 usage，按字数估的":"上游自己报的 usage");
   s+="\n测速时该成员若正被真实请求占用，读数会偏慢";
   if(v.at) s+="；"+agoText(v.at)+"测的";
   return s;
 }
+/* 这条快照里到底有没有「手动测速」的读数。
+   注意 speed_snapshot 会给只有自动采样（真实流量）的成员造一个空壳，
+   里面只有 auto、没有 tps/ms/tok——拿它画手动徽标就是那行
+   「undefined tok/s」。判据只看 tps 是不是正的有限数，err/weak 另有分支。 */
+function spdHas(v){
+  return !!(v && !v.err && typeof v.tps==="number" && isFinite(v.tps) && v.tps>0);
+}
 function spdClass(v){
   if(!v) return "spd none";
   if(v.err) return "spd bad";
+  if(!spdHas(v)) return "spd none";      // 只有自动读数的空壳：不画手动徽标
   if(v.weak) return "spd weak";       // 样本太小，别让它冒充准确读数
   return "spd "+(v.tps>=40?"fast":(v.tps<20?"slow":""));
 }
 function spdText(v){
   if(!v) return "";
   if(v.err) return "测速失败";
+  if(!spdHas(v)) return "";
   // 样本太小的时候不显示数字：11000 tok/s 挂个问号还是在唬人
   if(v.weak) return "样本太小";
   return v.tps+" tok/s"+(v.think_only?"（思考）":"");
@@ -1511,8 +1525,12 @@ function concurTag(m){
 function spdHtml(m){
   var v=speedOf(m);
   var a=autoOf(m);
-  var manual='<span class="'+spdClass(v)+'" data-spd="'+esc(m)+'" tabindex="0"'+
-    (v?' title="'+esc(speedTitle(v))+'"':'')+'>'+esc(spdText(v))+'</span>';
+  // 没有手动读数（或只剩个只有 auto 的空壳）就别画那一格：
+  // 画出来就是「undefined tok/s」加一句「整轮 NaN 秒」
+  var manual=(v && (v.err || spdHas(v)))
+    ? '<span class="'+spdClass(v)+'" data-spd="'+esc(m)+'" tabindex="0"'+
+      ' title="'+esc(speedTitle(v))+'">'+esc(spdText(v))+'</span>'
+    : '';
   var auto='<span class="'+autoSpdClass(a)+'" data-autospd="'+esc(m)+'" tabindex="0"'+
     (a?' title="'+esc(autoSpdTitle(a))+'"':'')+'>'+autoSpdText(a)+'</span>';
   return manual+auto;
