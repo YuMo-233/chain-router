@@ -1337,6 +1337,8 @@ function viewSettings(){
         '</div><div class="hint">只等几秒的：解冻时间超过上面的「回头前最多等」就直接报错，让客户端自己退避。'+
           '等到最近解冻：哪怕要等十几秒也等，上限还是「回头前最多等」。</div></div>'+
         row("抖动后降权多久","抖一下不记故障，只是这段时间它排在队尾。0 = 关掉降权（退回「一次失败就记一笔」）","demote_seconds","秒")+
+        row("抖动时原地重试次数","抖一下（限流/超时）时，同一个模型先原地重试几次再换下一个。0 = 关掉（一抖就换人）。适合「额度多但不稳」的上方模型，少浪费它的额度、也少把提示缓存炸掉","inline_retry","次")+
+        row("原地重试间隔","每次原地重试前先歇几秒","inline_retry_wait","秒")+
         row("保险丝","整组总时限填 0（不限）时才生效：只为防一个卡死的连接永远占着并发槽。到点停止回退，不记任何成员失败","chain_fuse","秒")+
       '</div></details></div></div>';
 
@@ -1853,6 +1855,12 @@ function localCheck(){
   var rw=Number(c.retry_wait);
   if(!(rw>=0&&rw<=180))
     e.push({msg:"「回头前最多等」要在 0 ~ 180 秒之间",tab:"settings",path:["retry_wait"]});
+  var ir=Number(c.inline_retry);
+  if(!(ir>=0&&ir<=5))
+    e.push({msg:"「抖动时原地重试次数」要在 0 ~ 5 之间",tab:"settings",path:["inline_retry"]});
+  var irw=Number(c.inline_retry_wait);
+  if(!(irw>=0&&irw<=15))
+    e.push({msg:"「原地重试间隔」要在 0 ~ 15 秒之间",tab:"settings",path:["inline_retry_wait"]});
   Object.keys(c.cooldown_by_member||{}).forEach(function(m){
     var v=c.cooldown_by_member[m];
     if(typeof v==="object"){

@@ -167,6 +167,49 @@ def retry_policy(cfg):
             _n("retry_wait", 0, RETRY_WAIT_MAX, 6), mode)
 
 
+INLINE_RETRY_MAX = 5      # 抖动时同一成员原地重试的上限（再多就该换人了）
+INLINE_RETRY_WAIT = 15    # 每次重试最多歇（秒）：给得太大等于让用户干等
+
+
+def inline_retry_policy(cfg):
+    """抖一下时，同一个成员在本轮内先原地重试几次再换人：(次数, 每次间隔秒)。
+
+    次数 0 = 关掉（老行为：抖动一次就降权换人）。这是「额度多用不完、但发抖
+    频繁」的线路专用旋钮——多给上方几次机会，撑过去就继续用它，既吃到额度，
+    也不用把提示缓存来回炸。"""
+    def _n(key, lo, hi, dflt):
+        try:
+            v = float((cfg or {}).get(key, dflt))
+        except Exception:
+            return float(dflt)
+        return max(float(lo), min(v, float(hi)))
+
+    return (int(_n("inline_retry", 0, INLINE_RETRY_MAX, 0)),
+            _n("inline_retry_wait", 0, INLINE_RETRY_WAIT, 2))
+
+
+def affinity_yield(members, warm, snap=None):
+    """会话亲和该不该让位给优先级？返回 True = 让位（按配置顺序，别把 warm 提前）。
+
+    规则：配置顺序里排在 warm 前面的成员（「上方」），只要还有一个当前可用
+    （不在冷却、不在避让、未被降权），亲和就不该把 warm 提到队首。否则一旦上方
+    因偶发错误临时冷却、本会话漂到下方跑通，亲和会被每轮续期、把下方永久钉在
+    队首——上方解冻后也轮不到被敲，累计额度的下方被一直消耗（长期不回切）。
+
+    snap 可传入现成的 HEALTH.snapshot()；不传就现取（health 自带锁，别在锁里调）。
+    """
+    if warm not in members:
+        return False
+    if snap is None:
+        snap = HEALTH.snapshot()
+    wi = members.index(warm)
+    for m in members[:wi]:
+        s = snap.get(m) or {}
+        if s.get("left", 0) <= 0 and s.get("demote", 0) <= 0:
+            return True
+    return False
+
+
 def order_by_demote(members):
     """把刚抖过的成员挪到队尾。稳定的保持原来的顺序（排序要稳，不然
     配置里精心排的顺序每 5 秒就变一次，人根本记不住谁是谁）。"""
