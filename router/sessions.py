@@ -64,11 +64,21 @@ def _msg_text(m):
 
 
 def _anchors(body):
-    """算出这次请求的两个特征：开头 anchors（前 3 条有内容的消息）和尾巴 anchors
-    （后 5 条）。开头用「整条内容哈希」，尾巴同理——同一会话后续轮次里，
-    上一轮的尾巴一定是这一轮历史的一部分。"""
+    """算出这次请求的两个特征：开头锚点（前 3 条有内容的人话）和尾巴锚点（后 5 条）。
+
+    两条硬规矩：
+    1. **跳过 system 消息**。所有对话共用同一段系统提示词是常态，
+       拿它当锚点会让毫不相干的会话全撞到一起，认人就成了笑话。
+    2. 只认人话（user/assistant 的有内容消息）。工具输出、系统提醒这些
+       跟着对话走但与"这轮是谁"无关。
+
+    同一会话后续轮次里，前几轮的头几句话一定还是开头那几条，
+    上一轮的尾巴也一定还在这轮历史里——所以两头都能对上。"""
     msgs = body.get("messages") or []
-    filled = [m for m in msgs if _msg_text(m).strip()]
+    filled = [m for m in msgs
+              if isinstance(m, dict)
+              and (m.get("role") or "") not in ("system", "developer")
+              and _msg_text(m).strip()]
     head = [_digest([_msg_text(m)]) for m in filled[:3]]
     tail = [_digest([_msg_text(m)]) for m in filled[-5:]]
     return head, tail

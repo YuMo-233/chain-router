@@ -2649,6 +2649,28 @@ def print_models(keyword=""):
         print("   python chain_router.py --models nemotron")
 
 
+def _stdout_is_console():
+    """stdout 是不是真的长在人眼前那个终端窗口里。
+
+    不能只信 sys.stdout.isatty()：Windows 上把 stdout 丢给 NUL（subprocess.DEVNULL）
+    时它也返回 True——NUL 是字符设备。结果「输出扔进黑洞」被当成"手敲启动"，
+    后台跑的实例照样弹浏览器。真控制台句柄才能通过 GetConsoleMode。
+    """
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+            h = msvcrt.get_osfhandle(1)
+            mode = ctypes.c_uint32()
+            return bool(ctypes.windll.kernel32.GetConsoleMode(h, ctypes.byref(mode)))
+        except Exception:
+            return False
+    try:
+        return bool(sys.stdout.isatty())
+    except Exception:
+        return False
+
+
 def want_open_browser(argv=None, isatty=None):
     """启动时要不要自动弹状态页。只有「用户亲手启动」这一种情况才开：
 
@@ -2662,10 +2684,7 @@ def want_open_browser(argv=None, isatty=None):
     if "--no-browser" in (argv or []) or os.environ.get("CHAIN_ROUTER_NO_BROWSER"):
         return False
     if isatty is None:
-        try:
-            isatty = bool(sys.stdout.isatty())
-        except Exception:
-            isatty = False
+        return _stdout_is_console()
     return bool(isatty)
 
 
