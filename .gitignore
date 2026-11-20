@@ -14,3 +14,4 @@ __pycache__/
 
 # 工具目录
 .codebuddy/
+.workbuddy/

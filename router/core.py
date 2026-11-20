@@ -679,6 +679,43 @@ def explain(err):
     return "%s %s" % (short, err)
 
 
+# ------------------------------------------------------------ 用量
+
+def usage_fields(u):
+    """把上游的 usage 拆成页面要的三件套：输入 / 输出 / 合计。
+
+    只认上游真报的数字，缺就是缺（页面显示「—」）。绝不拿字符数估算输入
+    token——估出来的数和账单差得远，看多了反而对成本判断更没底。
+    字段名各家不完全一样（prompt_tokens / input_tokens 都见过），先按常见
+    顺序找第一个有效值；总数没报就自己加，报了就以它为准（有的家总数含缓存）。
+    """
+    if not isinstance(u, dict):
+        return {}
+
+    def pick(*names):
+        for n in names:
+            v = u.get(n)
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                continue
+            if v >= 0:
+                return int(v)
+        return None
+
+    tin = pick("prompt_tokens", "input_tokens")
+    tout = pick("completion_tokens", "output_tokens")
+    ttot = pick("total_tokens")
+    out = {}
+    if tin is not None:
+        out["tin"] = tin
+    if tout is not None:
+        out["tout"] = tout
+    if ttot is not None:
+        out["ttot"] = ttot
+    elif tin is not None and tout is not None:
+        out["ttot"] = tin + tout
+    return out
+
+
 # ------------------------------------------------------------ 上游请求
 
 def split_member(member, cfg=None):

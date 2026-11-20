@@ -517,6 +517,10 @@ class Handler(BaseHTTPRequestHandler):
                      "ask": ask_view(x.get("ask")), "member": x.get("member") or "",
                      "result": x.get("result") or "", "ms": x.get("ms") or 0,
                      "tok": x.get("tok") or 0, "ts": x.get("ts") or 0,
+                     # 这次请求的用量（输入/输出/合计）。老记录只有 tok，
+                     # 这里照样原样给 null——页面据此显示「—」，不拿 0 冒充
+                     "tin": x.get("tin"), "tout": x.get("tout"),
+                     "ttot": x.get("ttot"), "est": bool(x.get("est")),
                      "ok": x.get("ok"),
                      # 内部的每次尝试：点开这一行才看，不点就是一个数字
                      "tries": len(x.get("attempts") or []),
@@ -940,6 +944,7 @@ class Handler(BaseHTTPRequestHandler):
         self.hard_deadline = self.deadline
         results = []
         first_ok = None
+        first_usage = {}     # 第一个测通的成员这次报的用量（跟着调用记录一起落盘）
         for mi, member in enumerate(targets):
             if self.deadline and time.time() > self.deadline:
                 results.append({"skipped": True,
@@ -967,6 +972,7 @@ class Handler(BaseHTTPRequestHandler):
                                 "cooling": (not ok) and bool(HEALTH.block_reason(member))})
                 if ok and first_ok is None:
                     first_ok = member
+                    first_usage = dict(getattr(self, "last_usage", None) or {})
             except Exception as e:
                 kind, _ = classify_exc(e)
                 HEALTH.settle(member, False, kind, explain(e), tok, cfg=cfg,
@@ -981,10 +987,11 @@ class Handler(BaseHTTPRequestHandler):
         total_ms = int((time.time() - t0) * 1000)
         if only:
             self.remember_test(group, only,
-                               "成功" if (results and results[0].get("ok")) else "失败", total_ms)
+                               "成功" if (results and results[0].get("ok")) else "失败", total_ms,
+                               usage=first_usage)
         else:
             self.remember_test(group, first_ok or "",
-                               "成功" if first_ok else "全部失败", total_ms)
+                               "成功" if first_ok else "全部失败", total_ms, usage=first_usage)
         err = ""
         if not first_ok:
             bads = ["%s：%s" % (r.get("member"), r.get("reason") or "冷却中")
@@ -999,9 +1006,11 @@ class Handler(BaseHTTPRequestHandler):
             "results": results,
             "error": err})
 
-    def remember_test(self, group, member, result, ms):
-        remember({"time": time.strftime("%H:%M:%S"), "group": group, "member": member,
-                  "result": result, "ms": ms, "ask": "（页面测试）"}, count=False)
+    def remember_test(self, group, member, result, ms, usage=None):
+        row = {"time": time.strftime("%H:%M:%S"), "group": group, "member": member,
+               "result": result, "ms": ms, "ask": "（页面测试）"}
+        row.update(usage or {})
+        remember(row, count=False)
 
     def timeout_suggest(self):
         """
@@ -1204,6 +1213,9 @@ class Handler(BaseHTTPRequestHandler):
         self._dsml_woke = False    # 同上：DSML 唤醒每请求最多一次
         self.last_tok = 0          # 本轮成功时上游报的输出 token 数（写进调用记录供自动测速）
         self.last_est = False      # 那个 token 数是上游给的还是我们自己估的
+        # 上游这次响应报的完整用量（输入/输出/合计）。老版本只留了输出 token，
+        # 输入那一半白扔了——「最近调用」要算一次请求贵不贵，缺了输入根本算不清
+        self.last_usage = {}
         self.attempts = []         # 这一轮内部试了谁、为什么倒：跟着调用记录一起存，
                                    # 「最近调用」点开就能看到（以前只写日志，页面上看不见）
         members = (cfg.get("chains") or {}).get(group) or []
@@ -1386,6 +1398,9 @@ class Handler(BaseHTTPRequestHandler):
                         if getattr(self, "last_tok", 0):
                             row_ok["tok"] = int(self.last_tok)
                             row_ok["est"] = bool(getattr(self, "last_est", False))
+                        # 这次请求的用量：输入 / 输出 / 合计。上游没报就一个字段都不写
+                        # （页面显示「—」），绝不拿估算的数冒充上游报的数
+                        row_ok.update(getattr(self, "last_usage", None) or {})
                         remember(row_ok)
                         return
                     last_kind = kind or "other"
@@ -1627,8 +1642,11 @@ class Handler(BaseHTTPRequestHandler):
             ct = u.get("completion_tokens")
             if isinstance(ct, (int, float)) and ct > 0:
                 auto_tok, auto_est = int(ct), False
+            # 完整用量（输入/输出/合计）原样留下：页面「最近调用」要按次看花费，
+            # 只留输出 token 的话，一次 3 万字的请求看起来像只花了 200 token。
+            self.last_usage = usage_fields(u)
         except Exception:
-            pass
+            self.last_usage = {}
         if not auto_tok:
             try:
                 ch0u = (data.get("choices") or [{}])[0]
@@ -1746,6 +1764,7 @@ class Handler(BaseHTTPRequestHandler):
         saw_tool = False         # 本轮出现过工具调用：工具调用也是「有输出」，不补正文
         auto_text, auto_think = [], []   # 自动测速：累计正文/思考原文（规范化前）
         auto_usage = 0                   # 上游若在流末发 usage，用它更准
+        auto_use = {}                    # 流末那一帧的完整 usage（输入/输出/合计）
         saw_finish = False
         rep_last, rep_n = "", 0     # 复读检测：上一块内容 / 连续相同计数
         # <think> 分离状态机：s_tail 扣着可能被切半的标签、s_in_think 在标签里、
@@ -1947,6 +1966,10 @@ class Handler(BaseHTTPRequestHandler):
                     ct = u.get("completion_tokens")
                     if isinstance(ct, (int, float)) and ct > 0:
                         auto_usage = int(ct)
+                    # 顺手把整份 usage 留下：同一帧里本来就有 prompt_tokens，
+                    # 以前只挑走 completion_tokens，输入那一半就丢了
+                    if isinstance(u, dict) and u:
+                        auto_use = dict(u)
                 except Exception:
                     pass
                 if isinstance(delta, dict):
@@ -2260,6 +2283,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise
             # 自动测速：只在真正跑完整轮时采样；截断/流内错误的轮不算（ distort）
             if not self.truncated:
+                if auto_use:
+                    self.last_usage = usage_fields(auto_use)
                 stoks = auto_usage
                 est = False
                 if not stoks:

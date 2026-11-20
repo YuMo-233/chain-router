@@ -286,6 +286,13 @@ tr:last-child td{border-bottom:0}
 .logrow.canopen:hover td{background:#f6f8fb}
 .logrow.open td{background:#f6f8fb}
 .logrow.open td:first-child{box-shadow:inset 3px 0 0 var(--brand)}
+/* 数字列：右对齐 + 等宽 + 等宽数字，扫一列时小数点能对齐 */
+th.num,td.num{text-align:right}
+th.num{white-space:nowrap}
+td.num{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;
+  font-size:12.5px;font-variant-numeric:tabular-nums;color:var(--dim);white-space:nowrap}
+/* 合计是这个请求真正的花费，比左右两列重一档 */
+td.num.tot{font-weight:600;color:var(--ink)}
 .attbox{padding:10px 14px 12px 20px;background:#f8fafc;border-top:1px dashed var(--line2)}
 .atth{font-size:11.5px;color:var(--dim);margin-bottom:6px}
 .att{display:flex;align-items:center;gap:8px;padding:3px 0;font-size:12.5px;flex-wrap:wrap}
@@ -342,6 +349,8 @@ tr:last-child td{border-bottom:0}
 
 @media(max-width:860px){
   .hs{display:none}
+  /* 窄屏放不下 9 列：输入/输出先收起来，「合计」留着——一屏能看出一回花了多少 */
+  .tokio{display:none}
   .tw table{min-width:500px}
   .tw{position:relative}
   .tw:after{content:"";position:absolute;top:0;right:0;bottom:0;width:22px;
@@ -412,6 +421,9 @@ tr:last-child td{border-bottom:0}
 "use strict";
 var S = {tab:"overview", cfg:null, state:null, dirty:false, errors:[], models:{}, lastTest:{},
          lastProv:{}, busy:false, savedAt:0, lastErr:null,
+         advOpen:false,   /* 设置页「高级」面板展开着没有。原生 details 的状态只活在
+                             DOM 上，而 5 秒轮询会把 #view 整个重建——不托在这里，
+                             用户一读就看着它自己收回去 */
          logPage:1, logSize:50, logOpen:{}};   /* 最近调用：第几页、每页几条（只存内存，刷新回第一页）；
                                                   logOpen 记哪些行被点开了（键是 logKey，不是行号） */
 
@@ -742,13 +754,43 @@ function logMeta(x){
 function logKey(x){
   return (x.ts||0)+"|"+(x.time||"")+"|"+(x.member||"")+"|"+(x.ms||0);
 }
+/* ---------------- 每次请求的 token ----------------
+   只摆上游真报的三个数：输入 / 输出 / 合计。老记录里我们只存过输出，
+   失败的请求一个数都没有——缺就显示「—」并说清为什么，绝不拿 0 冒充
+   「这次没花钱」，那是最误导人的一种整齐。 */
+function fmtTok(n){
+  if(n==null||n===""||!isFinite(Number(n))) return "";
+  // 千分位：长上下文动辄十几万 token，一长串数字扫起来分不出量级
+  return String(Math.round(Number(n))).replace(/\B(?=(\d{3})+(?!\d))/g,",");
+}
+function tokOf(x){
+  var out=(x.tout!=null?x.tout:(x.tok?x.tok:null));
+  var tin=(x.tin!=null?x.tin:null);
+  var tot=(x.ttot!=null?x.ttot:((tin!=null&&out!=null)?(Number(tin)+Number(out)):null));
+  if(tin==null&&out==null&&tot==null) return null;
+  return {tin:tin, tout:out, tot:tot};
+}
+/* 这一格为什么是空的：没跑完 / 老记录 / 上游就是没报——三种原因不能混成一句 */
+function tokMissWhy(x){
+  if(x.ok===false) return "这次请求没跑完，上游没报用量";
+  if(x.tin==null&&x.ttot==null&&x.tout==null&&x.tok)
+    return "这条记录早于 token 统计，只补得出输出数";
+  return "上游没在这次响应里报用量";
+}
+function tokCell(v, cls, x, label, est){
+  var s=fmtTok(v), k="num"+(cls?" "+cls:"");
+  if(!s) return '<td class="'+k+'"><span class="dim2" title="'+
+                esc(tokMissWhy(x))+'">—</span></td>';
+  var why=(est?"上游没报输出 token，这是按字数估的，只当参考：":"")+label+" "+v+" token";
+  return '<td class="'+k+'" title="'+esc(why)+'">'+(est?"≈":"")+s+'</td>';
+}
 var KIND_CN={quota:"额度用尽",auth:"密钥不对",transient:"网络/服务抖动",
              missing:"模型不存在",request:"请求被拒",context:"上下文超长",other:"其他"};
 /* 点开一行后长出来的灰底小表：这一轮内部到底试了谁、谁先倒、为什么换人。
    收起时一个字都不多占，表格宽度不变。 */
 function attemptsRow(x, lp){
   var list=x.attempts||[];
-  var h='<tr class="logdetail"><td colspan="6"><div class="attbox">'+
+  var h='<tr class="logdetail"><td colspan="9"><div class="attbox">'+
         '<div class="atth">这次请求内部试了 '+list.length+' 个（从上往下按先后顺序）</div>';
   list.forEach(function(a,i){
     var cls = a.skip ? "dim2" : (a.ok ? "ok" : "bad");
@@ -861,11 +903,19 @@ function viewOverview(){
          }).join('')+
        '</select></label></div>';
   var lp=logPageState();
-  h+='<div class="tw"><table><tr><th>时间</th><th>组</th><th class="hs">问的什么</th><th>最终用的模型</th><th>结果</th><th>耗时</th></tr>';
-  if(!lp.rows.length) h+='<tr><td colspan="6" class="dim" style="padding:16px 12px">还没有调用</td></tr>';
+  h+='<div class="tw"><table><tr><th>时间</th><th>组</th><th class="hs">问的什么</th>'+
+     '<th>最终用的模型</th><th>结果</th><th class="num">耗时</th>'+
+     '<th class="num tokio" title="这次请求发给上游的输入 token（上游报的，不估算）">输入</th>'+
+     '<th class="num tokio" title="这次请求上游吐出的输出 token（含思考）">输出</th>'+
+     '<th class="num" title="这次请求一共花了多少 token（上游报的合计；没报就按输入+输出算）">合计</th></tr>';
+  if(!lp.rows.length) h+='<tr><td colspan="9" class="dim" style="padding:16px 12px">还没有调用</td></tr>';
   lp.rows.forEach(function(x,ri){
     var okk=(x.ok===true)||(x.ok==null&&(x.result==="成功"||x.result==="成功（已裁剪重试）"));
     var m=logMeta(x);
+    var tk=tokOf(x);
+    // 输出这一格有时是估的（上游没报、我们按字数推的），单独标「≈」，
+    // 别让人拿估算值去算钱
+    var estOut=!!(x.est && x.tout==null);
     var open = S.logOpen && S.logOpen[logKey(x)];
     h+='<tr class="logrow'+(m.canopen?" canopen":"")+(open?" open":"")+'"'+
        (m.canopen?' data-act="logopen" data-row="'+ri+'" title="点开看这一次内部过了哪些模型、为什么换人"':'')+'>'+
@@ -873,7 +923,11 @@ function viewOverview(){
        '<td class="dim hs">'+esc(x.ask||"—")+'</td><td class="mono">'+esc(x.member||"—")+'</td>'+
        '<td><span class="tag '+(okk?"ok":"bad")+'">'+esc(x.result)+'</span>'+
          (m.badge?' <span class="dim2" style="font-size:11.5px">'+m.badge+'</span>':'')+'</td>'+
-       '<td class="dim2">'+x.ms+'ms</td></tr>';
+       '<td class="num dim2">'+x.ms+'ms</td>'+
+       tokCell(tk&&tk.tin,"tokio",x,"输入")+
+       tokCell(tk&&tk.tout,"tokio",x,"输出",estOut)+
+       tokCell(tk&&tk.tot,"tot",x,"合计")+
+       '</tr>';
     if(open) h+=attemptsRow(x);
   });
   h+='</table></div>'+pagerHtml(lp)+'</div>';
@@ -1058,6 +1112,10 @@ function viewAliases(){
 }
 
 /* ---------------- 参数 ---------------- */
+/* 「高级」面板展开着没有：只有用户点标题才会变。
+   放内存（和翻页、展开行同一套口径），刷新页面回到默认收起；
+   存 localStorage 的话，以后想回到"默认收起"得去清缓存，不值当。 */
+function advOpenAttr(){ return S.advOpen?" open":""; }
 function viewSettings(){
   var c=S.cfg;
   function row(title, hint, key, unit){
@@ -1257,9 +1315,11 @@ function viewSettings(){
     '</div></div>';
 
   // ---- 高级（低频、偏技术，折叠起来） ----
+  // 展开状态由 S.advOpen 托管：轮询每 5 秒把 #view 整个重建一次，不托管的话
+  // 用户刚展开、读着读着就自己收回去了（原生 details 的 open 只活在这一份 DOM 上）。
   h+='<div class="card"><div class="card-h"><b>高级</b><span class="grow"></span>'+
       '<span class="dim2" style="font-size:11.5px">低频、偏技术，不确定就别动</span></div>'+
-    '<div class="card-b"><details><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">展开这几项</summary>'+
+    '<div class="card-b"><details id="advbox"'+advOpenAttr()+'><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">展开这几项</summary>'+
       '<div style="margin-top:14px">'+
         '<div class="field"><label>全挂后等多久再回头</label><div class="seg">'+
           '<button data-act="seg" '+P("retry_wait_mode")+' data-val="short" class="'+(c.retry_wait_mode!=="soonest"?"on":"")+'">只等几秒的（推荐）</button>'+
@@ -2599,6 +2659,21 @@ document.addEventListener("click", async function(ev){
     await loadCfg(); await loadState(); render(); toast("已恢复上一份配置","ok"); return;
   }
 });
+
+// 「高级」面板：记住用户手动选的状态。两条路都走一遍，因为这里最怕"偶发不生效"：
+//   ① 点 summary 时先自己把预期状态记下（click 会冒泡，稳）；
+//   ② toggle 监听兜底（toggle 不冒泡，必须挂捕获阶段）。
+// 重绘时 advOpenAttr() 把 open 属性写回新的 DOM，于是它不会自己折叠。
+document.addEventListener("click", function(ev){
+  var s=ev.target && ev.target.closest ? ev.target.closest("summary") : null;
+  if(!s || !s.parentNode || s.parentNode.id!=="advbox") return;
+  // 原生 details 是在 click 之后才切 open，所以这里记的是"点完之后应该是的"状态
+  S.advOpen = !s.parentNode.open;
+});
+document.addEventListener("toggle", function(ev){
+  var d=ev.target;
+  if(d && d.id==="advbox") S.advOpen=!!d.open;
+}, true);
 
 document.addEventListener("keydown", function(ev){
   if((ev.ctrlKey||ev.metaKey) && ev.key==="s"){ ev.preventDefault(); if(S.dirty) save(); }
