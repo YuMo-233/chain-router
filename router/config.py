@@ -229,7 +229,10 @@ def normalize(cfg):
         if k in cfg:
             try:
                 v = float(cfg[k])
-                if v <= 0:
+                # chain_timeout 允许 0：0 = 整组不限。别的超时填 0 等于"每个请求必超时"，
+                # 是手滑，必须拦住；但整组总时限填 0 是有意义的选择（慢模型排在后面
+                # 时不会被前面的人把时间吃光），兜底交给 chain_fuse。
+                if v < 0 or (v <= 0 and k != "chain_timeout"):
                     raise ValueError
                 # 45 就写 45，不要写成 45.0——人打开 config.json 看到小数会愣一下
                 cfg[k] = int(v) if v.is_integer() else v
@@ -389,6 +392,41 @@ def normalize(cfg):
         log("retry_wait_mode 只能是 short（只等几秒的）或 soonest（等到最近解冻），"
             "现在写的是 %r，已按 short 处理" % (_md,))
         cfg["retry_wait_mode"] = "short"
+    _cf = cfg.get("chain_fuse")
+    if _cf is not None:
+        try:
+            cfg["chain_fuse"] = max(0, min(int(_cf), 3600))
+        except Exception:
+            log("chain_fuse 要写 0~3600 的整数（秒），已按 600 处理")
+            cfg["chain_fuse"] = 600
+    # 每个成员的耐心值：手改歪了也不拦启动——能用的留下，看不懂的丢掉
+    _tb = cfg.get("timeout_by_member")
+    if _tb is not None:
+        _live = {m for ms in (cfg.get("chains") or {}).values() for m in ms}
+        _clean = {}
+        if isinstance(_tb, dict):
+            for _m, _v in _tb.items():
+                _m = str(_m or "").strip()
+                if _m not in _live:
+                    log("timeout_by_member 里的 %r 不在任何组里，已忽略" % (_m,))
+                    continue
+                if isinstance(_v, (int, float)) and not isinstance(_v, bool):
+                    _v = {"silent": _v, "plain_first": _v}
+                if not isinstance(_v, dict):
+                    log("timeout_by_member.%s 要写成秒数或 {silent,plain_first,request}，"
+                        "已忽略" % _m)
+                    continue
+                _item = {}
+                for _f in ("silent", "plain_first", "request"):
+                    _x = _v.get(_f)
+                    if (isinstance(_x, (int, float)) and not isinstance(_x, bool)
+                            and _x > 0):
+                        _item[_f] = int(min(_x, 900))
+                if _item:
+                    _clean[_m] = _item
+        else:
+            log("timeout_by_member 要写成 {供应商/模型: 秒数或 {...}} 的对象，已忽略")
+        cfg["timeout_by_member"] = _clean
 
     # disabled 是"按组停用"：{"组名": ["供应商/模型", ...]}。
     # 老版本存的是全局数组，这里自动翻译成按组（语义不变：以前就是全停）。
@@ -491,7 +529,9 @@ UI_KEYS = ("listen_port", "listen_key", "providers", "chains", "aliases",
            "fail_threshold", "heal_on_success", "speed_max_tokens",
            "speed_think_headroom", "session_affinity",
            # 全挂后的回头重扫 + 抖动降权（2026-11-20 批二）
-           "retry_rounds", "retry_wait", "retry_wait_mode", "demote_seconds")
+           "retry_rounds", "retry_wait", "retry_wait_mode", "demote_seconds",
+           # 每个成员的耐心值 + 整组保险丝（2026-11-20 批三）
+           "timeout_by_member", "chain_fuse")
 
 DEFAULTS = {
     "listen_port": 18800, "max_concurrency": 64, "queue_timeout": 30,
@@ -504,6 +544,8 @@ DEFAULTS = {
     "retry_rounds": 1, "retry_wait": 6, "retry_wait_mode": "short",
     # 抖动降权：这段时间它排在队尾，不记故障；0 = 关掉降权
     "demote_seconds": 60,
+    # 整组保险丝（chain_timeout=0 时才生效）：只防"卡死的连接永远占着并发槽"
+    "chain_fuse": 600,
 }
 
 NAME_BAD = re.compile(r"[/\\<>\"\']")     # 组名/供应商名里出现这些，拼出来的成员没法解析
@@ -557,7 +599,9 @@ def public_config():
         "silent_timeout": CONFIG.get("silent_timeout") or 45,
         "plain_first_timeout": CONFIG.get("plain_first_timeout") or 90,
         "request_timeout": CONFIG.get("request_timeout") or 180,
-        "chain_timeout": CONFIG.get("chain_timeout") or 120,
+        # 0 是合法值（整组不限），别用 or 120——那样 0 会被悄悄改成 120，人还以为生效了
+        "chain_timeout": (120 if CONFIG.get("chain_timeout") is None
+                          else CONFIG.get("chain_timeout")),
         "show_prompt": "full" if sp is True else ("off" if sp in (False, "off", "none") else "short"),
         "open_browser": CONFIG.get("open_browser", True),
         "thinking_as_content": CONFIG.get("thinking_as_content", True),
@@ -582,6 +626,11 @@ def public_config():
         "retry_wait": int(retry_policy(CONFIG)[1]),
         "retry_wait_mode": retry_policy(CONFIG)[2],
         "demote_seconds": demote_seconds(CONFIG),
+        # 每个成员的耐心值（只下发配过的，没配的吃全局默认；页面按"缺省"显示）
+        "timeout_by_member": {m: dict(v) for m, v in
+                              (CONFIG.get("timeout_by_member") or {}).items()
+                              if isinstance(v, dict)},
+        "chain_fuse": int(CONFIG.get("chain_fuse") or 0),
     }
 
 
@@ -615,10 +664,13 @@ def config_from_ui(raw, old):
     cfg = {}
     cfg["listen_port"] = num("listen_port", 1, 65535, int, "端口", must=True)
     cfg["max_concurrency"] = num("max_concurrency", 1, 1000, int, "同时进行的请求数", must=True)
-    for k, label in (("queue_timeout", "排队最多等"), ("silent_timeout", "流式首字超时"),
-                     ("plain_first_timeout", "非流式首字超时"),
-                     ("request_timeout", "单次读取超时"), ("chain_timeout", "整组总时限")):
-        cfg[k] = num(k, 1, 3600, float, label)
+    for k, label, lo in (("queue_timeout", "排队最多等", 1),
+                         ("silent_timeout", "流式首字超时", 1),
+                         ("plain_first_timeout", "非流式首字超时", 1),
+                         ("request_timeout", "单次读取超时", 1),
+                         # 整组总时限允许 0 = 不限（慢模型不被前面的人吃光时间）
+                         ("chain_timeout", "整组总时限", 0)):
+        cfg[k] = num(k, lo, 3600, float, label)
         if cfg[k] is not None:
             cfg[k] = int(cfg[k]) if float(cfg[k]).is_integer() else cfg[k]
 
@@ -1009,6 +1061,49 @@ def config_from_ui(raw, old):
     if md_in is None or md_in == "":
         md_in = old.get("retry_wait_mode") or "short"
     cfg["retry_wait_mode"] = "soonest" if md_in == "soonest" else "short"
+    cfg["chain_fuse"] = _int_key("chain_fuse", 0, 3600, 600, "保险丝秒数")
+
+    # ---- 每个成员的耐心值 ----
+    # 页面填一个秒数（首字耐心）；config.json 里还能细分 {silent, plain_first, request}。
+    # 慢模型（60 秒才开口）不单独给耐心，就会被全局 45 秒的静默超时判死，
+    # 而「测试」按钮走非流式（90 秒）→ 于是"测试通过、真用就挂"。
+    tm_out = {}
+    tm_in = raw.get("timeout_by_member")
+    if tm_in is None:
+        tm_in = old.get("timeout_by_member") or {}
+    if isinstance(tm_in, dict):
+        live = {m for ms in (cfg.get("chains") or {}).values() for m in ms}
+        for m, v in tm_in.items():
+            m = str(m or "").strip()
+            if m not in live:
+                warns.append("耐心值里的「%s」不在任何组里，已忽略" % m)
+                continue
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                v = {"silent": v, "plain_first": v}
+            if not isinstance(v, dict):
+                errs.append("「%s」的耐心值要填秒数" % m)
+                continue
+            item = {}
+            for f in ("silent", "plain_first", "request"):
+                x = v.get(f)
+                if x in (None, ""):
+                    continue
+                try:
+                    n = int(float(x))
+                except Exception:
+                    errs.append("「%s」的 %s 耐心要填整数秒" % (m, f))
+                    continue
+                if not (1 <= n <= 900):
+                    errs.append("「%s」的 %s 耐心要在 1 ~ 900 秒之间" % (m, f))
+                    continue
+                item[f] = n
+            if item:
+                tm_out[m] = item
+    if tm_out:
+        cfg["timeout_by_member"] = tm_out
+    elif raw.get("timeout_by_member") is not None:
+        # 页面主动清空了：别让磁盘上的旧值复活
+        cfg.pop("timeout_by_member", None)
 
     return cfg, errs, warns
 

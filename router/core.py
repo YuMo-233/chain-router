@@ -698,6 +698,39 @@ def join_url(base, tail):
     return base + tail
 
 
+TIMEOUT_FIELDS = ("silent", "plain_first", "request")
+TIMEOUT_CAP = 900
+
+
+def member_timeout(member, cfg=None):
+    """
+    这个成员的耐心值：{"silent", "plain_first", "request"}，没单独配的落回全局。
+
+    为什么要有这个：有的模型"能用但慢"——qodercn/qmodel_38max 开口要 60 秒，
+    全局 45 秒的静默超时必然把它判死。而「测试」按钮走的是非流式（90 秒），
+    于是出现"测试通过、真用就挂"的怪事。耐心值让"慢"变成可以单独说明的事，
+    而不是所有成员一起被拖慢。
+
+    配法（config.json → timeout_by_member）：
+        "供应商/模型": 90                                   # 只写一个数 = 首字耐心
+        "供应商/模型": {"silent": 90, "plain_first": 120}    # 细到分阶段
+    """
+    cfg = cfg if cfg is not None else CONFIG
+    out = {"silent": float(cfg.get("silent_timeout") or 45),
+           "plain_first": float(cfg.get("plain_first_timeout") or 90),
+           "request": float(cfg.get("request_timeout") or 180)}
+    raw = (cfg.get("timeout_by_member") or {}).get(member)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        # 只写一个数：当成"首字耐心"，流式和非流式都按它来（最常用的用法）
+        raw = {"silent": raw, "plain_first": raw}
+    if isinstance(raw, dict):
+        for k in TIMEOUT_FIELDS:
+            v = raw.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                out[k] = float(min(v, TIMEOUT_CAP))
+    return out
+
+
 def upstream(member, body, stream, budget=None, cfg=None):
     # cfg 是这个请求进入时的配置快照：中途在页面上保存新配置，
     # 不能把正在跑的这次请求换成另一套 base/key/超时。
@@ -720,8 +753,9 @@ def upstream(member, body, stream, budget=None, cfg=None):
     )
     # 流式：等响应头的时间也算"首字静默"，所以这里就用 silent_timeout。
     # 非流式：整段生成可能很久，用 plain_first_timeout（比流式宽松，但也是有限的）。
-    wait = (cfg.get("silent_timeout", 45) if stream
-            else cfg.get("plain_first_timeout", 90))
+    # 两者都先查这个成员的单独耐心值——"能用但慢"的模型不能跟着全局一起被掐死。
+    mt = member_timeout(member, cfg)
+    wait = mt["silent"] if stream else mt["plain_first"]
     if budget:
         # 整组只剩 20 秒了，就别让这一个成员独占 180 秒
         wait = max(2, min(wait, budget))

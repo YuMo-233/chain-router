@@ -189,12 +189,13 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     def budget(self):
-        """留给"当前这一个成员"的秒数 = 整组总预算 - 已经花掉的。"""
+        """留给"当前这一个成员"的秒数 = 整组总预算 - 已经花掉的。
+        只认 hard_deadline：保险丝不是"预算"，它不该压缩成员自己的耐心值。"""
         cfg = self.cfg or CONFIG
         total = float(cfg.get("chain_timeout") or 0)
         if total <= 0:
             return None
-        left = getattr(self, "deadline", 0) - time.time()
+        left = getattr(self, "hard_deadline", 0) - time.time()
         return max(3.0, left) if left > 0 else 3.0
 
     def fail(self, code, msg, tried=None, extra=None, kind=""):
@@ -840,6 +841,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
             return self.run_speed()
+        if path == "/_timeout_suggest":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            return self.timeout_suggest()
         if path != "/v1/chat/completions":
             if path == "/v1/messages" or path == "/v1/responses":
                 # 别让人对着 404 猜是不是地址写错了。/v1/messages 是 Anthropic 的
@@ -931,6 +936,8 @@ class Handler(BaseHTTPRequestHandler):
         # 测试也要有整组预算，否则 budget() 会算出个 3 秒，慢模型必然"测不通"
         total = float(self.cfg.get("chain_timeout") or 0)
         self.deadline = (t0 + total) if total > 0 else 0
+        self.deadline_kind = "整组" if total > 0 else ""
+        self.hard_deadline = self.deadline
         results = []
         first_ok = None
         for mi, member in enumerate(targets):
@@ -995,6 +1002,44 @@ class Handler(BaseHTTPRequestHandler):
     def remember_test(self, group, member, result, ms):
         remember({"time": time.strftime("%H:%M:%S"), "group": group, "member": member,
                   "result": result, "ms": ms, "ask": "（页面测试）"}, count=False)
+
+    def timeout_suggest(self):
+        """
+        「按历史推荐」：拿调用记录里这个成员真实**跑通**的最长耗时，反推一个耐心值。
+
+        为什么用整轮耗时而不是首字：calls.jsonl 里只有整轮 ms，没有首字时间；
+        而首字一定早于整轮结束，所以「最长耗时 × 1.5」当首字耐心是保守上限——
+        只要它这么久内开过口，这个值就一定够用（慢的会被放大，快的不会被压低）。
+
+        只建议「比全局明显更慢」的成员（suggest=0 表示不用单独配）：否则人会被
+        一堆毫无意义的数字包围。样本少于 2 次也不给——一两次短请求推不出耐心值。
+        """
+        reload_config()
+        cfg = CONFIG
+        glob = member_timeout("\x00none", cfg)["silent"]
+        with LOG_LOCK:
+            rows = list(LOG)
+        per = {}
+        for x in rows:
+            m = x.get("member") or ""
+            if not m or not str(x.get("result") or "").startswith("成功"):
+                continue
+            ms = x.get("ms")
+            if not isinstance(ms, (int, float)) or ms <= 0:
+                continue
+            d = per.setdefault(m, {"n": 0, "max": 0})
+            d["n"] += 1
+            d["max"] = max(d["max"], int(ms))
+        live = {m for ms in (cfg.get("chains") or {}).values() for m in ms}
+        out = {}
+        for m, d in per.items():
+            if m not in live or d["n"] < 2:
+                continue
+            need = int(d["max"] / 1000.0 * 1.5) + 1       # 向上取整，别向下抹
+            need = max(5, min(need, 900))
+            out[m] = {"n": d["n"], "max_ms": d["max"],
+                      "suggest": need if need > glob else 0}
+        return self.send_json(200, {"ok": True, "global": int(glob), "members": out})
 
     def run_speed(self):
         # 测速同样占并发槽（跟 run_test 一个道理）
@@ -1212,7 +1257,24 @@ class Handler(BaseHTTPRequestHandler):
         tried = []
         t_start = time.time()
         total = float(cfg.get("chain_timeout") or 0)
-        self.deadline = (t_start + total) if total > 0 else 0
+        fuse = float(cfg.get("chain_fuse") or 0)
+        # 整组不设上限（chain_timeout=0）时用保险丝兜底：只为防"一个卡死的连接
+        # 永远占着并发槽"。熔断不算任何成员的错——它只是"这个请求到此为止"。
+        # 注意 budget() 只在 chain_timeout>0 时才压缩成员的耐心值，所以保险丝
+        # 模式下每个成员都能拿到自己完整的耐心值，不会被前面的人吃光时间。
+        if total > 0:
+            self.deadline = t_start + total
+            self.deadline_kind = "整组"
+        elif fuse > 0:
+            self.deadline = t_start + fuse
+            self.deadline_kind = "保险丝"
+        else:
+            self.deadline = 0
+            self.deadline_kind = ""
+        # hard_deadline 才是「真·整组上限」，只有 chain_timeout>0 时存在。
+        # 成员的读超时只认它——保险丝不该把正在开口的慢成员掐死，它只负责
+        # 「别再试下一个了」。这两个东西混用，慢模型就永远等不到自己的耐心值。
+        self.hard_deadline = (t_start + total) if total > 0 else 0
         ask = first_ask(body)
 
         rounds = 0
@@ -1224,6 +1286,7 @@ class Handler(BaseHTTPRequestHandler):
         retry_round = 0        # 「全挂后等几秒再回头」的轮数（也是独立计数器）
         rr_total, _retry_wait, _retry_mode = retry_policy(cfg)
         dead_set = {}          # 本轮已确认「换谁都没用」的成员（余额/鉴权/模型/请求）
+        fired_any = 0          # 整个请求一共真打出去几次（跨轮计数）
         last_request = None    # 上游说"你这个请求本身不行"时记下来，最后再透给客户端
         last_kind = ""         # 最后一次失败的类别，决定最后回给客户端的错误形状
         while True:
@@ -1232,8 +1295,10 @@ class Handler(BaseHTTPRequestHandler):
                 # 不用 i+1 计数：前面几个成员可能在冷却里被跳过，
                 # 那样 x-router-tries 会报"试了 3 个"，其实只打了 1 个。
                 if self.deadline and time.time() > self.deadline:
-                    tried.append("整组已超过 %s，不再继续" % human_left(total))
-                    log("整组超时，停止回退")
+                    lim = total if total > 0 else fuse
+                    tried.append("%s已到 %s，不再继续"
+                                 % (getattr(self, "deadline_kind", "整组"), human_left(lim)))
+                    log("%s到点，停止回退" % getattr(self, "deadline_kind", "整组"))
                     timed_out = True
                     break
                 if member in dead_set:
@@ -1244,6 +1309,22 @@ class Handler(BaseHTTPRequestHandler):
                     self.attempts.append({"member": member, "ok": False, "skip": True,
                                           "kind": dead_set[member], "why": why, "ms": 0})
                     continue
+                # ---- 时间不够就别派它上场 ----
+                # 剩余时间连它自己的耐心值都不够，派上去必然超时；然后我们会把
+                # 这个"自己没给够时间"造成的超时记成它坏了、冻它一下——这是最冤的一种。
+                # 「至少放过一个」（fired_any==0）是防呆：总时限设得比耐心值还小时，
+                # 不能让请求一个都不试就直接报错。
+                if self.deadline and fired_any > 0:
+                    left = self.deadline - time.time()
+                    need = member_timeout(member, cfg)["silent" if stream else "plain_first"]
+                    if left < need:
+                        why = ("%s只剩 %s，不够它开口（要 %s），这次没试它"
+                               % (getattr(self, "deadline_kind", "整组"),
+                                  human_left(left), human_left(need)))
+                        tried.append("%s（%s）" % (member, why))
+                        self.attempts.append({"member": member, "ok": False, "skip": True,
+                                              "kind": "", "why": why, "ms": 0})
+                        continue
                 tok = HEALTH.acquire(member)
                 if tok is None:
                     st = HEALTH.snapshot().get(member, {})
@@ -1265,6 +1346,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 自己的名额还没还，现数会把它自己算成「有人陪着」。
                 inf0 = HEALTH.inflight_of(member)
                 fired += 1
+                fired_any += 1
                 self.tries += 1
                 self.last_member = member      # 失败时也要能告诉客户端"最后试的是谁"
                 t0 = time.time()
@@ -1508,7 +1590,7 @@ class Handler(BaseHTTPRequestHandler):
             # 非流式是一口气把整个回答吐出来的，生成期间上游一个字节都不发是正常的
             # （尤其是思考型模型）。所以等首字节要宽容，但也不能无限——连上之后
             # 一声不吭，基本就是卡死了，早切下一个比让用户干等两分钟强。
-            first_wait = int(cfg.get("plain_first_timeout") or 90)
+            first_wait = int(member_timeout(member, cfg)["plain_first"])
             b = self.budget()          # 整组快没时间了，就别让这一个成员独占
             if b:
                 first_wait = int(max(2, min(first_wait, b)))
@@ -1517,10 +1599,12 @@ class Handler(BaseHTTPRequestHandler):
             if not first:
                 return False, "连上了但一个字都没返回", "transient"
             # 续读也要看整组 deadline：以前只看 request_timeout，单个成员能把
-            # 整组总时限拖爆（实测限 5 秒的组跑了 12 秒），后面的请求全在排队陪等
-            wait = float(cfg.get("request_timeout") or 180)
-            if self.deadline:
-                left = self.deadline - time.time()
+            # 整组总时限拖爆（实测限 5 秒的组跑了 12 秒），后面的请求全在排队陪等。
+            # 这里只认 hard_deadline：保险丝（chain_timeout=0 时的兜底）不该把
+            # 一个正在开口的慢成员掐死，它只负责拦住"再试下一个"。
+            wait = float(member_timeout(member, cfg)["request"])
+            if self.hard_deadline:
+                left = self.hard_deadline - time.time()
                 if left <= 2:
                     return False, "整组时间不够读完这个成员的返回", "transient"
                 wait = min(wait, left)
@@ -1652,8 +1736,10 @@ class Handler(BaseHTTPRequestHandler):
     def try_stream(self, member, body):
         log("试 %s（流式）" % member)
         cfg = self.cfg or CONFIG
-        silent = cfg.get("silent_timeout", 45)
-        total = cfg.get("request_timeout", 180)
+        # 这个成员的单独耐心值（"能用但慢"的模型不能跟全局一起被掐死）
+        mt = member_timeout(member, cfg)
+        silent = mt["silent"]
+        total = mt["request"]
         t0 = time.time()          # 自动测速：请求真正发出的时刻
         started, buf = False, []
         saw_content, think_buf, filled = False, [], False
@@ -1720,8 +1806,8 @@ class Handler(BaseHTTPRequestHandler):
         # deadline 不够时在 upstream() 之前就退出——先建连再检查会把已经发出
         # 请求的连接整个漏掉（旧版就栽在这，try_plain 用 with 是成对的）
         wait0 = float(silent)
-        if self.deadline:
-            left = self.deadline - time.time()
+        if self.hard_deadline:
+            left = self.hard_deadline - time.time()
             if left <= 2:
                 return False, "整组时间不够等这个成员出字", "transient"
             wait0 = max(2.0, min(wait0, left))
@@ -1747,7 +1833,7 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             if not cfg.get("dsml_wakeup", True):
                 return False
-            if self.deadline and self.deadline - time.time() <= 5:
+            if self.hard_deadline and self.hard_deadline - time.time() <= 5:
                 log("整组快到期，不再唤醒，直接收场")
                 return False
             woke += 1
@@ -1757,9 +1843,9 @@ class Handler(BaseHTTPRequestHandler):
                 resp.close()
             except Exception:
                 pass
-            q = float(cfg.get("silent_timeout") or 45)
-            if self.deadline:
-                q = max(2.0, min(q, self.deadline - time.time()))
+            q = float(member_timeout(member, cfg)["silent"])
+            if self.hard_deadline:
+                q = max(2.0, min(q, self.hard_deadline - time.time()))
             new = self._dsml_wake(member, body, "", cfg, q)
             if new is None:
                 return False

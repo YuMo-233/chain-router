@@ -250,7 +250,12 @@ def probe_once(member, cfg, stream):
             "max_tokens": mt, "temperature": 0}
     # 总时限：正常模型几秒就完；思考型模型想了 90 秒还没完就掐，
     # 不然一次测速可能挂好几分钟，还把费用拖到不可控
-    cap = int(min(float(cfg.get("request_timeout") or 180), SPEED_TOTAL_CAP))
+    mt = member_timeout(member, cfg)
+    # 总时限：正常模型几秒就完；思考型/慢模型想了半天还没完就掐，
+    # 不然一次测速可能挂好几分钟，还把费用拖到不可控。
+    # 慢成员的耐心值比 SPEED_TOTAL_CAP 大时，上限跟着它抬——否则测速会把
+    # "只是慢"的成员一律掐成半截读数，和真实请求的判定又对不上。
+    cap = int(min(mt["request"], max(float(SPEED_TOTAL_CAP), mt["silent"])))
     deadline = time.time() + cap
     cut = False
     cut_why = ""
@@ -276,7 +281,7 @@ def probe_once(member, cfg, stream):
                     break
                 # readline 本身也能把人挂住：每次都把 socket 超时收紧到
                 # 「剩余总时限」以内，到点必断，不会偷偷多挂一个 silent_timeout
-                read_timeout(resp, min(left, float(cfg.get("silent_timeout") or 45)))
+                read_timeout(resp, min(left, mt["silent"]))
                 try:
                     line = resp.readline()
                 except (TimeoutError, socket.timeout):
@@ -331,7 +336,7 @@ def probe_once(member, cfg, stream):
             left = deadline - time.time()
             if left <= 0:
                 raise MeasureAbort("思考/生成超过 %d 秒被掐断，量不出速度" % cap)
-            read_timeout(resp, min(left, float(cfg.get("plain_first_timeout") or 90)))
+            read_timeout(resp, min(left, mt["plain_first"]))
             try:
                 data = json.loads(resp.read().decode("utf-8", "ignore"))
             except (TimeoutError, socket.timeout):

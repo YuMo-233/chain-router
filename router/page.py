@@ -1075,7 +1075,7 @@ function viewSettings(){
     row("流式首字超时","流式回答多久没吐出第一个字，就判定这个模型死了、换下一个","silent_timeout","秒")+
     row("非流式首字超时","一次性回答（stream=false）多久没回音就换人","plain_first_timeout","秒")+
     row("单次读取超时","一个成员最长读多久","request_timeout","秒")+
-    row("整组总时限","一组试下来最多花多久，超了就不试了，直接报错","chain_timeout","秒")+
+    row("整组总时限","一组试下来最多花多久，超了就不试了。填 0 = <b>不限</b>（慢模型排在后面时不会被前面的人吃光时间），兜底交给「高级 → 保险丝」","chain_timeout","秒")+
   '</div></div>';
 
   h+='<div class="card"><div class="card-h"><b>服务</b></div><div class="card-b">'+
@@ -1225,6 +1225,50 @@ function viewSettings(){
         '测速不该比正经请求还费额度。读数里算上了等首字的时间，反映的是"这一轮实际有多快"。'+
         '结果存在 speed.json，重启后还在；到「路由组」页，在成员那一行点「测速」就行。</div>'+
     '</div></div>';
+
+  // ---- 慢模型的耐心值 ----
+  // 有的模型能用但慢（qodercn 那种开口要 60 秒）。全局首字超时是 45 秒（流式），
+  // 它必然被掐死；而「测试」按钮走非流式、等得更久——于是"测试能通、真用就挂"。
+  var tbm=c.timeout_by_member||{};
+  h+='<div class="card"><div class="card-h"><b>慢模型的耐心值</b>'+
+      '<span class="grow"></span><span class="dim2" style="font-size:11.5px">默认跟随全局，只给慢的单独放宽</span></div>'+
+    '<div class="card-b">'+
+      '<div class="hint" style="margin-bottom:10px">全局首字超时是 <b>'+esc(c.silent_timeout)+' 秒</b>（流式）/<b>'+
+        esc(c.plain_first_timeout)+' 秒</b>（非流式）。慢模型在这段时间里还没开口，就会被判死、换人、记一笔——'+
+        '而它其实只是慢。这里给它单独一个更大的耐心值，别的成员不受影响。<br>'+
+        '「按历史推荐」会翻调用记录里这个成员真实跑通的耗时，给一个够用的值（拿不到样本就不会乱填）。</div>'+
+      (allm.length?
+      '<div class="flexrow" style="flex-wrap:wrap">'+
+        '<select class="inp cdsel" id="tmsel">'+
+          allm.map(function(m){ return '<option value="'+esc(m)+'">'+esc(m)+'</option>'; }).join("")+
+        '</select>'+
+        '<div class="numwrap"><input class="inp" id="tmnum" type="number" min="1" max="900" placeholder="例如 90">'+
+          '<span class="unit">秒</span></div>'+
+        '<button class="btn" data-act="add-tm">添加</button>'+
+        '<button class="btn op" data-act="suggest-tm" title="按调用记录里真实跑通的耗时算建议值，填进下面这几条">按历史推荐</button>'+
+      '</div>':'<div class="hint">还没有可选的模型（先建路由组并加成员）。')+
+      (Object.keys(tbm).length?'<div style="margin-top:10px">'+Object.keys(tbm).map(function(m){
+        var v=tbm[m]||{};
+        var txt="首字 "+esc(v.silent||v.plain_first||"?")+" 秒";
+        if(v.request) txt+=" / 整轮最多 "+esc(v.request)+" 秒";
+        return '<span class="chip" style="cursor:default" title="只影响这个成员，不影响全局超时">'+esc(m)+' → '+txt+
+          '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-tm" data-member="'+esc(m)+'" title="删掉这条，改回跟随全局超时">删除</button></span>';
+      }).join("")+'</div>':'')+
+    '</div></div>';
+
+  // ---- 高级（低频、偏技术，折叠起来） ----
+  h+='<div class="card"><div class="card-h"><b>高级</b><span class="grow"></span>'+
+      '<span class="dim2" style="font-size:11.5px">低频、偏技术，不确定就别动</span></div>'+
+    '<div class="card-b"><details><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">展开这几项</summary>'+
+      '<div style="margin-top:14px">'+
+        '<div class="field"><label>全挂后等多久再回头</label><div class="seg">'+
+          '<button data-act="seg" '+P("retry_wait_mode")+' data-val="short" class="'+(c.retry_wait_mode!=="soonest"?"on":"")+'">只等几秒的（推荐）</button>'+
+          '<button data-act="seg" '+P("retry_wait_mode")+' data-val="soonest" class="'+(c.retry_wait_mode==="soonest"?"on":"")+'">等到最近解冻</button>'+
+        '</div><div class="hint">只等几秒的：解冻时间超过上面的「回头前最多等」就直接报错，让客户端自己退避。'+
+          '等到最近解冻：哪怕要等十几秒也等，上限还是「回头前最多等」。</div></div>'+
+        row("抖动后降权多久","抖一下不记故障，只是这段时间它排在队尾。0 = 关掉降权（退回「一次失败就记一笔」）","demote_seconds","秒")+
+        row("保险丝","整组总时限填 0（不限）时才生效：只为防一个卡死的连接永远占着并发槽。到点停止回退，不记任何成员失败","chain_fuse","秒")+
+      '</div></details></div></div>';
 
   h+='<div class="card"><div class="card-h"><b>隐私</b></div><div class="card-b">'+
     '<div class="field"><label>概览页「问的什么」怎么显示</label>'+
@@ -1689,11 +1733,14 @@ function localCheck(){
   if(!(c.max_concurrency>=1))
     e.push({msg:"同时进行的请求数至少是 1",tab:"settings",path:["max_concurrency"]});
   var TN={queue_timeout:"排队最多等",silent_timeout:"流式首字超时",plain_first_timeout:"非流式首字超时",
-          request_timeout:"单次读取超时",chain_timeout:"整组总时限"};
+          request_timeout:"单次读取超时"};
   Object.keys(TN).forEach(function(k){
     if(!(Number(c[k])>0))
       e.push({msg:TN[k]+"要大于 0 秒",tab:"settings",path:[k]});
   });
+  // 整组总时限允许 0：0 = 不限（超时交给保险丝），这是刻意的，不算填错
+  if(!(Number(c.chain_timeout)>=0))
+    e.push({msg:"「整组总时限」填 0 表示不限，填 0 或正数都行",tab:"settings",path:["chain_timeout"]});
   var cd=c.cooldown||{};
   ["quota","auth","transient","other"].forEach(function(k){
     var v=cd[k]; if(!v) return;
@@ -2293,6 +2340,38 @@ document.addEventListener("click", async function(ev){
   if(act==="del-cc"){
     if(c.concurrency_by_member) delete c.concurrency_by_member[b.dataset.member];
     touch(); render(); return;
+  }
+  if(act==="add-tm"){
+    var tsel=$("#tmsel"), tnumEl=$("#tmnum");
+    var tm=tsel?tsel.value:"";
+    var tn=parseInt(tnumEl?tnumEl.value:"",10);
+    if(!tm){ toast("先选一个模型","bad"); return; }
+    if(!(tn>=1&&tn<=900)){ toast("填 1 ~ 900 之间的秒数","bad"); if(tnumEl) tnumEl.focus(); return; }
+    if(!c.timeout_by_member) c.timeout_by_member={};
+    // 页面只填"首字耐心"，流式和非流式都按它来（细分 request 留给人手改 config.json）
+    c.timeout_by_member[tm]={silent:tn, plain_first:tn};
+    touch(); render();
+    toast("已给 "+tm+" 单独设成首字耐心 "+tn+" 秒 · 保存后生效","ok");
+    return;
+  }
+  if(act==="del-tm"){
+    if(c.timeout_by_member) delete c.timeout_by_member[b.dataset.member];
+    touch(); render(); return;
+  }
+  if(act==="suggest-tm"){
+    fetch("/_timeout_suggest",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"})
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        var ms=(j&&j.members)||{};
+        var hit=Object.keys(ms).filter(function(m){ return ms[m]&&ms[m].suggest>0; });
+        if(!hit.length){ toast("调用记录里还没有「明显偏慢」的成功样本，先手动填一个吧","bad"); return; }
+        if(!c.timeout_by_member) c.timeout_by_member={};
+        hit.forEach(function(m){ c.timeout_by_member[m]={silent:ms[m].suggest, plain_first:ms[m].suggest}; });
+        touch(); render();
+        toast("按历史给 "+hit.length+" 个模型填了耐心值（最慢一次 "+Math.round(hit.reduce(function(a,m){ return Math.max(a,ms[m].max_ms); },0)/100)/10+" 秒）· 保存后生效","ok");
+      })
+      .catch(function(e){ toast("没连上服务："+e,"bad"); });
+    return;
   }
   if(act==="forget-cc"){
     var fm=b.dataset.member||"";
