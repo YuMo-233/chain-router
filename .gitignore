@@ -15,6 +15,11 @@ runtime/
 __pycache__/
 *.pyc
 
-# 工具目录
+# 工具目录（编辑器/代理的本地工作区，含会话记忆与 worktree）
+.claude/
 .codebuddy/
 .workbuddy/
+
+# 临时文件
+*.tmp
+tmp/

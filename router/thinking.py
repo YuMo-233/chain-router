@@ -44,10 +44,10 @@ def thinking_text(msg):
     return t if isinstance(t, str) else ""
 
 
-# 有些渠道（kilo 免费池的 Nemotron 等）不给独立的思考字段，
+# 有些渠道（免费池的 Nemotron 类模型等）不给独立的思考字段，
 # 而是把思考用 <think>…</think> 标签直接写进正文。这边把标签剥出来
 # 挪进 reasoning_content（DeepSeek / o 系列的标准字段），客户端就能
-# 折叠收纳，正文只剩干净的回答。OFM 的免费车道上游没这个问题，
+# 折叠收纳，正文只剩干净的回答。也有些上游没这个问题，
 # 所以它没做这一步——这不是谁做错了，是上游给的形状不一样。
 # 标签家族：不止 <think>——有的模型/托管栈用 <thinking>、<thought>、
 # <reasoning>、<reasoning_scratchpad>（openclaude 项目同款清单）。
@@ -283,7 +283,7 @@ def split_embedded_think(data):
 
 
 # ------------------------------------------------------------ DSML 残片过滤
-# DeepSeek V4 系（含 OFM、trae 这些中转）用一套内部标记 DSML 表示工具调用：
+# DeepSeek V4 系（不少中转都在用）用一套内部标记 DSML 表示工具调用：
 #     <｜｜DSML｜｜ tool_calls> … <｜｜DSML｜｜ invoke name="x"> … </｜｜DSML｜｜ invoke>
 # 上游该把这套标记解析成结构化的 tool_calls 再删掉，但流式场景下常常只解析掉
 # 开头、把**收尾的几个闭合标签**漏进正文（vLLM 的 issue #40801 / PR #40805 就

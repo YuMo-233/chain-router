@@ -27,27 +27,29 @@ from .health import *
 from .speed import speed_max_tokens
 from . import members      # 热重载后成员改名：快照的键也要跟着搬
 
+# 首次启动没有 config.json 时，照着这份生成一份能打开的示例。
+# 内容刻意保持中性：任意 OpenAI 兼容上游都能套，别把某家的真实地址写死进来。
 DEMO_CONFIG = {
     "listen_port": 18800,
     "listen_key": "sk-my-router",
     "providers": {
-        "kilo": {"base": "https://api.kilo.ai/api/gateway/v1", "key": "", "label": "Kilo 免费池"},
-        "ofm":  {"base": "http://127.0.0.1:18900/v1", "key": "ofm-xxxx", "label": "本机 OFM"},
-        "trae": {"base": "http://127.0.0.1:8326/v1", "key": "", "label": "TRAE 渠道"}
+        "provider-a": {"base": "https://api.example-a.com/v1", "key": "", "label": "上游 A"},
+        "provider-b": {"base": "https://api.example-b.com/v1", "key": "", "label": "上游 B"},
+        "local":      {"base": "http://127.0.0.1:8000/v1", "key": "", "label": "本机服务"}
     },
 
     "chains": {
-        "df-ofm": [
-            "kilo/nvidia/nemotron-3-ultra-550b-a55b:free",
-            "kilo/nvidia/nemotron-3.5-lightning:free"
+        "demo": [
+            "provider-a/model-x",
+            "provider-b/model-y"
         ]
     },
 
     "aliases": {
-        "gpt-4o": "df-ofm",
-        "claude-3-5-sonnet": "df-ofm"
+        "gpt-4o": "demo",
+        "claude-3-5-sonnet": "demo"
     },
-    "default_chain": "df-ofm",
+    "default_chain": "demo",
 
     "silent_timeout": 45,
     "plain_first_timeout": 90,
@@ -189,7 +191,7 @@ def normalize(cfg):
     """
     把「能读成 JSON 但根本没法用」的写法挑出来。
     最常见的两种翻车：
-      "chains": {"a": "kilo/xxx"}   —— 字符串会被当成"一个字一个成员"去遍历
+      "chains": {"a": "prov/xxx"}   —— 字符串会被当成"一个字一个成员"去遍历
       "max_concurrency": 0          —— Semaphore(0) 之后所有请求永远排不上
     返回 (cfg, 问题列表)。能自动纠正的就地纠正，纠不了的报出来。
     """

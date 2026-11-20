@@ -79,12 +79,12 @@ check("logWhen 不是今天的带日期", /^\d+\/\d+ \d\d:\d\d$/.test(f.logWhen(
 
 // ---- 展开明细 attemptsRow ----
 const row1 = {
-  ts: 100, time: "10:00:00", group: "g", member: "ofm/trae", result: "成功", ms: 1200,
+  ts: 100, time: "10:00:00", group: "g", member: "prov/model-b", result: "成功", ms: 1200,
   ok: true,
   attempts: [
-    { member: "ofm/raccoon", ok: false, kind: "quota", why: "频率超限", ms: 900 },
-    { member: "ofm/loomy", ok: false, skip: true, kind: "", why: "冷却中，还要 40 秒", ms: 0 },
-    { member: "ofm/trae", ok: true, kind: "", why: "", ms: 1200 },
+    { member: "prov/model-c", ok: false, kind: "quota", why: "频率超限", ms: 900 },
+    { member: "prov/model-d", ok: false, skip: true, kind: "", why: "冷却中，还要 40 秒", ms: 0 },
+    { member: "prov/model-b", ok: true, kind: "", why: "", ms: 1200 },
   ],
 };
 const h1 = f.attemptsRow(row1);
@@ -104,7 +104,7 @@ check("旧记录没明细时给一句人话", h2.includes("旧记录"));
 
 const longWhy = "HTTP 504 " + "x".repeat(200);
 const h3 = f.attemptsRow({ time:"t", ts:2, attempts:[
-  {member:"ofm/a", ok:false, kind:"transient", why:longWhy, ms:5}]});
+  {member:"prov/a", ok:false, kind:"transient", why:longWhy, ms:5}]});
 check("超长错误页在屏幕上截短", (function(){
   // title 属性里本来就存着全文，所以要取 <span class="attw" ...> 和 </span> 之间那段可见文字
   const m = h3.match(/<span class="attw"[^>]*>([\s\S]*?)<\/span>/);
@@ -125,18 +125,18 @@ check("徽标写「转了 1 次 · 跳过 1 个」", mA.badge === "转了 1 次 
 check("转过人的行能点开", mA.canopen === true);
 
 // 真实踩到的反例：3 条明细里 2 条是冷却跳过，只真打了 1 个而且成功
-const allSkip = { ts: 9, time: "02:37:29", member: "ofm/trae", ok: true, result: "成功",
+const allSkip = { ts: 9, time: "02:37:29", member: "prov/model-b", ok: true, result: "成功",
   attempts: [
-    { member: "ofm/particle-ai/x", ok: false, skip: true, why: "冷却中，还要 57 秒", ms: 0 },
-    { member: "ofm/raccoon/y", ok: false, skip: true, why: "冷却中，还要 13 秒", ms: 0 },
-    { member: "ofm/trae", ok: true, ms: 2750 }] };
+    { member: "prov/model-e/x", ok: false, skip: true, why: "冷却中，还要 57 秒", ms: 0 },
+    { member: "prov/model-c/y", ok: false, skip: true, why: "冷却中，还要 13 秒", ms: 0 },
+    { member: "prov/model-b", ok: true, ms: 2750 }] };
 const mB = f.logMeta(allSkip);
 check("跳过不算「转了」", mB.turns === 0 && mB.skips === 2, JSON.stringify(mB));
 check("只有跳过时徽标只写跳过", mB.badge === "跳过 2 个", mB.badge);
-check("只有跳过时也能点开（不然不知道为啥直接跳到 trae）", mB.canopen === true);
+check("只有跳过时也能点开（不然不知道为啥直接跳到 model-b）", mB.canopen === true);
 
 // 一次过、没换人、没跳过：点开只有一条没信息，不该能点
-const mC = f.logMeta({ attempts: [{ member: "ofm/trae", ok: true, ms: 800 }] });
+const mC = f.logMeta({ attempts: [{ member: "prov/model-b", ok: true, ms: 800 }] });
 check("一次过的不带徽标", mC.badge === "", mC.badge);
 check("一次过的不能点开", mC.canopen === false);
 check("一次就失败的行能点开",

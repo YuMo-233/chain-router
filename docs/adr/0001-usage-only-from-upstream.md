@@ -5,7 +5,7 @@
 `stream_options.include_usage`**。
 
 估算的输入 token 和账单差得远，摆在「成本」这个语境里比留白更误导；而实测这条
-链路裸流式的末帧本来就带完整 usage（七牛云：`prompt_tokens 33 / completion_tokens 8
+链路裸流式的末帧本来就带完整 usage（实测样本：`prompt_tokens 33 / completion_tokens 8
 / total_tokens 41`），主动加字段只会给「个别上游不认识这个字段 → 400」多开一道口子，
 而 400 在这个项目里是要换人的信号，代价比缺一列数字大得多。
 
