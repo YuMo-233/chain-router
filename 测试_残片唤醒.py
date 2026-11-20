@@ -83,7 +83,7 @@ def run_router(tmp):
     c["fail_threshold"] = 99
     json.dump(c, open(cp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
-    p = subprocess.Popen([sys.executable, "-X", "utf8", "chain_router.py"],
+    p = subprocess.Popen([sys.executable, "-X", "utf8", "chain_router.py", "--no-browser"],
                          cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
     time.sleep(2.5)
     return p

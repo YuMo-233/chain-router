@@ -67,7 +67,7 @@ json.dump({"listen_port": RT_PORT, "listen_key": "t0k", "silent_timeout": 10,
 up = ThreadingHTTPServer(("127.0.0.1", UP_PORT), Up)
 threading.Thread(target=up.serve_forever, daemon=True).start()
 env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
-proc = subprocess.Popen([sys.executable, "-X", "utf8", "chain_router.py"], cwd=tmp,
+proc = subprocess.Popen([sys.executable, "-X", "utf8", "chain_router.py", "--no-browser"], cwd=tmp,
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
 try:
     time.sleep(2.5)
@@ -100,7 +100,7 @@ finally:
     up.shutdown()
 
 # 重启后记录还在
-proc2 = subprocess.Popen([sys.executable, "-X", "utf8", "chain_router.py"], cwd=tmp,
+proc2 = subprocess.Popen([sys.executable, "-X", "utf8", "chain_router.py", "--no-browser"], cwd=tmp,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
 up2 = ThreadingHTTPServer(("127.0.0.1", UP_PORT), Up)
 threading.Thread(target=up2.serve_forever, daemon=True).start()

@@ -18,6 +18,10 @@ chain_router.py —— 路由组服务（单文件，纯 Python 标准库，无�
 
 看有哪些模型：  python chain_router.py --models
 
+不想自动弹状态页：python chain_router.py --no-browser
+    （双击 .bat / 命令行手敲时会自动打开；被脚本或测试拉起来时不打开——
+      stdout 不是终端就算脚本，这条规则写在 server.want_open_browser 里）
+
 设计要点（都是为"怪失败"和"日常好用"准备的）：
     1. 顺序回退，前一个失败才试下一个，不并发轰炸上游。
     2. 每个模型有健康记录：失败后进入冷却，冷却期内直接跳过，不会反复撞。

@@ -144,7 +144,7 @@ ERR = open(os.path.join(tmp, "err.log"), "ab")
 
 
 def start_router():
-    return subprocess.Popen([sys.executable, "-X", "utf8", "chain_router.py"], cwd=tmp,
+    return subprocess.Popen([sys.executable, "-X", "utf8", "chain_router.py", "--no-browser"], cwd=tmp,
                             stdout=OUT, stderr=ERR, creationflags=0x00000008 | 0x00000200)
 
 

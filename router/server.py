@@ -2364,6 +2364,26 @@ def print_models(keyword=""):
         print("   python chain_router.py --models nemotron")
 
 
+def want_open_browser(argv=None, isatty=None):
+    """启动时要不要自动弹状态页。只有「用户亲手启动」这一种情况才开：
+
+      · 传了 --no-browser 或设了 CHAIN_ROUTER_NO_BROWSER=1 → 不开（测试/脚本/自动重启用）
+      · stdout 不是终端 → 不开。被回归脚本拉起来的实例 stdout 都指向文件或管道，
+        跑一遍冒烟弹七八个标签页纯属骚扰；双击 .bat / 命令行手敲才有终端
+
+    单独提出来是为了能测：main() 里那行 `if` 挂着一堆全局态，测不了。
+    """
+    argv = sys.argv if argv is None else argv
+    if "--no-browser" in (argv or []) or os.environ.get("CHAIN_ROUTER_NO_BROWSER"):
+        return False
+    if isatty is None:
+        try:
+            isatty = bool(sys.stdout.isatty())
+        except Exception:
+            isatty = False
+    return bool(isatty)
+
+
 def main():
     try:                                    # Windows 控制台默认不是 UTF-8，中文/log 会炸
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -2376,6 +2396,9 @@ def main():
         i = sys.argv.index(flag)
         kw = sys.argv[i + 1] if len(sys.argv) > i + 1 and not sys.argv[i + 1].startswith("-") else ""
         return print_models(kw)
+
+    # 自动开浏览器只认「你亲手启动」这一种情况（判据见 want_open_browser）
+    want_browser = want_open_browser()
 
     if not os.path.exists(CONFIG_PATH):
         demo = dict(DEMO_CONFIG)
@@ -2439,7 +2462,7 @@ def main():
             print("启动失败：%s" % e)
         return
 
-    if CONFIG.get("open_browser", True):
+    if CONFIG.get("open_browser", True) and want_browser:
         def _open():
             time.sleep(1.0)
             try:

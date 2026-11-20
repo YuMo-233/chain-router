@@ -176,7 +176,7 @@ up = ThreadingHTTPServer(("127.0.0.1", UP_PORT), Up)
 threading.Thread(target=up.serve_forever, daemon=True).start()
 OUT = open(os.path.join(tmp, "out.log"), "ab")
 ERR = open(os.path.join(tmp, "err.log"), "ab")
-proc = subprocess.Popen([sys.executable, "-X", "utf8", "chain_router.py"], cwd=tmp,
+proc = subprocess.Popen([sys.executable, "-X", "utf8", "chain_router.py", "--no-browser"], cwd=tmp,
                         stdout=OUT, stderr=ERR, creationflags=0x00000008 | 0x00000200)
 
 
