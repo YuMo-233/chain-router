@@ -703,13 +703,32 @@ def explain(err):
 
 # ------------------------------------------------------------ 用量
 
+def pick_like(d, name):
+    """从嵌套对象里取一个非负整数（usage_fields 的内部小工具）。"""
+    v = d.get(name)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return int(v) if v >= 0 else None
+
+
 def usage_fields(u):
-    """把上游的 usage 拆成页面要的三件套：输入 / 输出 / 合计。
+    """把上游的 usage 拆成页面要的四件套：输入 / 输出 / 合计 / 缓存命中。
 
     只认上游真报的数字，缺就是缺（页面显示「—」）。绝不拿字符数估算输入
     token——估出来的数和账单差得远，看多了反而对成本判断更没底。
-    字段名各家不完全一样（prompt_tokens / input_tokens 都见过），先按常见
-    顺序找第一个有效值；总数没报就自己加，报了就以它为准（有的家总数含缓存）。
+
+    输入口径统一成「一共喂进去多少」，各家的分歧在这里归一：
+      - OpenAI / DeepSeek：prompt_tokens 本来就含缓存命中的部分，原样用
+      - Anthropic：input_tokens 不含缓存，要把 cache_read + cache_creation 加回来
+    不归一的话，同一段 5000 token 的输入 Anthropic 报 200、OpenAI 报 5000，
+    横向比会以为 Anthropic 便宜，其实只是记账方式不同。
+
+    缓存命中字段（业界没有统一规范，四家的名字和位置都不一样）：
+      - OpenAI：prompt_tokens_details.cached_tokens
+      - Anthropic：cache_read_input_tokens（顶层平铺）
+      - DeepSeek：prompt_cache_hit_tokens
+      - Gemini：cachedContentTokenCount
+    都没报就只留 tin/tout/ttot，页面那一列显示「—」，不自己瞎算。
     """
     if not isinstance(u, dict):
         return {}
@@ -726,15 +745,38 @@ def usage_fields(u):
     tin = pick("prompt_tokens", "input_tokens")
     tout = pick("completion_tokens", "output_tokens")
     ttot = pick("total_tokens")
+
+    # 缓存命中的输入 token：四家四个名字，嵌套的那家单独拆
+    det = u.get("prompt_tokens_details")
+    cached = None
+    if isinstance(det, dict):
+        cached = pick_like(det, "cached_tokens")
+    if cached is None:
+        cached = pick("prompt_cache_hit_tokens", "cachedContentTokenCount")
+    if cached is None:
+        cached = pick("cache_read_input_tokens")     # Anthropic 的「读」就是命中
+    cache_read = pick("cache_read_input_tokens")
+    cache_write = pick("cache_creation_input_tokens")
+
     out = {}
     if tin is not None:
-        out["tin"] = tin
+        # Anthropic 的 input_tokens 不含缓存那部分，加回去才和别家同口径。
+        # 只看 cache_read/cache_write：那两个字段是 Anthropic 独有的，
+        # 说明它的 tin 是不含缓存的；OpenAI/DeepSeek 没有这两个字段，
+        # tin 已经含缓存，再加就成了双计。
+        extra = (cache_read or 0) + (cache_write or 0)
+        out["tin"] = tin + extra
+    elif cached is not None:
+        # 只报了缓存没报输入（罕见）：至少留个能看的数
+        out["tin"] = cached
     if tout is not None:
         out["tout"] = tout
+    if cached is not None and cached > 0:
+        out["tcache"] = cached
     if ttot is not None:
         out["ttot"] = ttot
-    elif tin is not None and tout is not None:
-        out["ttot"] = tin + tout
+    elif "tin" in out and tout is not None:
+        out["ttot"] = out["tin"] + tout
     return out
 
 

@@ -66,6 +66,32 @@ check("布尔值不当数字", usage_fields({"completion_tokens": True}) == {},
 check("负数当没报", usage_fields({"completion_tokens": -1}) == {})
 check("字符串数字不信任", usage_fields({"prompt_tokens": "1200"}) == {})
 
+print("---- 缓存命中：四家四个名字 + 输入口径归一 ----")
+u = usage_fields({"prompt_tokens": 1200, "completion_tokens": 200,
+                  "prompt_tokens_details": {"cached_tokens": 1024}})
+check("OpenAI 嵌套 cached_tokens", u.get("tcache") == 1024 and u.get("tin") == 1200, u)
+check("OpenAI 的输入不含缓存（本来就算进去了）", u.get("ttot") == 1400, u)
+
+u = usage_fields({"prompt_tokens": 5000, "completion_tokens": 300,
+                  "prompt_cache_hit_tokens": 4800, "prompt_cache_miss_tokens": 200})
+check("DeepSeek 平铺 prompt_cache_hit_tokens", u.get("tcache") == 4800, u)
+
+u = usage_fields({"input_tokens": 200, "output_tokens": 50,
+                  "cache_read_input_tokens": 1800, "cache_creation_input_tokens": 248})
+check("Anthropic：输入归一成含缓存总量",
+      u.get("tin") == 2248 and u.get("tcache") == 1800 and u.get("ttot") == 2298, u)
+
+u = usage_fields({"prompt_tokens": 900, "completion_tokens": 100,
+                  "cachedContentTokenCount": 700})
+check("Gemini 驼峰 cachedContentTokenCount", u.get("tcache") == 700, u)
+
+u = usage_fields({"prompt_tokens": 100, "completion_tokens": 10,
+                  "prompt_tokens_details": {"cached_tokens": 0}})
+check("命中 0 不出 tcache（省得满屏 0）", "tcache" not in u, u)
+
+u = usage_fields({"prompt_tokens": 100, "completion_tokens": 10})
+check("没报缓存就没有 tcache 字段", "tcache" not in u and u.get("tin") == 100, u)
+
 
 # ---------------------------------------------------------------- 端到端
 class Up(BaseHTTPRequestHandler):

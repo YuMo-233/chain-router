@@ -597,9 +597,10 @@ class Handler(BaseHTTPRequestHandler):
                      "ask": ask_view(x.get("ask")), "member": x.get("member") or "",
                      "result": x.get("result") or "", "ms": x.get("ms") or 0,
                      "tok": x.get("tok") or 0, "ts": x.get("ts") or 0,
-                     # 这次请求的用量（输入/输出/合计）。老记录只有 tok，
+                     # 这次请求的用量（输入/输出/合计/缓存命中）。老记录只有 tok，
                      # 这里照样原样给 null——页面据此显示「—」，不拿 0 冒充
                      "tin": x.get("tin"), "tout": x.get("tout"),
+                     "tcache": x.get("tcache"),
                      "ttot": x.get("ttot"), "est": bool(x.get("est")),
                      "ok": x.get("ok"),
                      # 内部的每次尝试：点开这一行才看，不点就是一个数字
@@ -1112,6 +1113,7 @@ class Handler(BaseHTTPRequestHandler):
                         "result": x.get("result") or "", "ms": x.get("ms") or 0,
                         "tok": x.get("tok") or 0, "ts": x.get("ts") or 0,
                         "tin": x.get("tin"), "tout": x.get("tout"),
+                        "tcache": x.get("tcache"),
                         "ttot": x.get("ttot"), "est": bool(x.get("est")),
                         "ok": x.get("ok"),
                         "tries": len(x.get("attempts") or []),

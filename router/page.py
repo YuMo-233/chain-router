@@ -855,6 +855,7 @@ function mhistRowHtml(x, ri){
     '<td class="num dim2">'+x.ms+'ms</td>'+
     tokCell(tk&&tk.tin,"tokio",x,"输入")+
     tokCell(tk&&tk.tout,"tokio",x,"输出",estOut)+
+    tokCell(tk&&tk.cache,"tokio",x,"缓存命中",false,tokCacheWhy(x))+
     tokCell(tk&&tk.tot,"tot",x,"合计")+
     '</tr>'+
     (open?attemptsRow(x):"");
@@ -906,7 +907,9 @@ function renderMhist(){
       '<span class="mhist-hint">按时间倒序，最新在上。点带「转了 N 次 / 跳过 M 个」的行能展开内部明细。</span></div>'+
       '<div class="tw"><table><tr><th>时间</th><th>组</th><th class="hs">问的什么</th>'+
         '<th>结果</th><th class="num">耗时</th>'+
-        '<th class="num tokio">输入</th><th class="num tokio">输出</th><th class="num">合计</th></tr>'+
+        '<th class="num tokio">输入</th><th class="num tokio">输出</th>'+
+        '<th class="num tokio" title="这次输入里有多少 token 是从上游缓存读的（上游报的，不估算）">缓存</th>'+
+        '<th class="num">合计</th></tr>'+
       s.rows.map(function(x,ri){ return mhistRowHtml(x,ri); }).join("")+
       '</table></div>';
   }
@@ -948,9 +951,10 @@ function fmtTok(n){
 function tokOf(x){
   var out=(x.tout!=null?x.tout:(x.tok?x.tok:null));
   var tin=(x.tin!=null?x.tin:null);
+  var cache=(x.tcache!=null&&x.tcache>0?x.tcache:null);
   var tot=(x.ttot!=null?x.ttot:((tin!=null&&out!=null)?(Number(tin)+Number(out)):null));
-  if(tin==null&&out==null&&tot==null) return null;
-  return {tin:tin, tout:out, tot:tot};
+  if(tin==null&&out==null&&tot==null&&cache==null) return null;
+  return {tin:tin, tout:out, cache:cache, tot:tot};
 }
 /* 这一格为什么是空的：没跑完 / 老记录 / 上游就是没报——三种原因不能混成一句 */
 function tokMissWhy(x){
@@ -959,10 +963,17 @@ function tokMissWhy(x){
     return "这条记录早于 token 统计，只补得出输出数";
   return "上游没在这次响应里报用量";
 }
-function tokCell(v, cls, x, label, est){
+/* 缓存那一列为什么是空的：上游压根没报这个字段，最常见的真相是
+   中转站把它丢了——不是这次真的一次都没命中。 */
+function tokCacheWhy(x){
+  if(x.ok===false) return "这次请求没跑完，上游没报用量";
+  if(x.tin==null&&x.ttot==null&&x.tout==null) return "这条记录早于 token 统计";
+  return "上游这次没报缓存命中数（不一定是没命中，可能是中转站没透传这个字段）";
+}
+function tokCell(v, cls, x, label, est, missWhy){
   var s=fmtTok(v), k="num"+(cls?" "+cls:"");
   if(!s) return '<td class="'+k+'"><span class="dim2" title="'+
-                esc(tokMissWhy(x))+'">—</span></td>';
+                esc(missWhy||tokMissWhy(x))+'">—</span></td>';
   var why=(est?"上游没报输出 token，这是按字数估的，只当参考：":"")+label+" "+v+" token";
   return '<td class="'+k+'" title="'+esc(why)+'">'+(est?"≈":"")+s+'</td>';
 }
@@ -977,7 +988,7 @@ function attemptsRow(x, lp){
   var seen={}, mcount=0;
   list.forEach(function(a){ if(a.member&&!seen[a.member]){ seen[a.member]=1; mcount++; } });
   var extra = list.length>mcount ? ("，共打了 "+list.length+" 次") : "";
-  var h='<tr class="logdetail"><td colspan="9"><div class="attbox">'+
+  var h='<tr class="logdetail"><td colspan="10"><div class="attbox">'+
         '<div class="atth">这次请求内部试了 '+mcount+' 个'+extra+'（从上往下按先后顺序）</div>';
   list.forEach(function(a,i){
     var cls = a.skip ? "dim2" : (a.ok ? "ok" : "bad");
@@ -1113,8 +1124,9 @@ function viewOverview(){
   var lp=logPageState();
   h+='<div class="tw"><table><tr><th>时间</th><th>组</th><th class="hs">问的什么</th>'+
      '<th>最终用的模型</th><th>结果</th><th class="num">耗时</th>'+
-     '<th class="num tokio" title="这次请求发给上游的输入 token（上游报的，不估算）">输入</th>'+
+     '<th class="num tokio" title="这次请求发给上游的输入 token（上游报的，不估算；含缓存命中的部分）">输入</th>'+
      '<th class="num tokio" title="这次请求上游吐出的输出 token（含思考）">输出</th>'+
+     '<th class="num tokio" title="这次输入里有多少 token 是从上游缓存读的（上游报的，不估算）">缓存</th>'+
      '<th class="num" title="这次请求一共花了多少 token（上游报的合计；没报就按输入+输出算）">合计</th></tr>';
   if(!lp.rows.length) h+='<tr><td colspan="9" class="dim" style="padding:16px 12px">还没有调用</td></tr>';
   lp.rows.forEach(function(x,ri){
@@ -1134,6 +1146,7 @@ function viewOverview(){
        '<td class="num dim2">'+x.ms+'ms</td>'+
        tokCell(tk&&tk.tin,"tokio",x,"输入")+
        tokCell(tk&&tk.tout,"tokio",x,"输出",estOut)+
+       tokCell(tk&&tk.cache,"tokio",x,"缓存命中",false,tokCacheWhy(x))+
        tokCell(tk&&tk.tot,"tot",x,"合计")+
        '</tr>';
     if(open) h+=attemptsRow(x);

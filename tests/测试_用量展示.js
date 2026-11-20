@@ -104,18 +104,18 @@ check("toggle 监听挂在捕获阶段（toggle 不冒泡）",
       /addEventListener\("toggle", function\(ev\)\{[\s\S]{0,200}?\}, true\);/.test(body));
 
 console.log("---- 表结构与列数对得上 ----");
-// 表头九列，顺序就是页面上看到的顺序（三列 token 在耗时之后）
-check("表头把输入/输出/合计排在耗时之后",
-      /<th class="num">耗时<\/th>'\+[\s\S]{0,400}?>输入<\/th>[\s\S]{0,200}?>输出<\/th>[\s\S]{0,200}?>合计<\/th>/.test(body));
-// 每行三个 token 格子（输入/输出/合计），少一个就说明漏渲染了。
-// 只数「最近调用」表（viewOverview）：成员历史弹层那张表也用同样的三格，
-// 全文件数会把两张表算成 6。
+// 表头十列，顺序就是页面上看到的顺序（四列 token 在耗时之后，缓存夹在输出和合计之间）
+check("表头把输入/输出/缓存/合计排在耗时之后",
+      /<th class="num">耗时<\/th>'\+[\s\S]{0,400}?>输入<\/th>[\s\S]{0,200}?>输出<\/th>[\s\S]{0,300}?>缓存<\/th>[\s\S]{0,200}?>合计<\/th>/.test(body));
+// 每行四个 token 格子（输入/输出/缓存/合计），少一个就说明漏渲染了。
+// 只数「最近调用」表（viewOverview）：成员历史弹层那张表也用同样的四格，
+// 全文件数会把两张表算成 8。
 const ov = pick("viewOverview");
-check("最近调用表每行 3 个 token 格子",
-      (ov.match(/tokCell\(tk&&tk\./g) || []).length === 3,
+check("最近调用表每行 4 个 token 格子",
+      (ov.match(/tokCell\(tk&&tk\./g) || []).length === 4,
       (ov.match(/tokCell\(tk&&tk\./g) || []).length);
-// 明细行要横跨全部九列，否则底色只铺一半
-check("明细行 colspan 跟着列数", body.includes('td colspan="9"'));
+// 明细行要横跨全部十列，否则底色只铺一半
+check("明细行 colspan 跟着列数", body.includes('td colspan="10"'));
 
 console.log(failed ? "\n" + failed + " 项失败" : "\n全部通过");
 process.exit(failed ? 1 : 0);
