@@ -216,7 +216,7 @@ class Handler(BaseHTTPRequestHandler):
         from urllib.parse import quote
         return {
             "x-router-used": quote(member, safe="/:@"),
-            "x-router-tries": str(getattr(self, "tries", 1)),
+            "x-router-tries": str(getattr(self, "tries_member", 0) or 1),
             "x-router-chain": quote(getattr(self, "group", ""), safe=""),
         }
 
@@ -1239,7 +1239,15 @@ class Handler(BaseHTTPRequestHandler):
         # 否则客户端会显示成上游的真实模型名（比如 ok-2），让人以为请求串了。
         self.requested_model = wanted or group
         self.tries = 0
-        self.truncated = False
+        # 真正被派上场的「成员个数」。原地重试会在同一成员上连打几次，tries 记的是
+        # 打出去的次数（明细/测速要它），但 x-router-tries 说好的是"试了几个成员"，
+        # 拿次数去报会变成"试了 3 个"其实只碰过 1 个成员。
+        self.tries_member = 0
+        self.truncated = False    # 流没跑完（上游断在半截 / 以错误帧收场）——真截断
+        # 响应头是否已经发给客户端。一旦发出，这个请求就只能走"不可重来"那条路：
+        # 不能再进 try_stream 写第二个 200，也不能换人重放。和 truncated 分开，
+        # 是因为"头已发"比"内容不完整"更早成立（正常流式成功也是头已发）。
+        self.headers_sent = False
         self.stream_error = None   # 上游在流里报的错，原样转给客户端
         self.stream_error_kind = ""  # keep-alive 下 Handler 实例跨请求复用，不重置会把上一请求的记账类型带过来
         self._dsml_woke = False    # 同上：DSML 唤醒每请求最多一次
@@ -1286,10 +1294,18 @@ class Handler(BaseHTTPRequestHandler):
         if sess and not has_pin and cfg.get("session_affinity", True):
             warm = take_affinity(sess + "\x00" + group, members, HEALTH)
             if warm:
-                members.remove(warm)
-                members.insert(0, warm)
-                log("会话亲和：优先 %s（近 %d 分钟跑过）"
-                    % (warm, state.AFFINITY_TTL // 60))
+                # 亲和必须让位于优先级：配置顺序里排在 warm 前面的成员（「上方」），
+                # 只要还有一个「当前可用」（不在冷却、不在降权避让），就不能因为
+                # 亲和把 warm 提到队首。否则一旦上方因偶发错误临时冷却、本会话漂到
+                # 下方跑通，亲和会被每轮续期、把下方永久钉在队首——上方解冻后也轮
+                # 不到被敲，累计额度的下方被一直消耗（不回切）。
+                if affinity_yield(members, warm):
+                    log("会话亲和让位：上方仍有可用成员，按配置顺序（不回钉下方）")
+                else:
+                    members.remove(warm)
+                    members.insert(0, warm)
+                    log("会话亲和：优先 %s（近 %d 分钟跑过）"
+                        % (warm, state.AFFINITY_TTL // 60))
         # 降权：刚抖过的成员一律排到队尾——它还在队里，只是不该再被优先挑中。
         # 这一步必须放在亲和之后：同一个会话即使亲和在它身上，也别一直往
         # 刚抖过的那家撞（用户定的是「不稳定比慢更严重」）。
@@ -1398,121 +1414,175 @@ class Handler(BaseHTTPRequestHandler):
                 # 出发那一刻的角色：「我这一票在不在」的拥挤程度。settle 时
                 # 自己的名额还没还，现数会把它自己算成「有人陪着」。
                 inf0 = HEALTH.inflight_of(member)
-                fired += 1
-                fired_any += 1
-                self.tries += 1
                 self.last_member = member      # 失败时也要能告诉客户端"最后试的是谁"
-                t0 = time.time()
+                # 抖动时先原地重试：这轮名额只占一次（tok 攥在手里），内部可以
+                # 连打这个成员好几次。次数 0 = 关掉，退回「一抖就换人」的老行为。
+                inline_total, inline_wait = inline_retry_policy(cfg)
+                attempt_no = 0
                 try:
-                    ok, reason, kind = (self.try_stream(member, body) if stream
-                                        else self.try_plain(member, body))
-                    if ok:
-                        if self.truncated:
-                            # 内容发出去了，但只发了一半（或以错误帧收场）。这一次没法
-                            # 重来（响应头已发），但得让这个成员背个记号，下次优先换别人。
-                            # 冷却类别尽量跟着错误的真实类型走：quota 就按 quota 算，
-                            # 别一律按 transient 给个短冷却把真故障放跑了
-                            skind = getattr(self, "stream_error_kind", "") or "transient"
-                            sreason = ((self.stream_error or {}).get("message")
-                                       or "流式中途断开")[:120]
-                            HEALTH.settle(member, False, skind, sreason, tok,
-                                          cfg=self.cfg, inflight=inf0)
-                            self.attempts.append({"member": member, "ok": False,
-                                                  "kind": skind, "why": sreason,
-                                                  "ms": int((time.time() - t0) * 1000)})
-                            remember({"time": time.strftime("%H:%M:%S"), "group": group,
-                                      "member": member, "result": "截断",
-                                      "ms": int((time.time() - t0) * 1000), "ask": ask,
-                                      "ok": False, "attempts": self.attempts})
-                            return
-                        HEALTH.settle(member, True, tok=tok, cfg=self.cfg, inflight=inf0)
-                        record_affinity(sess + "\x00" + group, member)
-                        self.attempts.append({"member": member, "ok": True,
-                                              "kind": "", "why": "",
-                                              "ms": int((time.time() - t0) * 1000)})
-                        row_ok = {"time": time.strftime("%H:%M:%S"), "group": group,
-                                  "member": member,
-                                  "result": "成功（已裁剪重试）" if trimmed else "成功",
-                                  "ms": int((time.time() - t0) * 1000), "ask": ask,
-                                  "ok": True, "attempts": self.attempts}
-                        # 自动测速读的就是这些行：有 token 数才算得出 tps
-                        if getattr(self, "last_tok", 0):
-                            row_ok["tok"] = int(self.last_tok)
-                            row_ok["est"] = bool(getattr(self, "last_est", False))
-                        # 这次请求的用量：输入 / 输出 / 合计。上游没报就一个字段都不写
-                        # （页面显示「—」），绝不拿估算的数冒充上游报的数
-                        row_ok.update(getattr(self, "last_usage", None) or {})
-                        remember(row_ok)
-                        return
-                    last_kind = kind or "other"
-                    HEALTH.settle(member, False, kind or "other", reason, tok, inflight=inf0)
-                    if kind in NO_RETRY_KINDS:
-                        dead_set[member] = kind
-                    tried.append("%s（%s）" % (member, reason))
-                    self.attempts.append({"member": member, "ok": False,
-                                          "kind": kind or "other", "why": reason,
-                                          "ms": int((time.time() - t0) * 1000)})
-                    log("%s 不能用：%s" % (member, reason))
-                    if kind == "context" and not trimmed:
-                        # 超长：裁历史降级重试（LiteLLM trim_messages 同思路）。
-                        # system 与尾部工具链保留，中段从头丢。裁一次就够——
-                        # 再超就是真放不下，别无限裁
-                        nb = trim_messages_to_budget(body)
-                        if nb is not None:
-                            body = nb
-                            trimmed = True
-                            log("上下文超长：已裁剪历史到 %.0f%%，后续成员按裁剪版重试"
-                                % (TRIM_RATIO * 100))
-                except ClientGone:
-                    # 客户端走了，我们不知道上游到底行不行——绝不能记"成功"，
-                    # 否则一次断线就把刚踩到的坑抹平了。探针交给下面的 finally
-                    # 统一松开：这里再 release 一次会和 finally 叠着扣两次 inflight，
-                    # 等于把别的并发请求的名额也借走了（inflight 变少 → 并发上限被放宽）。
-                    log("客户端断开，%s 的结果未知" % member)
-                    raise
-                except Exception as e:
-                    kind, _ = classify_exc(e)
-                    last_kind = kind or "other"
-                    reason = explain(e)
-                    ra = retry_after_of(e)
-                    if ra is not None and ra >= 0:
-                        # Retry-After: 0 的意思是"马上可以再试"，按 1 秒放行；
-                        # 以前 if ra: 会把 0 当成"没给"，回退去走指数表。
-                        HEALTH.hold(member, max(1, ra), kind, reason, tok=tok)
-                    else:
-                        HEALTH.settle(member, False, kind, reason, tok,
-                                      cfg=self.cfg, inflight=inf0)
-                    if kind in NO_RETRY_KINDS:
-                        dead_set[member] = kind
-                    if isinstance(e, urllib.error.HTTPError):
+                    while True:
+                        attempt_no += 1
+                        fired += 1
+                        fired_any += 1
+                        self.tries += 1
+                        if attempt_no == 1:
+                            # 只有"第一次碰这个成员"才算试了一个人；原地重试是
+                            # 同一个人被打了几次，不该让 x-router-tries 跟着涨
+                            self.tries_member += 1
+                        t0 = time.time()
+                        exc = None
                         try:
-                            e.close()      # 不关的话，每失败一次漏一个 socket
-                        except Exception:
-                            pass
-                    tried.append("%s（%s）" % (member, reason))
-                    self.attempts.append({"member": member, "ok": False,
-                                          "kind": kind or "other", "why": reason,
-                                          "ms": int((time.time() - t0) * 1000)})
-                    log("%s 失败：%s" % (member, reason))
-                    if kind == "context" and not trimmed:
-                        # 超长：裁历史降级重试（LiteLLM trim_messages 同思路）。
-                        # system 与尾部工具链保留，中段从头丢。裁一次就够——
-                        # 再超就是真放不下，别无限裁
-                        nb = trim_messages_to_budget(body)
-                        if nb is not None:
-                            body = nb
-                            trimmed = True
-                            log("上下文超长：已裁剪历史到 %.0f%%，后续重试按裁剪版"
-                                % (TRIM_RATIO * 100))
-                    if kind == "request":
-                        # 400/422 也可能只是「这个模型不吃这个参数」「上下文超长」，
-                        # 换一个成员还有救。以前这里直接掐断整组，结果组里那个
-                        # 128k 的模型永远轮不到。先记下，全组都不行再把它透出去。
-                        last_request = (getattr(e, "code", 400), reason)
-                        remember({"time": time.strftime("%H:%M:%S"), "group": group,
-                                  "member": member, "result": "请求被拒",
-                                  "ms": int((time.time() - t0) * 1000), "ask": ask,
-                                  "ok": False, "attempts": list(self.attempts)})
+                            ok, reason, kind = (self.try_stream(member, body) if stream
+                                                else self.try_plain(member, body))
+                        except ClientGone:
+                            # 客户端走了，结果未知——绝不能记"成功"，否则一次断线
+                            # 就把刚踩到的坑抹平了。名额交给外层 finally 归还。
+                            log("客户端断开，%s 的结果未知" % member)
+                            raise
+                        except Exception as e:
+                            exc = e
+                            ok = False
+                            kind, _ = classify_exc(e)
+                            reason = explain(e)
+                        if ok:
+                            if self.truncated:
+                                # 内容发出去了，但只发了一半（或以错误帧收场）。这一次没法
+                                # 重来（响应头已发），但得让这个成员背个记号，下次优先换别人。
+                                # 冷却类别尽量跟着错误的真实类型走：quota 就按 quota 算，
+                                # 别一律按 transient 给个短冷却把真故障放跑了
+                                skind = getattr(self, "stream_error_kind", "") or "transient"
+                                sreason = ((self.stream_error or {}).get("message")
+                                           or "流式中途断开")[:120]
+                                HEALTH.settle(member, False, skind, sreason, tok,
+                                              cfg=self.cfg, inflight=inf0)
+                                self.attempts.append({"member": member, "ok": False,
+                                                      "kind": skind, "why": sreason,
+                                                      "ms": int((time.time() - t0) * 1000)})
+                                remember({"time": time.strftime("%H:%M:%S"), "group": group,
+                                          "member": member, "result": "截断",
+                                          "ms": int((time.time() - t0) * 1000), "ask": ask,
+                                          "ok": False, "attempts": self.attempts})
+                                return
+                            HEALTH.settle(member, True, tok=tok, cfg=self.cfg, inflight=inf0)
+                            record_affinity(sess + "\x00" + group, member)
+                            self.attempts.append({"member": member, "ok": True,
+                                                  "kind": "", "why": "",
+                                                  "ms": int((time.time() - t0) * 1000)})
+                            row_ok = {"time": time.strftime("%H:%M:%S"), "group": group,
+                                      "member": member,
+                                      "result": "成功（已裁剪重试）" if trimmed else "成功",
+                                      "ms": int((time.time() - t0) * 1000), "ask": ask,
+                                      "ok": True, "attempts": self.attempts}
+                            # 自动测速读的就是这些行：有 token 数才算得出 tps
+                            if getattr(self, "last_tok", 0):
+                                row_ok["tok"] = int(self.last_tok)
+                                row_ok["est"] = bool(getattr(self, "last_est", False))
+                            # 这次请求的用量：输入 / 输出 / 合计。上游没报就一个字段都不写
+                            # （页面显示「—」），绝不拿估算的数冒充上游报的数
+                            row_ok.update(getattr(self, "last_usage", None) or {})
+                            remember(row_ok)
+                            return
+                        last_kind = kind or "other"
+                        # ---- 抖动：先原地重试同一成员，别急着降权换人 ----
+                        # 一次限流/超时常常几秒就恢复。以前抖一下就降权、本轮直接
+                        # 换下方，等于把上方（额度多、但不稳）白白让了出去。这里给
+                        # 它几次机会：撑过去就继续用它（额度吃到、提示缓存也不丢），
+                        # 真不行才记账换人。已发响应头（headers_sent）或到整组时限就
+                        # 不再试——头一发出去，重试就会给客户端补第二个 200 状态行。
+                        over_deadline = bool(self.deadline and time.time() > self.deadline)
+                        # 时间闸门：重试要花 inline_wait 秒，花完之后还得给「下一个
+                        # 成员」留够它开口的时间。否则就会出现最糟的一种：一个死掉的
+                        # 上方把整组预算一口气耗光，下方成员在派发前因为"剩下不够它
+                        # 开口"被跳过，整组直接失败——而几秒内本来就能落到下方。
+                        # 没有下一个成员时（它是最后的希望）不设闸门，让它用完整预算。
+                        nxt_need = 0.0
+                        if self.deadline:
+                            for nxt in members[i + 1:]:
+                                if nxt in dead_set:
+                                    continue
+                                nxt_need = member_timeout(
+                                    nxt, cfg)["silent" if stream else "plain_first"]
+                                break
+                        retry_affordable = retry_fits(self.deadline, inline_wait, nxt_need)
+                        if (kind in SOFT_KINDS and attempt_no <= inline_total
+                                and not self.headers_sent and not over_deadline
+                                and retry_affordable):
+                            if exc is not None and isinstance(exc, urllib.error.HTTPError):
+                                try:
+                                    exc.close()      # 不关的话，每失败一次漏一个 socket
+                                except Exception:
+                                    pass
+                            tried.append("%s（%s，原地重试 %d/%d）"
+                                         % (member, reason, attempt_no, inline_total))
+                            self.attempts.append({"member": member, "ok": False,
+                                                  "kind": kind, "why": reason,
+                                                  "ms": int((time.time() - t0) * 1000)})
+                            log("%s 抖了一下（%s），%.0f 秒后原地重试 %d/%d"
+                                % (member, reason, inline_wait, attempt_no, inline_total))
+                            ended = time.time() + inline_wait
+                            while time.time() < ended:
+                                if self.client_gone():
+                                    raise ClientGone("原地重试等待时客户端断开")
+                                if self.deadline and time.time() > self.deadline:
+                                    timed_out = True
+                                    break
+                                time.sleep(0.05)
+                            if not timed_out:
+                                continue
+                            # 等重试等到了整组时限：这是自己没给够时间，不是它坏了。
+                            # 绝不能记失败/冷却（和主循环里"到点停止回退"同一口径）。
+                            log("%s到点，停止原地重试" % getattr(self, "deadline_kind", "整组"))
+                            break
+                        elif (kind in SOFT_KINDS and not retry_affordable
+                                and not self.headers_sent and not over_deadline):
+                            log("%s 抖了一下（%s），但再重试会挤掉后面成员开口的时间，直接换人"
+                                % (member, reason))
+                        # ---- 最终失败：记账 + 降权/冷却 ----
+                        if exc is not None:
+                            ra = retry_after_of(exc)
+                            if ra is not None and ra >= 0:
+                                # Retry-After: 0 的意思是"马上可以再试"，按 1 秒放行；
+                                # 以前 if ra: 会把 0 当成"没给"，回退去走指数表。
+                                HEALTH.hold(member, max(1, ra), kind, reason, tok=tok)
+                            else:
+                                HEALTH.settle(member, False, kind, reason, tok,
+                                              cfg=self.cfg, inflight=inf0)
+                            if isinstance(exc, urllib.error.HTTPError):
+                                try:
+                                    exc.close()      # 不关的话，每失败一次漏一个 socket
+                                except Exception:
+                                    pass
+                        else:
+                            HEALTH.settle(member, False, kind or "other", reason, tok,
+                                          inflight=inf0)
+                        if kind in NO_RETRY_KINDS:
+                            dead_set[member] = kind
+                        tried.append("%s（%s）" % (member, reason))
+                        self.attempts.append({"member": member, "ok": False,
+                                              "kind": kind or "other", "why": reason,
+                                              "ms": int((time.time() - t0) * 1000)})
+                        log("%s %s：%s" % (member, "失败" if exc is not None else "不能用",
+                                          reason))
+                        if kind == "context" and not trimmed:
+                            # 超长：裁历史降级重试（LiteLLM trim_messages 同思路）。
+                            # system 与尾部工具链保留，中段从头丢。裁一次就够——
+                            # 再超就是真放不下，别无限裁
+                            nb = trim_messages_to_budget(body)
+                            if nb is not None:
+                                body = nb
+                                trimmed = True
+                                log("上下文超长：已裁剪历史到 %.0f%%，后续成员按裁剪版重试"
+                                    % (TRIM_RATIO * 100))
+                        if exc is not None and kind == "request":
+                            # 400/422 也可能只是「这个模型不吃这个参数」「上下文超长」，
+                            # 换一个成员还有救。以前这里直接掐断整组，结果组里那个
+                            # 128k 的模型永远轮不到。先记下，全组都不行再把它透出去。
+                            last_request = (getattr(exc, "code", 400), reason)
+                            remember({"time": time.strftime("%H:%M:%S"), "group": group,
+                                      "member": member, "result": "请求被拒",
+                                      "ms": int((time.time() - t0) * 1000), "ask": ask,
+                                      "ok": False, "attempts": list(self.attempts)})
+                        break
                 finally:
                     HEALTH.release(member, tok)
 
@@ -2226,6 +2296,16 @@ class Handler(BaseHTTPRequestHandler):
                             self.send_header(k, v)
                         self.end_headers()
                         self.close_connection = True
+                        # 头已经 flush 给客户端了（end_headers 即 flush）。从这里起，
+                        # 无论后面是收完收尾还是炸掉，响应都只能走"不能重发"这一条路：
+                        # 主循环里判断能不能原地重试 / 能不能换人，看的是 headers_sent。
+                        # 以前没有这个标记，只靠 truncated——但它表达的是"内容不完整"，
+                        # 正常成功时也是 False，于是"发完头之后立刻抛异常"的路径
+                        # （上游 RST / IncompleteRead / chunked 解码炸）会被主循环
+                        # 当成"还能重来"，再进 try_stream 写第二个 200 状态行。
+                        # 客户端已经收到半截 SSE，后面再接一段新响应头 = 报文损坏。
+                        # headers_sent 单独表示"头已发"，不受成功/失败影响。
+                        self.headers_sent = True
                         for b in buf:
                             self.write(b)
                     except ClientGone:

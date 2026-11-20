@@ -379,6 +379,8 @@ def normalize(cfg):
     # 上限直接用 health 里那一份，别在这儿再抄一遍数字——抄一次就多一个漂移点
     for _k, _lo, _hi, _dflt in (("retry_rounds", 0, RETRY_ROUNDS_MAX, 1),
                                 ("retry_wait", 0, RETRY_WAIT_MAX, 6),
+                                ("inline_retry", 0, INLINE_RETRY_MAX, 0),
+                                ("inline_retry_wait", 0, INLINE_RETRY_WAIT, 2),
                                 ("demote_seconds", 0, 600, 60)):
         _v = cfg.get(_k)
         if _v is None:
@@ -537,6 +539,8 @@ UI_KEYS = ("listen_port", "listen_key", "providers", "chains", "aliases",
            "speed_think_headroom", "session_affinity",
            # 全挂后的回头重扫 + 抖动降权（2026-11-20 批二）
            "retry_rounds", "retry_wait", "retry_wait_mode", "demote_seconds",
+           # 抖动时同一成员原地重试（2026-11-20 批四）
+           "inline_retry", "inline_retry_wait",
            # 每个成员的耐心值 + 整组保险丝（2026-11-20 批三）
            "timeout_by_member", "chain_fuse")
 
@@ -551,6 +555,8 @@ DEFAULTS = {
     "retry_rounds": 1, "retry_wait": 6, "retry_wait_mode": "short",
     # 抖动降权：这段时间它排在队尾，不记故障；0 = 关掉降权
     "demote_seconds": 60,
+    # 抖动时同一成员原地重试几次再换人：0 = 关掉（一抖就换人）
+    "inline_retry": 0, "inline_retry_wait": 2,
     # 整组保险丝（chain_timeout=0 时才生效）：只防"卡死的连接永远占着并发槽"
     "chain_fuse": 600,
 }
@@ -633,7 +639,9 @@ def public_config():
         "retry_wait": int(retry_policy(CONFIG)[1]),
         "retry_wait_mode": retry_policy(CONFIG)[2],
         "demote_seconds": demote_seconds(CONFIG),
-        # 每个成员的耐心值（只下发配过的，没配的吃全局默认；页面按"缺省"显示）
+        "inline_retry": inline_retry_policy(CONFIG)[0],
+        "inline_retry_wait": int(inline_retry_policy(CONFIG)[1]),
+        # 每个成员的耐心值（只配过的下发，没配的吃全局默认；页面按"缺省"显示）
         "timeout_by_member": {m: dict(v) for m, v in
                               (CONFIG.get("timeout_by_member") or {}).items()
                               if isinstance(v, dict)},
@@ -1064,6 +1072,9 @@ def config_from_ui(raw, old):
     cfg["retry_rounds"] = _int_key("retry_rounds", 0, RETRY_ROUNDS_MAX, 1, "全挂后回头几轮")
     cfg["retry_wait"] = _int_key("retry_wait", 0, RETRY_WAIT_MAX, 6, "回头前最多等")
     cfg["demote_seconds"] = _int_key("demote_seconds", 0, 600, 60, "抖动后降权多久")
+    cfg["inline_retry"] = _int_key("inline_retry", 0, INLINE_RETRY_MAX, 0, "抖动时原地重试次数")
+    cfg["inline_retry_wait"] = _int_key("inline_retry_wait", 0, INLINE_RETRY_WAIT, 2,
+                                       "原地重试间隔")
     md_in = raw.get("retry_wait_mode")
     if md_in is None or md_in == "":
         md_in = old.get("retry_wait_mode") or "short"
