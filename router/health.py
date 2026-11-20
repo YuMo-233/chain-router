@@ -137,6 +137,20 @@ def demote_seconds(cfg):
     return max(0, min(n, 600))
 
 
+# 「全挂后回头」两个旋钮的合法上限。原来卡在 3 轮 / 60 秒，属于拍脑袋拍的：
+# 限流窗口动辄几分钟（免费池尤其），想多等一会儿都不让填，只能手改 config.json，
+# 改完还会被 normalize 悄悄夹回去。
+#
+# 调高**不等于真的会等这么久**，三道闸门都在：
+#   ① 单轮等待过 retry_plan：只有「几秒就解冻」的成员才值得等，且 deadline 不够就干脆不等；
+#   ② 总时长过整组总时限 / 保险丝（chain_timeout / chain_fuse）；
+#   ③ 客户端自己的超时先到的话，我们收到断连就收场。
+# 唯一真实的代价：等的时候并发名额还占着（请求还在处理中），
+# 所以上限不能大到「一个卡死的请求能把整池拖干」。
+RETRY_ROUNDS_MAX = 10     # 轮数：0 = 不回头；10 轮已经远超任何真实的恢复窗口
+RETRY_WAIT_MAX = 180      # 单轮最多等（秒）：3 分钟，够覆盖限流窗口，又不到保险丝的量级
+
+
 def retry_policy(cfg):
     """全挂之后要不要原地等一会儿再回头扫一轮：(轮数, 单轮最多等, 模式)。"""
     def _n(key, lo, hi, dflt):
@@ -149,7 +163,8 @@ def retry_policy(cfg):
     mode = ((cfg or {}).get("retry_wait_mode") or "short")
     if mode not in ("short", "soonest"):
         mode = "short"
-    return int(_n("retry_rounds", 0, 3, 1)), _n("retry_wait", 0, 60, 6), mode
+    return (int(_n("retry_rounds", 0, RETRY_ROUNDS_MAX, 1)),
+            _n("retry_wait", 0, RETRY_WAIT_MAX, 6), mode)
 
 
 def order_by_demote(members):

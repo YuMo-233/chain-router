@@ -1193,8 +1193,8 @@ function viewSettings(){
       '<span class="grow"></span><span class="dim2" style="font-size:11.5px">模型失败后的“冻结”时长</span></div>'+
     '<div class="card-b">'+
       row("连续失败几次才冷却","1 = 失败一次就冷却（默认）；2 = 连续挂两次才冷却，第一次只是记一笔","fail_threshold","次")+
-      row("全挂后回头几轮","一圈都没人应答时，先歇一会儿再从第一个重试。0 = 不回头（试完就报错）；1 = 回头一轮（推荐）","retry_rounds","轮")+
-      row("回头前最多等","只等「几秒就解冻」的成员——等太久不如让客户端自己退避。这个值同时也是 soonest 模式的上限","retry_wait","秒")+
+      row("全挂后回头几轮","一圈都没人应答时，先歇一会儿再从第一个重试（0 ~ 10）。0 = 不回头（试完就报错）；1 = 回头一轮（推荐）。轮数再多也受整组总时限/保险丝管着，不会无限拖","retry_rounds","轮")+
+      row("回头前最多等","只等「几秒就解冻」的成员——等太久不如让客户端自己退避（0 ~ 180 秒）。这个值同时也是 soonest 模式的上限；真到点时还会被整组总时限/保险丝截断","retry_wait","秒")+
       '<div class="field"><label>成功一次之后</label><div class="seg">'+
         '<button data-act="seg" '+P("heal_on_success")+' data-val="step" class="'+(c.heal_on_success!=="reset"?"on":"")+'">降一级（推荐）</button>'+
         '<button data-act="seg" '+P("heal_on_success")+' data-val="reset" class="'+(c.heal_on_success==="reset"?"on":"")+'">成功即清零</button>'+
@@ -1835,12 +1835,14 @@ function localCheck(){
   var smt=Number(c.speed_max_tokens);
   if(!(smt>=8&&smt<=512))
     e.push({msg:"「测速请求最多输出」要在 8 ~ 512 token 之间",tab:"settings",path:["speed_max_tokens"]});
+  // 这两个上限跟 health.RETRY_ROUNDS_MAX / RETRY_WAIT_MAX 一一对应，
+  // 改一边必须改另一边（测试_回头上限.py 会盯着）
   var rr=Number(c.retry_rounds);
-  if(!(rr>=0&&rr<=3))
-    e.push({msg:"「全挂后回头几轮」要在 0 ~ 3 之间",tab:"settings",path:["retry_rounds"]});
+  if(!(rr>=0&&rr<=10))
+    e.push({msg:"「全挂后回头几轮」要在 0 ~ 10 之间",tab:"settings",path:["retry_rounds"]});
   var rw=Number(c.retry_wait);
-  if(!(rw>=0&&rw<=60))
-    e.push({msg:"「回头前最多等」要在 0 ~ 60 秒之间",tab:"settings",path:["retry_wait"]});
+  if(!(rw>=0&&rw<=180))
+    e.push({msg:"「回头前最多等」要在 0 ~ 180 秒之间",tab:"settings",path:["retry_wait"]});
   Object.keys(c.cooldown_by_member||{}).forEach(function(m){
     var v=c.cooldown_by_member[m];
     if(typeof v==="object"){

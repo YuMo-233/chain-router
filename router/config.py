@@ -375,9 +375,10 @@ def normalize(cfg):
         log("heal_on_success 只能是 step（成功降一级）或 reset（成功即清零），"
             "现在写的是 %r，已按 step 处理" % (hs,))
         cfg["heal_on_success"] = "step"
-    # 回头重扫 / 降权：手改 config.json 把数写歪了也不该拦住启动，clamp 到合法区间
-    for _k, _lo, _hi, _dflt in (("retry_rounds", 0, 3, 1),
-                                ("retry_wait", 0, 60, 6),
+    # 回头重扫 / 降权：手改 config.json 把数写歪了也不该拦住启动，clamp 到合法区间。
+    # 上限直接用 health 里那一份，别在这儿再抄一遍数字——抄一次就多一个漂移点
+    for _k, _lo, _hi, _dflt in (("retry_rounds", 0, RETRY_ROUNDS_MAX, 1),
+                                ("retry_wait", 0, RETRY_WAIT_MAX, 6),
                                 ("demote_seconds", 0, 600, 60)):
         _v = cfg.get(_k)
         if _v is None:
@@ -1054,8 +1055,8 @@ def config_from_ui(raw, old):
             n = dflt
         return n
 
-    cfg["retry_rounds"] = _int_key("retry_rounds", 0, 3, 1, "全挂后回头几轮")
-    cfg["retry_wait"] = _int_key("retry_wait", 0, 60, 6, "回头前最多等")
+    cfg["retry_rounds"] = _int_key("retry_rounds", 0, RETRY_ROUNDS_MAX, 1, "全挂后回头几轮")
+    cfg["retry_wait"] = _int_key("retry_wait", 0, RETRY_WAIT_MAX, 6, "回头前最多等")
     cfg["demote_seconds"] = _int_key("demote_seconds", 0, 600, 60, "抖动后降权多久")
     md_in = raw.get("retry_wait_mode")
     if md_in is None or md_in == "":

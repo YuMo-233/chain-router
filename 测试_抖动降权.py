@@ -39,8 +39,8 @@ def check(label, cond, extra=""):
 
 
 from router import state                                  # noqa: E402
-from router.health import (Health, HEALTH, order_by_demote, retry_plan,  # noqa: E402
-                           retry_policy)
+from router.health import (Health, HEALTH, RETRY_ROUNDS_MAX, RETRY_WAIT_MAX,  # noqa: E402
+                           order_by_demote, retry_plan, retry_policy)
 
 MEMBERS = ["fake/m%d" % i for i in range(1, 9)]
 state.CONFIG.clear()
@@ -90,8 +90,12 @@ check("demote_seconds=0 时照旧记故障", s["fails"] == 1 and s["cooling"] is
 
 print("---- 回头策略 ----")
 check("retry_policy 默认值", retry_policy({}) == (1, 6.0, "short"), retry_policy({}))
-check("retry_policy 收非法值", retry_policy({"retry_rounds": 99, "retry_wait": -5})
-      == (3, 0.0, "short"))
+check("retry_policy 收非法值（超上限就夹到上限、负数夹到 0）",
+      retry_policy({"retry_rounds": 99, "retry_wait": -5})
+      == (RETRY_ROUNDS_MAX, 0.0, "short"), retry_policy({"retry_rounds": 99, "retry_wait": -5}))
+check("单轮等待的上限就是 RETRY_WAIT_MAX",
+      retry_policy({"retry_wait": 9999})[1] == float(RETRY_WAIT_MAX),
+      retry_policy({"retry_wait": 9999})[1])
 st = HEALTH._get("fake/m7")
 st["until"] = time.time() + 3
 st["cooling"] = True
