@@ -18,7 +18,8 @@ import sys
 import time
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-sys.path.insert(0, os.getcwd())
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
 
 from router import state                                        # noqa: E402
 from router.config import DEFAULTS, config_from_ui, normalize   # noqa: E402
@@ -94,7 +95,7 @@ check("存下去的就是填的那个数",
       cfg2 and (cfg2.get("retry_rounds"), cfg2.get("retry_wait")))
 
 print("---- 页面 JS 校验：数字必须和 health 里那一份一致 ----")
-src = open(os.path.join(os.getcwd(), "router", "page.py"), encoding="utf-8").read()
+src = open(os.path.join(ROOT, "router", "page.py"), encoding="utf-8").read()
 m_rr = re.search(r"rr>=0&&rr<=(\d+)", src)
 m_rw = re.search(r"rw>=0&&rw<=(\d+)", src)
 check("页面找得到轮数校验", bool(m_rr))

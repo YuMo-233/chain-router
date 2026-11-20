@@ -1138,7 +1138,7 @@ def file_version():
         return ""
 
 
-BACKUP_DIR = os.path.join(os.path.dirname(CONFIG_PATH), "backups")
+BACKUP_DIR = os.path.join(RUNTIME_DIR, "backups")
 BACKUP_KEEP = 10
 
 
@@ -1200,7 +1200,8 @@ def write_config(cfg):
                 json.loads(f.read())      # 落盘之后再读一遍，磁盘满/编码错能在这里发现
             if os.path.exists(CONFIG_PATH):
                 try:
-                    shutil.copyfile(CONFIG_PATH, CONFIG_PATH + ".bak")
+                    _bak = os.path.join(RUNTIME_DIR, "config.json.bak")
+                    shutil.copyfile(CONFIG_PATH, _bak)
                 except Exception:
                     pass
                 rotate_backup()
@@ -1260,7 +1261,7 @@ def load_config():
             pass
         print("")
         print("常见原因：上一行结尾少了逗号、多了一个逗号、引号没配对、括号没闭合。")
-        bak = CONFIG_PATH + ".bak"
+        bak = os.path.join(RUNTIME_DIR, "config.json.bak")
         if os.path.exists(bak):
             try:
                 with open(bak, "r", encoding="utf-8") as f:

@@ -12,7 +12,8 @@ import socket
 import sys
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-sys.path.insert(0, os.getcwd())
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
 
 from router.server import Handler          # noqa: E402
 
@@ -42,7 +43,7 @@ check("对面已关 → 走了", Handler.client_gone(Fake(a)) is True)
 a.close()
 
 print("---- 三段等待都要接上判据 ----")
-src = open(os.path.join("router", "server.py"), encoding="utf-8").read()
+src = open(os.path.join(ROOT, "router", "server.py"), encoding="utf-8").read()
 n = src.count("self.client_gone(")   # 带参数的调用也要算进来
 check("回退循环 + 两处等待都查了客户端", n >= 3, "调用数 %d" % n)
 for word in ("客户端在回退过程中断开", "客户端在等待成员空闲时断开", "客户端在回头等待时断开"):

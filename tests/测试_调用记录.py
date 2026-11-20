@@ -1,6 +1,7 @@
 import os, sys, json, tempfile, io
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-sys.path.insert(0, os.getcwd())
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
 from router import core, state, speed
 
 tmp = tempfile.mkdtemp()

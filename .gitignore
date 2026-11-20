@@ -7,6 +7,9 @@ concurrency.json
 backups/
 *.log
 
+# 运行产物目录（日志/调用记录/测速/并发自学值/配置备份都收在这里）
+runtime/
+
 # 产物与缓存（zip 可随时重新打包，绝不入库——塞进 git 会永久膨胀对象库）
 *.zip
 __pycache__/

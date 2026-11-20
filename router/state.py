@@ -18,9 +18,14 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unicodedata import east_asian_width
 
-# 项目根 = 入口文件所在目录（router/ 的上级）。config.json / speed.json /
-# backups 都放在那里，跟用户看到的启动文件同级
+# 项目根 = 入口文件所在目录（router/ 的上级）。config.json 留在根目录（用户能直接看到），
+# 其余运行产物（calls/speed/concurrency/备份/日志）收进 runtime/，好让根目录只剩代码
 APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RUNTIME_DIR = os.path.join(APP_ROOT, "runtime")
+try:
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+except Exception:
+    pass       # 只读盘/权限不足：各写入点在落盘时自己会兜错
 CONFIG_PATH = os.path.join(APP_ROOT, "config.json")
 CONFIG_GONE_WARNED = False
 
@@ -31,7 +36,7 @@ LOG_LOCK = threading.Lock()
 # 调用记录要落盘：「最近调用」翻页翻到两天前还看得见，自动测速也直接
 # 从这些记录里读，不另外维护一份滑窗。存成 JSONL 追加写——
 # 每次请求只追加一行，不用把 500 条整表重写一遍。
-CALLS_PATH = os.path.join(APP_ROOT, "calls.jsonl")
+CALLS_PATH = os.path.join(RUNTIME_DIR, "calls.jsonl")
 CALLS_KEEP = 500            # 内存和界面上最多保留多少条
 CALLS_ROTATE = 1200         # 文件长到这个行数就压缩重写一次
 CALLS_LOCK = threading.Lock()
@@ -72,7 +77,7 @@ SPEED_BUSY = False
 # 上游可能已经变了，混在一起会让人分不清哪条是自己写的。
 CONCUR = {}
 CONCUR_LOCK = threading.Lock()
-CONCUR_PATH = os.path.join(APP_ROOT, "concurrency.json")
+CONCUR_PATH = os.path.join(RUNTIME_DIR, "concurrency.json")
 
 # ---- 会话亲和表：会话内容 hash → 最近跑通的成员 + 时间戳。
 # 纯内存（重启即忘，跟 pins 一个思路），TTL 到期自动清，防无限长大

@@ -19,7 +19,8 @@ import re
 import sys
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-sys.path.insert(0, os.getcwd())
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
 
 from router.server import want_open_browser          # noqa: E402
 
@@ -50,7 +51,7 @@ check("别的参数不干扰（--models 也照样按终端判）",
 check("参数顺序无关", want_open_browser(["-X", "utf8", "--no-browser"], True) is False)
 
 print("---- 页面里那行 if 真的接了判据 ----")
-src = open(os.path.join("router", "server.py"), encoding="utf-8").read()
+src = open(os.path.join(ROOT, "router", "server.py"), encoding="utf-8").read()
 m = re.search(r"if CONFIG\.get\(\"open_browser\"[^\n]*", src)
 check("启动处同时看配置和判据",
       bool(m) and "want_browser" in m.group(0) and "open_browser" in m.group(0),
@@ -60,8 +61,8 @@ check("判据有被调用", "want_browser = want_open_browser()" in src)
 print("---- 测试自己别忘带 --no-browser ----")
 bad = []
 SELF = os.path.basename(__file__)      # 本文件里也写着这些字符串，别自己咬自己
-for p in sorted(glob.glob("测试_*.py")):
-    if p == SELF:
+for p in sorted(glob.glob(os.path.join(ROOT, "测试_*.py"))):
+    if os.path.basename(p) == SELF:
         continue
     text = open(p, encoding="utf-8").read()
     for line in text.splitlines():

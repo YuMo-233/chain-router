@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from router.core import usage_fields                      # noqa: E402
@@ -147,9 +147,10 @@ os.makedirs(tmp)
 shutil.copy(os.path.join(ROOT, "chain_router.py"), os.path.join(tmp, "chain_router.py"))
 shutil.copytree(os.path.join(ROOT, "router"), os.path.join(tmp, "router"),
                 ignore=shutil.ignore_patterns("__pycache__"))
+os.makedirs(os.path.join(tmp, "runtime"), exist_ok=True)
 
-# 一条「老记录」：token 统计上线前写的，只有输出数
-with open(os.path.join(tmp, "calls.jsonl"), "w", encoding="utf-8") as f:
+# 一条「老记录」：token 统计上线前写的，只有输出数（落盘位置在 runtime/ 下）
+with open(os.path.join(tmp, "runtime", "calls.jsonl"), "w", encoding="utf-8") as f:
     f.write(json.dumps({"time": "09:00:00", "group": "oldg", "member": "fake/full",
                         "result": "成功", "ms": 100, "ask": "老记录", "tok": 77,
                         "ts": 1}, ensure_ascii=False) + "\n")
@@ -269,7 +270,7 @@ try:
 
     print("---- 落盘：calls.jsonl 里也要有 ----")
     lines = [json.loads(l) for l in
-             open(os.path.join(tmp, "calls.jsonl"), encoding="utf-8") if l.strip()]
+             open(os.path.join(tmp, "runtime", "calls.jsonl"), encoding="utf-8") if l.strip()]
     disk = [x for x in lines if x.get("group") == "fullg"]
     check("文件里记了输入/输出/合计",
           disk and disk[0].get("tin") == 1200 and disk[0].get("tout") == 40

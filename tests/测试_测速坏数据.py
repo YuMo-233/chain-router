@@ -17,7 +17,8 @@ import sys
 import tempfile
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-sys.path.insert(0, os.getcwd())
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
 
 from router import speed, state                                  # noqa: E402
 
@@ -32,7 +33,7 @@ def check(label, cond, extra=""):
 
 
 tmp = tempfile.mkdtemp()
-speed.CONFIG_PATH = os.path.join(tmp, "config.json")   # speed_path() 按它的目录算
+speed.RUNTIME_DIR = tmp         # speed_path() 按 RUNTIME_DIR 算，指到临时目录别碰真的
 
 GOOD = {"tps": 40.9, "ms": 1442, "tok": 59, "est": False, "mode": "流式", "at": 1795118353}
 recs = {

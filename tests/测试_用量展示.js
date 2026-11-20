@@ -5,7 +5,7 @@
 const fs = require("fs");
 const path = require("path");
 
-const src = fs.readFileSync(path.join(__dirname, "router", "page.py"), "utf8");
+const src = fs.readFileSync(path.join(__dirname, "..", "router", "page.py"), "utf8");
 const js = src.replace(/\r\n/g, "\n");     // 源码是 CRLF，先归一化
 const body = js.slice(js.indexOf('<script>\n"use strict";\n'), js.lastIndexOf("</script>"));
 

@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PA_PORT = 18895     # 成员 A 的上游（慢：1.2 秒）
 PB_PORT = 18894     # 成员 B 的上游（快）
 RT_PORT = 18893

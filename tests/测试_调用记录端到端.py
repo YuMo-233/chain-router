@@ -4,7 +4,7 @@ import io, json, os, shutil, subprocess, sys, tempfile, threading, time, urllib.
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
-SRC = os.getcwd()
+SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UP_PORT, RT_PORT = 18897, 18896
 fails = []
 def check(label, cond, extra=""):
@@ -81,7 +81,7 @@ try:
     check("记录带 tok", all(x.get("tok") == 20 for x in logs), str([x.get("tok") for x in logs]))
     check("新的在前", logs[0]["ask"].startswith("第 3"))
 
-    cp = os.path.join(tmp, "calls.jsonl")
+    cp = os.path.join(tmp, "runtime", "calls.jsonl")
     check("calls.jsonl 落盘", os.path.exists(cp))
     rows = [json.loads(l) for l in open(cp, encoding="utf-8") if l.strip()]
     check("文件里 4 行", len(rows) == 4, str(len(rows)))

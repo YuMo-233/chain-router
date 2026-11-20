@@ -8,8 +8,10 @@
   期望客户端：正文干净、不出现 DSML 字样。
 另测：有正文+工具调用的正常轮，残片删掉但**不**唤醒（只发 1 次上游请求）。
 """
-import json, os, sys, threading, time, urllib.request
+import json, os, shutil, sys, tempfile, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 UP_PORT = 18898
 JUNK = "\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>"
@@ -77,10 +79,23 @@ class Up(BaseHTTPRequestHandler):
 
 def run_router(tmp):
     import subprocess
+    # 把当前代码拷进临时目录再起：以前靠 /tmp/crt 里的残留副本跑，测的是旧代码
+    os.makedirs(tmp, exist_ok=True)
+    shutil.copy(os.path.join(ROOT, "chain_router.py"), os.path.join(tmp, "chain_router.py"))
+    shutil.copytree(os.path.join(ROOT, "router"), os.path.join(tmp, "router"),
+                    ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True)
     # 测试场景故意让第一轮"没产出"，别让它触发冷却挡住后面的场景
+    # 完整落一份 config：搬进 tests/ 后临时目录是空的，以前靠 /tmp/crt 的残留配置
     cp = os.path.join(tmp, "config.json")
     c = json.load(open(cp, encoding="utf-8")) if os.path.exists(cp) else {}
-    c["fail_threshold"] = 99
+    c.update({
+        "listen_port": 18899, "listen_key": "t0k",
+        "silent_timeout": 10, "fail_threshold": 99, "max_concurrency": 4,
+        "providers": {"fake": {"base": "http://127.0.0.1:%d/v1" % UP_PORT,
+                               "key": "x", "label": "fake"}},
+        "chains": {"t1": ["fake/m1"]},
+        "default_chain": "t1", "thinking_as_content": False, "dsml_wakeup": True,
+    })
     json.dump(c, open(cp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
     p = subprocess.Popen([sys.executable, "-X", "utf8", "chain_router.py", "--no-browser"],
@@ -118,7 +133,7 @@ def call_router(prompt):
 
 
 def main():
-    tmp = os.path.join(os.environ.get("TEMP", "/tmp"), "crt")
+    tmp = os.path.join(tempfile.gettempdir(), "crt_wakeup")
     up = ThreadingHTTPServer(("127.0.0.1", UP_PORT), Up)
     threading.Thread(target=up.serve_forever, daemon=True).start()
     proc = run_router(tmp)

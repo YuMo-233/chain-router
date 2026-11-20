@@ -48,7 +48,7 @@ def speed_max_tokens(cfg):
 
 
 def speed_path():
-    return os.path.join(os.path.dirname(os.path.abspath(CONFIG_PATH)), "speed.json")
+    return os.path.join(RUNTIME_DIR, "speed.json")
 
 
 def load_speed():

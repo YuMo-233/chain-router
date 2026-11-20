@@ -4,7 +4,7 @@
 const fs = require("fs");
 const path = require("path");
 
-const src = fs.readFileSync(path.join(__dirname, "router", "page.py"), "utf8");
+const src = fs.readFileSync(path.join(__dirname, "..", "router", "page.py"), "utf8");
 // 源文件是 CRLF：不先归一化，下面按 "\n}\n" 找函数尾巴会一个都找不到
 const js = src.replace(/\r\n/g, "\n");
 const body = js.slice(js.indexOf('<script>\n"use strict";\n'), js.lastIndexOf("</script>"));
