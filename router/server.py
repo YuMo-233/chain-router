@@ -1924,8 +1924,32 @@ class Handler(BaseHTTPRequestHandler):
                 buf = []
             return True
 
+        # 整轮上限：silent 只管「两帧之间静默多久」，挡不住「每隔 40 秒挤一帧」的
+        # 细水长流——那种上游能永远读下去，线程/并发名额/上游连接一直占着，客户端
+        # 看到请求永不结束。request_timeout（页面上叫「一个成员最长读多久」）就是
+        # 这个整轮总时长上限，必须真的用上。整组有时限时，取二者更早的。
+        hard_end = t0 + total
+        if self.hard_deadline:
+            hard_end = min(hard_end, self.hard_deadline)
         try:
             while True:
+                # 每轮先把 readline 的超时收敛到「整轮还剩多少」：
+                #  · 还剩很多 → 仍是 silent，两帧间隔照旧只受静默约束；
+                #  · 快到期   → 缩到剩余秒数，到点必然抛超时，不会因为上游一直
+                #               每 40 秒挤一帧就永远读下去；
+                #  · 已到期   → 立刻收手：没出过字就换人，出过字就按断流收尾。
+                remain = hard_end - time.time()
+                if remain <= 0:
+                    if not started:
+                        return False, "整轮 %ds 没出字" % int(total), "transient"
+                    log("流式整轮超过 %ds，按断流收尾" % int(total))
+                    self.stream_error = {
+                        "message": "这个成员整轮超过 %ds，已按断流收尾（内容可能不完整）"
+                                   % int(total),
+                        "type": "server_error", "code": "member_timeout"}
+                    self.stream_error_kind = "transient"
+                    break
+                read_timeout(resp, max(2.0, min(float(silent), remain)))
                 try:
                     line = resp.readline()
                 except (TimeoutError, socket.timeout):
