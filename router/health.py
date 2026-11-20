@@ -171,6 +171,24 @@ INLINE_RETRY_MAX = 5      # 抖动时同一成员原地重试的上限（再多�
 INLINE_RETRY_WAIT = 15    # 每次重试最多歇（秒）：给得太大等于让用户干等
 
 
+def retry_fits(deadline, wait, next_need, now=None):
+    """原地重试的时间闸门：这次重试会不会把「下一个成员开口」的时间挤掉？
+
+    deadline 是整组时限（0/None = 不限），wait 是这次重试要等的秒数，
+    next_need 是下一个可试成员开口所需的秒数（0 = 后面没人了）。
+
+    返回 False 表示：再重试下去，花完 wait 之后剩余时间已经不够下一个成员
+    开口——那就别重试，直接换人。否则会出现"死掉的上方把预算吃光、下方因
+    剩余时间不够被跳过、整组失败"，而本来几秒内就能落到下方。
+
+    没有 deadline、或后面没人了，一律允许（那是最后的希望，让它用完整预算）。
+    """
+    if not deadline or next_need <= 0:
+        return True
+    now = time.time() if now is None else now
+    return (deadline - now - wait) >= next_need
+
+
 def inline_retry_policy(cfg):
     """抖一下时，同一个成员在本轮内先原地重试几次再换人：(次数, 每次间隔秒)。
 

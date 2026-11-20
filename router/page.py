@@ -790,8 +790,13 @@ var KIND_CN={quota:"额度用尽",auth:"密钥不对",transient:"网络/服务�
    收起时一个字都不多占，表格宽度不变。 */
 function attemptsRow(x, lp){
   var list=x.attempts||[];
+  // 「试了几个成员」要按人去重：原地重试会在同一成员上连打几次，那是 1 个人
+  // 被打了 N 次，不该让人以为换了 N 个模型。真打了更多次时另外注明。
+  var seen={}, mcount=0;
+  list.forEach(function(a){ if(a.member&&!seen[a.member]){ seen[a.member]=1; mcount++; } });
+  var extra = list.length>mcount ? ("，共打了 "+list.length+" 次") : "";
   var h='<tr class="logdetail"><td colspan="9"><div class="attbox">'+
-        '<div class="atth">这次请求内部试了 '+list.length+' 个（从上往下按先后顺序）</div>';
+        '<div class="atth">这次请求内部试了 '+mcount+' 个'+extra+'（从上往下按先后顺序）</div>';
   list.forEach(function(a,i){
     var cls = a.skip ? "dim2" : (a.ok ? "ok" : "bad");
     var tag = a.skip ? "跳过" : (a.ok ? "成功" : "失败");
@@ -1337,8 +1342,8 @@ function viewSettings(){
         '</div><div class="hint">只等几秒的：解冻时间超过上面的「回头前最多等」就直接报错，让客户端自己退避。'+
           '等到最近解冻：哪怕要等十几秒也等，上限还是「回头前最多等」。</div></div>'+
         row("抖动后降权多久","抖一下不记故障，只是这段时间它排在队尾。0 = 关掉降权（退回「一次失败就记一笔」）","demote_seconds","秒")+
-        row("抖动时原地重试次数","抖一下（限流/超时）时，同一个模型先原地重试几次再换下一个。0 = 关掉（一抖就换人）。适合「额度多但不稳」的上方模型，少浪费它的额度、也少把提示缓存炸掉","inline_retry","次")+
-        row("原地重试间隔","每次原地重试前先歇几秒","inline_retry_wait","秒")+
+        row("抖动时原地重试次数","抖一下（限流 / 超时 / 5xx / 连不上）时，同一个模型先原地重试几次再换下一个。0 = 关掉（一抖就换人）。适合「额度多但不稳」的上方模型，少浪费它的额度、也少把提示缓存炸掉","inline_retry","次")+
+        row("原地重试间隔","每次原地重试前先歇几秒。0 = 不等待、立刻连打（上游可能更反感这个刚被限流的模型）","inline_retry_wait","秒")+
         row("保险丝","整组总时限填 0（不限）时才生效：只为防一个卡死的连接永远占着并发槽。到点停止回退，不记任何成员失败","chain_fuse","秒")+
       '</div></details></div></div>';
 

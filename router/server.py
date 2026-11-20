@@ -202,7 +202,7 @@ class Handler(BaseHTTPRequestHandler):
         from urllib.parse import quote
         return {
             "x-router-used": quote(member, safe="/:@"),
-            "x-router-tries": str(getattr(self, "tries", 1)),
+            "x-router-tries": str(getattr(self, "tries_member", 0) or 1),
             "x-router-chain": quote(getattr(self, "group", ""), safe=""),
         }
 
@@ -1225,7 +1225,15 @@ class Handler(BaseHTTPRequestHandler):
         # 否则客户端会显示成上游的真实模型名（比如 ok-2），让人以为请求串了。
         self.requested_model = wanted or group
         self.tries = 0
-        self.truncated = False
+        # 真正被派上场的「成员个数」。原地重试会在同一成员上连打几次，tries 记的是
+        # 打出去的次数（明细/测速要它），但 x-router-tries 说好的是"试了几个成员"，
+        # 拿次数去报会变成"试了 3 个"其实只碰过 1 个成员。
+        self.tries_member = 0
+        self.truncated = False    # 流没跑完（上游断在半截 / 以错误帧收场）——真截断
+        # 响应头是否已经发给客户端。一旦发出，这个请求就只能走"不可重来"那条路：
+        # 不能再进 try_stream 写第二个 200，也不能换人重放。和 truncated 分开，
+        # 是因为"头已发"比"内容不完整"更早成立（正常流式成功也是头已发）。
+        self.headers_sent = False
         self.stream_error = None   # 上游在流里报的错，原样转给客户端
         self.stream_error_kind = ""  # keep-alive 下 Handler 实例跨请求复用，不重置会把上一请求的记账类型带过来
         self._dsml_woke = False    # 同上：DSML 唤醒每请求最多一次
@@ -1396,6 +1404,10 @@ class Handler(BaseHTTPRequestHandler):
                         fired += 1
                         fired_any += 1
                         self.tries += 1
+                        if attempt_no == 1:
+                            # 只有"第一次碰这个成员"才算试了一个人；原地重试是
+                            # 同一个人被打了几次，不该让 x-router-tries 跟着涨
+                            self.tries_member += 1
                         t0 = time.time()
                         exc = None
                         try:
@@ -1454,11 +1466,26 @@ class Handler(BaseHTTPRequestHandler):
                         # 一次限流/超时常常几秒就恢复。以前抖一下就降权、本轮直接
                         # 换下方，等于把上方（额度多、但不稳）白白让了出去。这里给
                         # 它几次机会：撑过去就继续用它（额度吃到、提示缓存也不丢），
-                        # 真不行才记账换人。已发字节（truncated）或到整组时限就不再
-                        # 试——那两种情况重试也没意义。
+                        # 真不行才记账换人。已发响应头（headers_sent）或到整组时限就
+                        # 不再试——头一发出去，重试就会给客户端补第二个 200 状态行。
                         over_deadline = bool(self.deadline and time.time() > self.deadline)
+                        # 时间闸门：重试要花 inline_wait 秒，花完之后还得给「下一个
+                        # 成员」留够它开口的时间。否则就会出现最糟的一种：一个死掉的
+                        # 上方把整组预算一口气耗光，下方成员在派发前因为"剩下不够它
+                        # 开口"被跳过，整组直接失败——而几秒内本来就能落到下方。
+                        # 没有下一个成员时（它是最后的希望）不设闸门，让它用完整预算。
+                        nxt_need = 0.0
+                        if self.deadline:
+                            for nxt in members[i + 1:]:
+                                if nxt in dead_set:
+                                    continue
+                                nxt_need = member_timeout(
+                                    nxt, cfg)["silent" if stream else "plain_first"]
+                                break
+                        retry_affordable = retry_fits(self.deadline, inline_wait, nxt_need)
                         if (kind in SOFT_KINDS and attempt_no <= inline_total
-                                and not self.truncated and not over_deadline):
+                                and not self.headers_sent and not over_deadline
+                                and retry_affordable):
                             if exc is not None and isinstance(exc, urllib.error.HTTPError):
                                 try:
                                     exc.close()      # 不关的话，每失败一次漏一个 socket
@@ -1485,6 +1512,10 @@ class Handler(BaseHTTPRequestHandler):
                             # 绝不能记失败/冷却（和主循环里"到点停止回退"同一口径）。
                             log("%s到点，停止原地重试" % getattr(self, "deadline_kind", "整组"))
                             break
+                        elif (kind in SOFT_KINDS and not retry_affordable
+                                and not self.headers_sent and not over_deadline):
+                            log("%s 抖了一下（%s），但再重试会挤掉后面成员开口的时间，直接换人"
+                                % (member, reason))
                         # ---- 最终失败：记账 + 降权/冷却 ----
                         if exc is not None:
                             ra = retry_after_of(exc)
@@ -2220,6 +2251,16 @@ class Handler(BaseHTTPRequestHandler):
                             self.send_header(k, v)
                         self.end_headers()
                         self.close_connection = True
+                        # 头已经 flush 给客户端了（end_headers 即 flush）。从这里起，
+                        # 无论后面是收完收尾还是炸掉，响应都只能走"不能重发"这一条路：
+                        # 主循环里判断能不能原地重试 / 能不能换人，看的是 headers_sent。
+                        # 以前没有这个标记，只靠 truncated——但它表达的是"内容不完整"，
+                        # 正常成功时也是 False，于是"发完头之后立刻抛异常"的路径
+                        # （上游 RST / IncompleteRead / chunked 解码炸）会被主循环
+                        # 当成"还能重来"，再进 try_stream 写第二个 200 状态行。
+                        # 客户端已经收到半截 SSE，后面再接一段新响应头 = 报文损坏。
+                        # headers_sent 单独表示"头已发"，不受成功/失败影响。
+                        self.headers_sent = True
                         for b in buf:
                             self.write(b)
                     except ClientGone:

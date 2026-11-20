@@ -110,6 +110,53 @@ check("间隔超上限夹到 INLINE_RETRY_WAIT",
 check("负数夹到 0", inline_retry_policy({"inline_retry": -5, "inline_retry_wait": -5})
       == (0, 0.0))
 
+print("---- config_from_ui：页面上填的数怎么收（链路别漂） ----")
+from router.config import config_from_ui                       # noqa: E402
+# config_from_ui 会先校验供应商/路由组，缺了直接返回 None；给一份最小可用底座
+_base = {"providers": {"p": {"base": "http://x", "key": "k"}},
+         "chains": {"g": ["p/m"]}, "default_chain": "g"}
+raw = dict(DEFAULTS, **_base)
+raw.update({"inline_retry": 99, "inline_retry_wait": 99})
+c3, errs3, _w3 = config_from_ui(raw, {})
+check("超上限被拦下（两条报错）", c3 is not None and len(errs3) == 2, errs3)
+check("次数报错写的是 0 ~ %d" % INLINE_RETRY_MAX,
+      any("0 ~ %d" % INLINE_RETRY_MAX in e for e in errs3), errs3)
+check("间隔报错写的是 0 ~ %d" % INLINE_RETRY_WAIT,
+      any("0 ~ %d" % INLINE_RETRY_WAIT in e for e in errs3), errs3)
+check("超限时回退到默认值（0 / 2）",
+      (c3 or {}).get("inline_retry") == 0 and (c3 or {}).get("inline_retry_wait") == 2,
+      (c3 or {}).get("inline_retry"), )
+cfg_edge, errs_edge, _ = config_from_ui(
+    dict(DEFAULTS, **_base, inline_retry=INLINE_RETRY_MAX,
+         inline_retry_wait=INLINE_RETRY_WAIT), {})
+check("贴边的上限能存下去", cfg_edge is not None and not errs_edge, errs_edge)
+check("存下去的就是填的那个数",
+      cfg_edge and cfg_edge.get("inline_retry") == INLINE_RETRY_MAX
+      and cfg_edge.get("inline_retry_wait") == INLINE_RETRY_WAIT)
+raw_missing = dict(DEFAULTS, **_base)
+raw_missing.pop("inline_retry", None)
+raw_missing.pop("inline_retry_wait", None)
+cfg_old, errs_old, _ = config_from_ui(raw_missing, {})
+check("旧配置缺这两个键时取默认（0 / 2），不报错",
+      cfg_old is not None and not errs_old
+      and cfg_old.get("inline_retry") == 0 and cfg_old.get("inline_retry_wait") == 2,
+      (errs_old, cfg_old and (cfg_old.get("inline_retry"),
+                              cfg_old.get("inline_retry_wait"))))
+
+print("---- 页面 JS 校验数字必须与 health 那份常量一致（四处定义别漂） ----")
+import re                                                       # noqa: E402
+psrc = open(os.path.join(ROOT, "router", "page.py"), encoding="utf-8").read()
+m_ir = re.search(r"ir>=0&&ir<=(\d+)", psrc)
+m_irw = re.search(r"irw>=0&&irw<=(\d+)", psrc)
+check("页面找得到原地重试次数校验", bool(m_ir))
+check("页面找得到原地重试间隔校验", bool(m_irw))
+check("次数上限一致（页面 %s / 后端 %s）" % (m_ir and m_ir.group(1), INLINE_RETRY_MAX),
+      bool(m_ir) and int(m_ir.group(1)) == INLINE_RETRY_MAX)
+check("间隔上限一致（页面 %s / 后端 %s）" % (m_irw and m_irw.group(1), INLINE_RETRY_WAIT),
+      bool(m_irw) and int(m_irw.group(1)) == INLINE_RETRY_WAIT)
+check("说明里写清了 0 = 立刻连打",
+      "0 = 不等待" in psrc or "0 = 立刻" in psrc, "说明要讲清 0 的后果")
+
 print("---- normalize：手改 config.json 写歪了也不拦启动 ----")
 c = dict(DEFAULTS)
 c["inline_retry"] = 99
@@ -161,6 +208,11 @@ class Up(BaseHTTPRequestHandler):
         elif model == "dead":
             return self._send(503, {"error": {"message": "temporarily unavailable",
                                               "type": "service_unavailable"}})
+        elif model == "nokey":
+            # 硬故障：额度/鉴权类错误。原地重试没意义（等多久都不会变好），
+            # 必须一次就换人，不能因为开了 inline_retry 而多打几次
+            return self._send(402, {"error": {"message": "余额不足",
+                                              "type": "insufficient_quota"}})
         # good 落到下面的 200 分支
         self._send(200, {"id": "x", "object": "chat.completion",
                          "choices": [{"index": 0, "message": {"role": "assistant",
@@ -199,7 +251,12 @@ cfg = {
     # 上方是一抖就好的 flap，下方是一直挂的 dead——验证原地重试能救回上方
     "chains": {"g": ["fake/flap", "fake/dead"],
                # 上方一直抖、下方正常：验证重试会用尽而换人，不会无限赖在上方
-               "g2": ["fake/always", "fake/good"]},
+               "g2": ["fake/always", "fake/good"],
+               # 上方硬故障（没钱）、下方正常：验证 402 不触发原地重试，一次就换
+               "g3": ["fake/nokey", "fake/good"],
+               # 时间闸门：上方死、下方 good。间隔设得很大（8 秒）而整组预算很小
+               # （4 秒）——一次重试就会挤掉下方开口的时间，必须跳过重试直接换人
+               "g4": ["fake/dead", "fake/good"]},
     "default_chain": "g",
 }
 with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:
@@ -276,6 +333,34 @@ try:
     check("上方被打了 1+重试 次（用尽才换）", Up.hits.get("always") == 3,
           Up.hits.get("always"))
     check("重试用尽后换到了下方 good", Up.hits.get("good") == 1, Up.hits.get("good"))
+
+    print("---- 端到端：硬故障（402 余额不足）绝不原地重试，一次就换人 ----")
+    Up.hits.pop("nokey", None)
+    Up.hits.pop("good", None)
+    code3, raw3, secs3 = ask("g3")
+    check("客户端仍拿到成功（换到下方兜住）", code3 == 200 and "好了" in raw3,
+          (code3, raw3[:50]))
+    check("402 的上方只被打 1 次（没有原地重试）", Up.hits.get("nokey") == 1,
+          Up.hits.get("nokey"))
+    check("立刻换到下方 good（没在硬故障上空等）", Up.hits.get("good") == 1,
+          Up.hits.get("good"))
+    check("硬故障不等待（远小于一次重试间隔 1 秒）", secs3 < 0.9, round(secs3, 2))
+
+    print("---- 端到端：时间闸门——重试会挤掉下方开口时间时，不重试直接换人 ----")
+    # 见文件末尾的独立小路由（预算 5 秒 / 间隔 8 秒），这里的老路由预算 60 秒
+    # 不会触发闸门，所以真正的闸门验证放在后面单独起实例。
+
+    print("---- 端到端：x-router-tries 报的是成员数，不是打出去的次数 ----")
+    # g 组的 flap 被原地打了 2 次，但仍只碰过 flap / dead 之外的一个成员
+    r = urllib.request.urlopen(urllib.request.Request(
+        "http://127.0.0.1:%d/v1/chat/completions" % RT_PORT,
+        data=json.dumps({"model": "g",
+                         "messages": [{"role": "user", "content": "你好"}]}).encode(),
+        headers={"Content-Type": "application/json",
+                 "Authorization": "Bearer " + KEY}), timeout=40)
+    tries_hdr = r.headers.get("x-router-tries")
+    r.read()
+    check("原地重试 2 次后，头里仍报只试了 1 个成员", tries_hdr == "1", tries_hdr)
 finally:
     try:
         proc.terminate()
@@ -287,6 +372,93 @@ finally:
     ERR.close()
     try:
         shutil.rmtree(tmp)
+    except Exception:
+        pass
+
+# ------------------------------------------------ 时间闸门（纯函数 + 独立小路由）
+print("---- retry_fits：重试会不会挤掉下一个成员开口的时间 ----")
+from router.health import retry_fits                             # noqa: E402
+now0 = 1000.0
+# 余 10 秒，要等 8 秒，下一个要 5 秒才开口 → 10-8=2 < 5，不够 → 不许重试
+check("余 10s / 等 8s / 下方要 5s → 不许重试", retry_fits(now0 + 10, 8, 5, now0) is False)
+# 余 30 秒，等 8 秒，下面要 5 秒 → 22 >= 5，够 → 允许
+check("余 30s / 等 8s / 下方要 5s → 允许重试", retry_fits(now0 + 30, 8, 5, now0) is True)
+# 没有整组时限：不禁
+check("无 deadline（不限时）→ 允许", retry_fits(0, 8, 5, now0) is True)
+# 后面没人了（next_need=0）：让它用完整预算
+check("后面没有可试成员 → 允许", retry_fits(now0 + 1, 8, 0, now0) is True)
+# 贴边：正好相等算够
+check("余 13s / 等 8s / 下方要 5s（相等）→ 允许",
+      retry_fits(now0 + 13, 8, 5, now0) is True)
+
+print("---- 端到端：时间闸门真能保住下方（独立小路由：预算 12s / 开口 10s / 间隔 8s） ----")
+# 这条路由专为闸门而生：整组预算 12 秒、单元格开口上限 10 秒、原地重试间隔 8 秒。
+# 上方 dead 会立刻 503，此时剩 ~12 秒：若重试就要先等 8 秒，等完只剩 ~4 秒，
+# 已不够下方 good 开口（需 10 秒）→ 下方被跳过 → 整组失败。闸门应识破这点，
+# 跳过重试直接换到 good（剩 12 秒够它开口）。
+RT2_PORT = RT_PORT + 3
+tmp2 = os.path.join(tempfile.gettempdir(), "crt_gate")
+shutil.rmtree(tmp2, ignore_errors=True)
+os.makedirs(tmp2)
+shutil.copy(os.path.join(ROOT, "chain_router.py"), os.path.join(tmp2, "chain_router.py"))
+shutil.copytree(os.path.join(ROOT, "router"), os.path.join(tmp2, "router"),
+                ignore=shutil.ignore_patterns("__pycache__"))
+# 主路由的上游在上面的 finally 里已经 shutdown 了（socket 还占着端口，只是没人
+# accept，连过去会 hang），所以这里换个独立端口重起上游，供 proc2 用。
+UP2_PORT = UP_PORT + 1
+up2 = ThreadingHTTPServer(("127.0.0.1", UP2_PORT), Up)
+threading.Thread(target=up2.serve_forever, daemon=True).start()
+cfg2 = dict(cfg)
+cfg2["providers"] = {"fake": {"base": "http://127.0.0.1:%d/v1" % UP2_PORT, "key": "k"}}
+cfg2.update({"listen_port": RT2_PORT, "chain_timeout": 12, "inline_retry_wait": 8,
+             "silent_timeout": 10, "plain_first_timeout": 10,
+             "chains": {"g4": ["fake/dead", "fake/good"]}, "default_chain": "g4"})
+with open(os.path.join(tmp2, "config.json"), "w", encoding="utf-8") as f:
+    json.dump(cfg2, f, ensure_ascii=False, indent=2)
+OUT2 = open(os.path.join(tmp2, "out.log"), "ab")
+ERR2 = open(os.path.join(tmp2, "err.log"), "ab")
+proc2 = None
+try:
+    if not free_port(RT2_PORT):
+        check("闸门用的端口可用", False, RT2_PORT)
+    else:
+        proc2 = subprocess.Popen([sys.executable, "-X", "utf8", "chain_router.py", "--no-browser"],
+                                 cwd=tmp2, stdout=OUT2, stderr=ERR2,
+                                 creationflags=0x00000008 | 0x00000200)
+        check("闸门路由起来了", wait_port(RT2_PORT))
+        Up.hits.pop("dead", None)
+        Up.hits.pop("good", None)
+        req4 = urllib.request.Request(
+            "http://127.0.0.1:%d/v1/chat/completions" % RT2_PORT,
+            data=json.dumps({"model": "g4",
+                             "messages": [{"role": "user", "content": "你好"}]}).encode(),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + KEY})
+        t4 = time.time()
+        try:
+            r4 = urllib.request.urlopen(req4, timeout=30)
+            code4, raw4 = r4.getcode(), r4.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            code4, raw4 = e.code, e.read().decode("utf-8", "replace")
+        secs4 = time.time() - t4
+        check("整组成功（下方被保住了）", code4 == 200 and "好了" in raw4,
+              (code4, raw4[:400]))
+        check("上方 dead 只被打 1 次（闸门拦下了重试）", Up.hits.get("dead") == 1,
+              Up.hits.get("dead"))
+        check("下方 good 拿到了请求（没被时间饿死）", Up.hits.get("good") == 1,
+              Up.hits.get("good"))
+        check("总耗时短于一次重试间隔 8 秒（确实没等重试）", secs4 < 7.0, round(secs4, 2))
+finally:
+    if proc2 is not None:
+        try:
+            proc2.terminate()
+            proc2.wait(timeout=10)
+        except Exception:
+            pass
+    up2.shutdown()
+    OUT2.close()
+    ERR2.close()
+    try:
+        shutil.rmtree(tmp2)
     except Exception:
         pass
 
