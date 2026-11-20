@@ -321,7 +321,16 @@ td.num.tot{font-weight:600;color:var(--ink)}
 .dhint{display:none;color:#b91c1c;font-size:12px;margin-top:7px;line-height:1.5}
 .dialog .db{padding:6px 20px 16px}
 .dialog .df{padding:12px 20px;background:#fafbfc;border-top:1px solid var(--line2);
-  display:flex;justify-content:flex-end;gap:8px}
+  display:flex;justify-content:flex-end;gap:8px;align-items:center}
+/* 成员历史弹层：比默认弹窗宽，内容按时间倒序、可分页 */
+.dialog.wide{width:760px;max-width:96vw}
+.dialog.wide .db{padding:0 0 4px;max-height:70vh;overflow:auto}
+.dialog.wide .mhist-bar{display:flex;align-items:center;gap:10px;padding:12px 18px 8px;flex-wrap:wrap}
+.dialog.wide .mhist-hint{font-size:12px;color:var(--dim);line-height:1.5;flex:1;min-width:160px}
+.mhist-foot{padding:10px 18px;background:#fafbfc;border-top:1px solid var(--line2);
+  display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.mem .name{cursor:pointer}
+.mem .name:hover{text-decoration:underline;color:var(--brand)}
 
 /* toast */
 #toasts{position:fixed;right:22px;bottom:84px;z-index:90;display:flex;flex-direction:column;gap:8px;align-items:flex-end}
@@ -703,7 +712,7 @@ function render(){
 /* 最近调用分页：状态放内存（S.logPage/S.logSize），刷新页面回到第 1 页。
    0 表示"全部"——条数不多时一屏看完最省事。 */
 var LOG_SIZES=[20,50,100,200,0];
-var CALLS_KEEP=500;   /* 跟后端 state.CALLS_KEEP 同一个数，只用于文案提示 */
+var CALLS_KEEP=1200;  /* 跟后端 state.CALLS_KEEP 同一个数，只用于文案提示 */
 function logsAll(){
   var st=S.state;
   return (st&&st.logs)||[];
@@ -753,6 +762,109 @@ function logMeta(x){
    按行号记的话翻个页、来了条新记录，展开的位置就跑到别人身上去了。 */
 function logKey(x){
   return (x.ts||0)+"|"+(x.time||"")+"|"+(x.member||"")+"|"+(x.ms||0);
+}
+/* ---------------- 成员历史弹层 ----------------
+   点成员名弹出它的全部调用历史：完整历史 = 全局记录里属于它的行 ∪ 它自己的
+   快照，按 id 去重、时间倒序、分页（每页 20/50/100 可调，默认 50）。
+   走独立接口 /_member_history，不塞进轮询体——点成员才拉一次，翻页再拉。 */
+function mhistKey(x){
+  return (x.ts||0)+"|"+(x.time||"")+"|"+(x.member||"")+"|"+(x.ms||0);
+}
+function mhistRowHtml(x, ri){
+  var okk=(x.ok===true)||(x.ok==null&&(x.result==="成功"||x.result==="成功（已裁剪重试）"));
+  var m=logMeta(x);
+  var tk=tokOf(x);
+  var estOut=!!(x.est && x.tout==null);
+  var open = S.mhist && S.mhist.open && S.mhist.open[mhistKey(x)];
+  return '<tr class="logrow'+(m.canopen?" canopen":"")+(open?" open":"")+'"'+
+    (m.canopen?' data-act="mhist-open" data-row="'+ri+'" title="点开看这一次内部过了哪些模型、为什么换人"':'')+'>'+
+    '<td class="dim2" style="white-space:nowrap">'+esc(logWhen(x))+'</td><td>'+esc(x.group)+'</td>'+
+    '<td class="dim hs">'+esc(x.ask||"—")+'</td>'+
+    '<td><span class="tag '+(okk?"ok":"bad")+'">'+esc(x.result)+'</span>'+
+      (m.badge?' <span class="dim2" style="font-size:11.5px">'+m.badge+'</span>':'')+'</td>'+
+    '<td class="num dim2">'+x.ms+'ms</td>'+
+    tokCell(tk&&tk.tin,"tokio",x,"输入")+
+    tokCell(tk&&tk.tout,"tokio",x,"输出",estOut)+
+    tokCell(tk&&tk.tot,"tot",x,"合计")+
+    '</tr>'+
+    (open?attemptsRow(x):"");
+}
+function mhistPager(pages, cur){
+  if(pages<=1) return "";
+  return '<button class="btn sm" data-act="mhist-page" data-page="1"'+(cur<=1?' disabled':'')+'>第一页</button>'+
+    '<button class="btn sm" data-act="mhist-page" data-page="'+(cur-1)+'"'+(cur<=1?' disabled':'')+'>上一页</button>'+
+    '<span class="dim2" style="font-size:11.5px;margin:0 2px">第 '+cur+' / '+pages+' 页</span>'+
+    '<button class="btn sm" data-act="mhist-page" data-page="'+(cur+1)+'"'+(cur>=pages?' disabled':'')+'>下一页</button>'+
+    '<button class="btn sm" data-act="mhist-page" data-page="'+pages+'"'+(cur>=pages?' disabled':'')+'>最后一页</button>';
+}
+function openMemberHistory(member){
+  if(!member) return;
+  S.mhist={member:member, page:1, size:50, total:0, rows:[], open:{}};
+  renderMhist();
+  mhistFetch();
+}
+function closeMhist(){
+  var m=$("#mask");
+  m.classList.remove("on"); m.innerHTML=""; m.onclick=null;   // dialog() 留下的旧处理别带到这里
+  if(window.mhistEsc){ document.removeEventListener("keydown", window.mhistEsc); window.mhistEsc=null; }
+  S.mhist=null;
+}
+function mhistBindClose(){
+  // Esc 关掉弹层。document 委托一次只绑一次（重绘不重复绑）。
+  // 注意挂 window 的名字不能叫 mhistKey——那名字已经被行键函数占了
+  if(!window.mhistEsc){
+    window.mhistEsc=function(ev){
+      if(ev.key==="Escape" && S.mhist){ ev.preventDefault(); closeMhist(); }
+    };
+    document.addEventListener("keydown", window.mhistEsc);
+  }
+}
+function renderMhist(){
+  var s=S.mhist; if(!s) return;
+  var m=$("#mask");
+  var pages=Math.max(1, Math.ceil(s.total/s.size));
+  var body;
+  if(!s.rows.length){
+    body='<div class="dim" style="padding:26px 18px;text-align:center">这个模型还没有调用记录</div>';
+  }else{
+    body='<div class="mhist-bar">'+
+      '<span class="dim2" style="font-size:12px">共 '+s.total+' 条</span>'+
+      '<label class="dim2" style="font-size:12px">每页 '+
+        '<select class="inp" data-mhistsize="1" style="width:70px;padding:2px 6px;font-size:12px">'+
+          [20,50,100].map(function(n){ return '<option value="'+n+'"'+(s.size===n?" selected":"")+'>'+n+'</option>'; }).join("")+
+        '</select> 条</label>'+
+      '<span class="mhist-hint">按时间倒序，最新在上。点带「转了 N 次 / 跳过 M 个」的行能展开内部明细。</span></div>'+
+      '<div class="tw"><table><tr><th>时间</th><th>组</th><th class="hs">问的什么</th>'+
+        '<th>结果</th><th class="num">耗时</th>'+
+        '<th class="num tokio">输入</th><th class="num tokio">输出</th><th class="num">合计</th></tr>'+
+      s.rows.map(function(x,ri){ return mhistRowHtml(x,ri); }).join("")+
+      '</table></div>';
+  }
+  m.innerHTML=
+    '<div class="dialog wide" role="dialog" aria-modal="true">'+
+      '<div class="dh" id="mhist-ttl">'+esc(s.member)+' <span class="dim2" style="font-weight:400;font-size:12px">的调用历史</span></div>'+
+      '<div class="db">'+body+'</div>'+
+      '<div class="mhist-foot">'+mhistPager(pages,s.page)+
+        '<span style="flex:1"></span>'+
+        '<button class="btn ghost" data-act="mhist-close">关闭</button></div>'+
+    '</div>';
+  m.classList.add("on");
+  mhistBindClose();
+  // 点遮罩空白处关掉（点弹层内部不关）
+  var opened=Date.now();
+  m.onclick=function(ev){
+    if(ev.target===m && Date.now()-opened>250) closeMhist();
+  };
+}
+function mhistFetch(){
+  var s=S.mhist; if(!s) return;
+  var url="/_member_history?member="+encodeURIComponent(s.member)+
+          "&page="+s.page+"&size="+s.size;
+  return fetch(url,{cache:"no-store"}).then(function(r){ return r.json(); }).then(function(d){
+    if(!d || !d.ok){ toast("读不到这个模型的历史","bad"); return; }
+    s.total=d.total||0; s.rows=d.rows||[]; s.page=d.page||1;
+    renderMhist();
+  }).catch(function(){ toast("读不到这个模型的历史","bad"); });
 }
 /* ---------------- 每次请求的 token ----------------
    只摆上游真报的三个数：输入 / 输出 / 合计。老记录里我们只存过输出，
@@ -889,7 +1001,7 @@ function viewOverview(){
   st.groups.forEach(function(g){
     var rows=g.members.map(function(m,i){
       return '<div class="mem'+(m.disabled?" off":"")+'"><span class="idx">'+(i+1)+'</span>'+
-        '<span class="name">'+esc(m.id)+'</span>'+
+        '<span class="name" data-act="member-history" data-member="'+esc(m.id)+'" title="点开看这个模型的全部调用历史（不受面板保留条数限制，按时间倒序、可翻页）">'+esc(m.id)+'</span>'+
         (m.disabled
           ? '<span class="tag plain" title="保存后不再参与这个组，但没被删掉">已停用</span>'
           : healthTag(m)+ (m.last&&m.last!=="正常"?'<span class="why" title="'+esc(m.last)+'">'+esc(m.last)+'</span>':''))+
@@ -999,7 +1111,7 @@ function viewChains(){
       return '<div class="mem'+(isOff?" off":"")+'" data-pinrow="1" data-group="'+esc(g)+'" data-member="'+esc(m)+'" data-i="'+i+'">'+
         '<span class="grip" data-act="grip" title="按住这里上下拖，松手换位置（要保存才生效）" aria-label="拖动排序 '+esc(m)+'">⋮⋮</span>'+
         '<span class="idx">'+(i+1)+'</span>'+
-        '<span class="name">'+esc(m)+(bad?' <span class="tag bad">供应商不存在</span>':'')+'</span>'+
+        '<span class="name" data-act="member-history" data-member="'+esc(m)+'" title="点开看这个模型的全部调用历史（不受面板保留条数限制，按时间倒序、可翻页）">'+esc(m)+(bad?' <span class="tag bad">供应商不存在</span>':'')+'</span>'+
         '<span class="tag brand ptag" title="只影响新的请求，不动配置里的顺序"'+(pn?'':' style="display:none"')+'>'+esc(pinTxt)+'</span>'+
         (isOff?'<span class="tag plain" title="保存后不再参与这个组">已停用</span>'
               :(hmap[m]?healthTag(hmap[m]):''))+
@@ -1521,11 +1633,13 @@ function autoSpdText(a){
 function autoSpdTitle(a){
   if(!a) return "";
   var n=a.n||10;
-  var s="自动测速：最近 "+n+" 次真实请求的平均速度（不是手动测的）\n";
+  var s=a.stale
+    ? "自动测速（旧数据）：来自快照里最近 "+n+" 条成功记录，近期没有新流量\n"
+    : "自动测速：最近 "+n+" 次真实请求的平均速度（不是手动测的）\n";
   s+="口径和手动一样：总 token ÷ 总耗时（含等首字），只是把 "+n+" 次合起来算，减少抖动\n";
   s+=(a.est?"含估算样本：上游没给 usage 的次数按字数估的，只求比较快慢，别当精确值\n"
            :"全部来自上游 usage 的实测 token 数\n");
-  s+="这个读数来自平时真实对话，不额外发请求；没凑满 "+n+" 次时不显示";
+  s+=a.stale?"这个数是当时真实流量算出来的，最近没用它所以标为旧数据":"这个读数来自平时真实对话，不额外发请求";
   if(a.at) s+="\n"+agoText(a.at)+"更新";
   return s;
 }
@@ -2205,6 +2319,15 @@ document.addEventListener("change", function(ev){
     render();
     return;
   }
+  // 成员历史弹层里的「每页 N 条」：只影响这一个成员的历史，不是配置
+  if(el.dataset && el.dataset.mhistsize!==undefined){
+    if(!S.mhist) return;
+    var n2=parseInt(el.value,10);
+    S.mhist.size=isNaN(n2)?50:n2;
+    S.mhist.page=1;
+    mhistFetch();
+    return;
+  }
   if(el.tagName==="SELECT" && el.dataset.path!==undefined){
     setPath(S.cfg, JSON.parse(el.dataset.path), el.value);
     touch(); render();
@@ -2273,6 +2396,24 @@ document.addEventListener("click", async function(ev){
     if(S.logOpen[k]) delete S.logOpen[k]; else S.logOpen[k]=1;
     render();
     return;
+  }
+
+  if(act==="member-history"){ openMemberHistory(b.dataset.member); return; }
+  if(act==="mhist-close"){ if(S.mhist) closeMhist(); return; }
+  if(act==="mhist-page"){
+    if(!S.mhist) return;
+    S.mhist.page=parseInt(b.dataset.page,10)||1;
+    return mhistFetch();
+  }
+  if(act==="mhist-open"){
+    // 弹层里点行展开/收起内部明细：键用记录自己的时间+成员，翻页不漂
+    if(!S.mhist) return;
+    var rr=(S.mhist.rows||[])[parseInt(b.dataset.row,10)||0];
+    if(!rr) return;
+    var k=mhistKey(rr);
+    if(S.mhist.open && S.mhist.open[k]) delete S.mhist.open[k];
+    else { if(!S.mhist.open) S.mhist.open={}; S.mhist.open[k]=1; }
+    return renderMhist();
   }
 
   if(act==="tab"||act==="jump"||act==="goto"){

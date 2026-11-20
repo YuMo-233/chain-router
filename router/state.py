@@ -37,9 +37,18 @@ LOG_LOCK = threading.Lock()
 # 从这些记录里读，不另外维护一份滑窗。存成 JSONL 追加写——
 # 每次请求只追加一行，不用把 500 条整表重写一遍。
 CALLS_PATH = os.path.join(RUNTIME_DIR, "calls.jsonl")
-CALLS_KEEP = 500            # 内存和界面上最多保留多少条
+CALLS_KEEP = 1200           # 内存和界面上最多保留多少条：对齐文件轮转线，
+                            # 界面能翻到文件里全部存下的记录，磁盘占用不变
 CALLS_ROTATE = 1200         # 文件长到这个行数就压缩重写一次
 CALLS_LOCK = threading.Lock()
+
+# ---- 成员快照：每个成员单独存最近 MEMBER_SNAP_KEEP 条**成功**记录，持久落盘，
+# 不随全局 calls.jsonl 轮转被挤掉。长期不用的成员靠它找回自己的速度记忆。
+# 只装真实流量（页面「测试/测一下」不进），口径同自动测速（成功、tok>0、ms>0）。
+MEMBER_SNAP = {}             # 成员 -> [row, ...]，新的在前，最多 MEMBER_SNAP_KEEP 条
+MEMBER_SNAP_KEEP = 12
+MEMBER_SNAP_LOCK = threading.Lock()
+MEMBERS_PATH = os.path.join(RUNTIME_DIR, "members.json")
 SLOTS = None
 LIST_CACHE = {}      # (供应商, 地址, 密钥) -> (时间, [模型 id])，缓存 5 分钟
 LIST_LOCK = threading.Lock()

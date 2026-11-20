@@ -20,6 +20,7 @@ from unicodedata import east_asian_width
 
 from .state import *
 from . import state        # 亲和表 AFFINITY 要跨函数就地读写，用模块属性引用
+from . import members      # 成员快照：每条成功真实流量顺手记一份
 
 def log(msg):
     print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
@@ -35,6 +36,7 @@ def remember(row, count=True):
     """
     snap = None
     row.setdefault("ts", int(time.time()))   # 跨天以后只靠 "HH:MM:SS" 认不出是哪一天
+    row.setdefault("id", members.new_id())   # 身份证号：快照与全局记录靠它对上去重
     with LOG_LOCK:
         LOG.insert(0, row)
         del LOG[CALLS_KEEP:]
@@ -45,6 +47,7 @@ def remember(row, count=True):
         _calls_rewrite(snap)
     else:
         _calls_append(row)
+    members.record_snapshot(row)   # 合格的成功行顺手进该成员快照（不合格内部跳过）
     if not count:
         return
     # 成功/失败按「请求」计一次：一行一次请求，成功就是成功。

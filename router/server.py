@@ -27,6 +27,7 @@ from .health import *
 from .speed import *
 from .config import *
 from .page import *
+from . import members      # 成员快照：完整历史 = 全局记录 ∪ 快照，按 id 去重
 
 def set_pin(group, member, minutes):
     """把某个成员临时提到最前。minutes<=0 表示取消。"""
@@ -461,6 +462,15 @@ class Handler(BaseHTTPRequestHandler):
             q = parse_qs(urlparse(self.path).query)
             pname = (q.get("name") or [""])[0]
             return self.get_secret(pname)
+        if path == "/_member_history":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(self.path).query)
+            member = (q.get("member") or [""])[0]
+            page = (q.get("page") or ["1"])[0]
+            size = (q.get("size") or ["50"])[0]
+            return self.member_history(member, page, size)
         if path == "/favicon.ico":
             return self.send_bytes(204, "image/x-icon", b"")
         if path == "/healthz":
@@ -668,6 +678,7 @@ class Handler(BaseHTTPRequestHandler):
                                         "errors": ["写 config.json 失败：%s" % e]})
         reload_config(force=True)
         migrate_member_keys(old, CONFIG)     # 供应商改名时测速/健康记录跟着搬
+        members.migrate_member_snap_keys(old, CONFIG)  # 成员快照的键跟着搬
         restart = [k for k in ("listen_port", "max_concurrency", "open_browser")
                    if str(old.get(k)) != str(CONFIG.get(k))]
         log("设置页保存了配置：%d 个组、%d 个供应商"
@@ -1043,6 +1054,30 @@ class Handler(BaseHTTPRequestHandler):
                "result": result, "ms": ms, "ask": "（页面测试）"}
         row.update(usage or {})
         remember(row, count=False)
+
+    def member_history(self, member, page="1", size="50"):
+        """某成员的完整历史：全局调用记录里属于它的行 ∪ 它的快照，按 id
+        （老行回落指纹）去重，时间倒序分页。每页 20/50/100 可调，默认 50。
+        走独立接口，不塞进轮询体：点成员才拉，翻页再请求。"""
+        if not member:
+            return self.fail(400, "缺 member 参数")
+        with LOG_LOCK:
+            rows = list(LOG)
+        data = members.member_history(member, rows, page=page, size=size)
+        out = []
+        for x in data["rows"]:
+            out.append({"time": x.get("time") or "", "group": x.get("group") or "",
+                        "ask": ask_view(x.get("ask")), "member": x.get("member") or "",
+                        "result": x.get("result") or "", "ms": x.get("ms") or 0,
+                        "tok": x.get("tok") or 0, "ts": x.get("ts") or 0,
+                        "tin": x.get("tin"), "tout": x.get("tout"),
+                        "ttot": x.get("ttot"), "est": bool(x.get("est")),
+                        "ok": x.get("ok"),
+                        "tries": len(x.get("attempts") or []),
+                        "attempts": x.get("attempts") or []})
+        return self.send_json(200, {"ok": True, "member": member,
+                                    "rows": out, "total": data["total"],
+                                    "page": data["page"], "size": data["size"]})
 
     def timeout_suggest(self):
         """
@@ -2572,6 +2607,8 @@ def main():
     load_speed()          # 上次测出来的速度接着用，不用每次开服务都重测一遍
     migrate_speed_keys()   # 停机期间改过供应商名的话，把测速读数跟着搬过去
     load_calls()          # 调用记录也接着用：概览能往前翻，自动测速不用重新攒样本
+    members.load_members()   # 各成员的成功快照：长期不用的成员靠它留住速度记忆
+    members.backfill_from_calls(LOG)   # 升级首次启动：从现有记录给每个成员补 12 条
     load_concur()         # 自己学到的并发上限也读回来：重启不该忘掉撞过的车
 
     SLOTS.reset(int(CONFIG.get("max_concurrency") or 64))
@@ -2579,11 +2616,11 @@ def main():
     state.ACTUAL_PORT = port
     print("=" * 62)
     print(" 路由组服务已启动")
-    for name, members in (CONFIG.get("chains") or {}).items():
+    for name, ms in (CONFIG.get("chains") or {}).items():
         # 中文占两格，%-20s 会把列对歪，这里按显示宽度补空格
         w = sum(2 if east_asian_width(ch) in "WF" else 1 for ch in name)
-        print("   %s %d 个成员" % (name + " " * max(1, 20 - w), len(members)))
-        for i, m in enumerate(members, 1):
+        print("   %s %d 个成员" % (name + " " * max(1, 20 - w), len(ms)))
+        for i, m in enumerate(ms, 1):
             print("        %d. %s" % (i, m))
     if not CONFIG.get("chains"):
         print("   （还没有配置路由组，去 config.json 的 chains 里写一条）")

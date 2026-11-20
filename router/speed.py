@@ -22,6 +22,7 @@ from .core import *
 # 测速要按思考/正文分开统计「谁快谁慢」，拆分口径必须和出口一致，
 # 所以直接用 thinking 模块的那份实现，不在这里重写一遍。
 from .thinking import thinking_text
+from . import members        # 近期没攒够样本时回落到成员快照
 
 # ------------------------------------------------------------ 测速
 
@@ -186,8 +187,10 @@ AUTO_WINDOW = 12      # 只取最近 12 次：上游速度和时段关系很大�
 def auto_stats(member, rows=None):
     """从调用记录里算这个成员的自动读数：「总 token ÷ 总耗时」，与手动测速同口径。
 
-    只认真正跑完整的成功轮（截断/失败不记 tok）。返回 None 表示样本不够，
-    页面就不显示——宁可空着，也别拿两次短请求算出来的 500 tok/s 骗人。
+    只认真正跑完整的成功轮（截断/失败不记 tok）。近期样本不够时回落到该成员的
+    快照（老的 12 条成功记录）——长期不用的成员靠它找回自己的速度记忆。回落出的
+    读数带 stale=true 和 at（测量时间），页面据此标「N 天前」，不许冒充"现在"。
+    返回 None 表示样本（近期和快照都）不够，页面就不显示。
     """
     if rows is None:
         with LOG_LOCK:
@@ -207,8 +210,20 @@ def auto_stats(member, rows=None):
         picked.append((tok, ms, bool(x.get("est"))))
         if len(picked) >= AUTO_WINDOW:
             break
+    stale = False
     if len(picked) < AUTO_MIN_N:
-        return None
+        # 近期流量不足：翻这个成员的快照旧账，凑够 AUTO_MIN_N 才出读数
+        picked = []
+        for x in members.snapshot_rows(member):     # 新的在前
+            if not members.snap_qualifies(x):
+                continue
+            tok, ms = x.get("tok"), x.get("ms")
+            picked.append((tok, ms, bool(x.get("est"))))
+            if len(picked) >= AUTO_MIN_N:
+                break
+        if len(picked) < AUTO_MIN_N:
+            return None
+        stale = True
     total_tok = sum(p[0] for p in picked)
     total_ms = sum(p[1] for p in picked)
     if total_ms <= 0:
@@ -218,8 +233,16 @@ def auto_stats(member, rows=None):
         if x.get("member") == member and x.get("ts"):
             at = int(x["ts"])
             break
-    return {"tps": round(total_tok / (total_ms / 1000.0), 1),
-            "n": len(picked), "est": any(p[2] for p in picked), "at": at}
+    if stale:
+        # 回落读数的时间取快照里最新那条的 ts（"这个数是哪天量的"）
+        snap = members.snapshot_rows(member)
+        if snap and snap[0].get("ts"):
+            at = int(snap[0]["ts"])
+    out = {"tps": round(total_tok / (total_ms / 1000.0), 1),
+           "n": len(picked), "est": any(p[2] for p in picked), "at": at}
+    if stale:
+        out["stale"] = True
+    return out
 
 
 _AUTO_LAST_SAVE = [0.0]   # 保留：老 speed.json 里的滑窗读数还在用，落盘节流还是要它

@@ -25,6 +25,7 @@ from .core import _fold
 from .health import *
 # public_config 只用这一个测速小工具，整包 import 会绕圈，点名导入。
 from .speed import speed_max_tokens
+from . import members      # 热重载后成员改名：快照的键也要跟着搬
 
 DEMO_CONFIG = {
     "listen_port": 18800,
@@ -118,6 +119,7 @@ def reload_config(force=False):
         old_providers = dict(CONFIG.get("providers") or {})
         old_port = CONFIG.get("listen_port")
         old_conc = CONFIG.get("max_concurrency")
+        old_cfg = dict(CONFIG)          # 手改配置改名时，快照的键也要跟着搬
         new, bad = normalize(new)
         for b in bad:
             log("config.json 有问题：%s" % b)
@@ -128,6 +130,7 @@ def reload_config(force=False):
             CONFIG_MTIME = mtime
             return False
         set_config(new)
+        members.migrate_member_snap_keys(old_cfg, new)
         CONFIG_MTIME = mtime
         CONFIG_BAD_MTIME = 0.0
         log("配置已重新加载：%d 个组（%s）"

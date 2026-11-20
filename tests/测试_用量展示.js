@@ -107,9 +107,13 @@ console.log("---- 表结构与列数对得上 ----");
 // 表头九列，顺序就是页面上看到的顺序（三列 token 在耗时之后）
 check("表头把输入/输出/合计排在耗时之后",
       /<th class="num">耗时<\/th>'\+[\s\S]{0,400}?>输入<\/th>[\s\S]{0,200}?>输出<\/th>[\s\S]{0,200}?>合计<\/th>/.test(body));
-// 每行三个 token 格子（输入/输出/合计），少一个就说明漏渲染了
-check("每行 3 个 token 格子", (body.match(/tokCell\(tk&&tk\./g) || []).length === 3,
-      (body.match(/tokCell\(tk&&tk\./g) || []).length);
+// 每行三个 token 格子（输入/输出/合计），少一个就说明漏渲染了。
+// 只数「最近调用」表（viewOverview）：成员历史弹层那张表也用同样的三格，
+// 全文件数会把两张表算成 6。
+const ov = pick("viewOverview");
+check("最近调用表每行 3 个 token 格子",
+      (ov.match(/tokCell\(tk&&tk\./g) || []).length === 3,
+      (ov.match(/tokCell\(tk&&tk\./g) || []).length);
 // 明细行要横跨全部九列，否则底色只铺一半
 check("明细行 colspan 跟着列数", body.includes('td colspan="9"'));
 
