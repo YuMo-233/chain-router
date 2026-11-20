@@ -3,6 +3,7 @@ config.json
 config.json.bak
 speed.json
 calls.jsonl
+concurrency.json
 backups/
 *.log
 

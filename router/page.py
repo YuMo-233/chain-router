@@ -774,6 +774,13 @@ function ago(ts){
   return Math.floor(s/86400)+" 天前";
 }
 function healthTag(m){
+  // 避让：只是暂时让开（同一把 key 在别处被用了），不是故障，几秒后就回来。
+  // 必须单独一档——判成红色「冷却」夸大了，判成绿色「可用」是骗人：
+  // 灯是绿的、门是锁的，人就会问「明明还有一个可用，怎么全挂了」
+  if(m.left>0 && m.avoid){
+    return '<span class="tag warn" data-coolleft="'+m.left+'" data-coolword="避让" title="'+
+           esc(m.last||"")+'；只是暂时让开，不是故障，'+m.left+' 秒后照常参与">避让 '+m.left+' 秒</span>';
+  }
   if(m.left>0){
     var thaw=new Date(Date.now()+m.left*1000);
     var hh=("0"+thaw.getHours()).slice(-2)+":"+("0"+thaw.getMinutes()).slice(-2);
@@ -2573,11 +2580,14 @@ Promise.all([loadState(), loadCfg()]).then(function(){
     if(!live.length) return;
     [].forEach.call(live,function(x){
       var left=parseInt(x.getAttribute("data-coolleft"),10)-1;
+      // 避让徽标和冷却徽标共用一个倒计时，但说法不一样：
+      // 一个是"不是故障，马上回来"，一个是在养伤
+      var word=x.getAttribute("data-coolword")||"冷却";
       if(left>0){
         x.setAttribute("data-coolleft",left);
         x.textContent = left>=60
-          ? "冷却 "+Math.floor(left/60)+" 分 "+(left%60)+" 秒"
-          : "冷却 "+left+" 秒";
+          ? word+" "+Math.floor(left/60)+" 分 "+(left%60)+" 秒"
+          : word+" "+left+" 秒";
       }
       else x.removeAttribute("data-coolleft");
     });

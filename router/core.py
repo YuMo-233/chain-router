@@ -324,10 +324,12 @@ SOFT_END = "了的吗呢吧啊"
 #   Anthropic {"type": "error", "error": {"type": "overloaded_error"}}
 # 客户端把错误染成红字，认的也是这套枚举，不是正文里写了什么。
 ERROR_TYPE_MAP = {
-    # 额度
+    # 额度（真没钱：改 key / 充值才能解决，客户端停下来才是对的）
     "insufficient_quota": "quota", "quota_exceeded": "quota", "billing_hard_limit_reached": "quota",
-    "rate_limit_exceeded": "quota", "rate_limit_error": "quota", "rate_limit": "quota",
     "free_usage_limit": "quota", "payment_required": "quota",
+    # 限流（此刻太挤：等一会儿就好）。归 transient 而不是 quota——归错了，
+    # 最后那句汇总就会拿"余额不足"去劝客户端放弃重试，本来是等两秒的事。
+    "rate_limit_exceeded": "transient", "rate_limit_error": "transient", "rate_limit": "transient",
     # 鉴权
     "authentication_error": "auth", "invalid_api_key": "auth", "permission_error": "auth",
     "insufficient_permissions": "auth", "account_deactivated": "auth",
@@ -366,6 +368,42 @@ def kind_from_error_obj(err):
             if k.startswith(pat):
                 return kind
     return ""
+
+
+# ---- 429 的两条命，光看状态码分不出来，得读文案 ----
+# 「太挤」：per minute / rpm / too many requests / 免费池被挤满 / 请求过于频繁
+# 「真没钱」：credit balance / 余额 / 欠费 / insufficient_quota / 该充值了
+# 两边的词都可能同时出现（"quota exceeded for rpm"），所以调用方按
+# 「枚举 > 太挤字样 > 保守按额度」的顺序判，别让"额度"两个字抢先。
+THROTTLE_MARKS = (
+    "per minute", "per-min", "perminute", "per second", "per-second",
+    "rpm", "tpm", "rps", "qps",
+    "rate limit", "ratelimit", "rate_limit", "requests per",
+    "too many request", "temporarily rate", "rate-limited", "rate limited",
+    "throttl", "concurrent request", "request limit",
+    "频率", "限流", "请求过多", "请求过于频繁", "访问过于频繁", "太快了",
+    "并发限制", "队列已满", "过载", "繁忙", "拥挤",
+)
+
+HARD_QUOTA_MARKS = (
+    "insufficient_quota", "insufficient quota", "insufficient balance",
+    "insufficient_balance", "credit balance", "credit limit", "out of credit",
+    "no credit", "billing", "payment required", "quota exceeded",
+    "exceeded your current", "free usage limit", "not enough balance",
+    "余额", "欠费", "积分", "充值", "配额不足", "额度",
+)
+
+
+def throttle_text(text):
+    """这段报错像不像「此刻太挤」而不是「真没额度」。"""
+    low = (text or "").lower()
+    return any(w in low for w in THROTTLE_MARKS)
+
+
+def hard_quota_text(text):
+    """这段报错是不是在说「真没钱」。"""
+    low = (text or "").lower()
+    return any(w in low for w in HARD_QUOTA_MARKS)
 
 
 def classify_text(text):
@@ -571,13 +609,16 @@ def classify_exc(err):
         if err.code == 402:
             return "quota", "HTTP 402 余额不足"
         if err.code == 429:
-            # 429 有两种命：每分钟限流（等一会儿就好）和额度用完（等多久都白搭）。
-            # 文案分得出来就分开，分不出来按"额度用完"处理——宁可多等一会儿，
-            # 也别又回到"没额度的模型每 15 秒撞一次"的老路上。
+            # 429 有两条命：太挤（等一会儿就好）和真没钱（等多久都白搭）。
+            # 判定顺序：枚举 > 太挤字样 > 保守按额度。
+            # 「太挤字样优先」是 2026-11-20 改的：免费池被挤满时会回
+            # "Too many requests for this free model"，老代码只认 rpm/tpm，
+            # 认不出就记成"额度用尽"，最后整组被汇总成"余额不足"劝客户端放弃。
             if struct == "transient":
                 return "transient", "HTTP 429 频率限制"
-            low = body.lower()
-            if any(w in low for w in ("per minute", "rpm", "tpm", "per-min", "每分钟")):
+            if struct == "quota":
+                return "quota", "HTTP 429 额度或频率用尽"
+            if throttle_text(body):
                 return "transient", "HTTP 429 频率限制"
             return "quota", "HTTP 429 额度或频率用尽"
         if err.code >= 500:

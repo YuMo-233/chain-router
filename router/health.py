@@ -518,7 +518,11 @@ class Health(object):
             return {m: {"fails": s["fails"], "left": left_seconds(s["until"] - now),
                         "kind": s["kind"], "last": s["last"],
                         "ok_at": s.get("ok_at", 0.0),
-                        "cooling": bool(s.get("cooling"))}
+                        "cooling": bool(s.get("cooling")),
+                        # avoid：被短暂避让挡着，但这不是故障（同一把 key 在别处被用了）。
+                        # 页面必须单独一档黄色——判成"冷却"会夸大，判成"可用"是骗人：
+                        # 绿灯亮着，门其实锁着，人就会问"明明还有一个可用，怎么全挂了"
+                        "avoid": bool(s["until"] > now and not s.get("cooling"))}
                     for m, s in self.state.items()}
 
     def soonest(self, members):
@@ -630,27 +634,44 @@ class Health(object):
 HEALTH = Health()
 
 
-def worst_kind(members, last_kind=""):
+# 「要人动手修」的硬故障。剩下的（transient/request/context/other）都属于
+# 「换个成员、或者过一会儿就好」的软故障。
+HARD_KINDS = ("auth", "quota", "missing")
+
+
+def worst_kind(kinds, last_kind="", strict=False):
     """
-    把"这一轮打出去的"和"正在冷却的"原因合起来看。
-    只看 last_kind 会漏掉冷却中的成员：先试 A（连不上）→ B 在冷却被跳过 →
-    明明 B 是额度用尽，客户端却收到 503 "服务器错误"，于是立刻重试，
-    把额度耗尽的组当成临时故障空打。
+    这一轮该跟客户端交代哪句话。
+
+    kinds 是「有投票权的成员的失败类别」——谁有票由调用方决定：
+      · 真打过上游（fired>0）→ 传本轮真打出去又失败的那些
+      · 一个都没打出去（全在冷却）→ 传全组成员的冷却原因，并开 strict
+    以前这里收的是「全体成员」，于是正在长冷却的死成员（余额不足被冻一小时）
+    会持续替后面每一次请求发言——哪怕这一轮敲的全是免费模型、只是太挤。
+    「明明只是挤，客户端却收到余额不足」的源头就在这。
+
+    strict=True：只有全组异口同声才照实说。两种硬原因混着（一个没钱、一个
+    模型没了）本身就说不清该让人干什么，降级成"过几秒再试"更安全。
     """
     if last_kind == "context":
         # 超长不会进健康记录（settle 对 context 直接跳过），冷却成员残留的
         # request 等 kind 会把它压掉——客户端就丢了"该删历史"的信号。
         # 最后失败原因说了算
         return "context"
-    snap = HEALTH.snapshot()
-    kinds = set()
+    pool = {k for k in (kinds or ()) if k}
     if last_kind:
-        kinds.add(last_kind)
-    for m in members:
-        k = (snap.get(m) or {}).get("kind") or ""
-        if k:
-            kinds.add(k)
+        pool.add(last_kind)
+    if not pool:
+        return ""
+    hard = pool & set(HARD_KINDS)
+    soft = pool - hard
+    if soft and hard:
+        # 一软一硬：客户端该做的是"过几秒再试"，不是"去充值"。
+        # 挑最重的说会把客户端直接劝退（实测：看到 insufficient_quota 就不再重试）
+        return "transient"
+    if strict and len(hard) > 1:
+        return "transient"
     for k in KIND_RANK:
-        if k in kinds:
+        if k in pool:
             return k
     return ""

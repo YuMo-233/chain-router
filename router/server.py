@@ -1393,21 +1393,38 @@ class Handler(BaseHTTPRequestHandler):
         # 额度用尽就回 429，key 错了就回 401——正是它们刚才把成员打进冷却的。
         # 如果此时先判「全在冷却」，客户端只会收到一句 503「服务器错误」，
         # 既不知道该改 key 还是该等，SDK 也不会退避。
-        agg = worst_kind(members, last_kind)
+        # 投票权只给「本轮真打出去又失败」的那些：正在长冷却的死成员这轮根本没被
+        # 敲过，不该替这一轮发言（否则组里一个余额不足的成员会把每次失败都染成
+        # "insufficient_quota"，客户端看到就不重试了）。
+        tried_kinds = [a.get("kind") for a in self.attempts
+                       if not a.get("ok") and not a.get("skip")]
+        agg = worst_kind(tried_kinds, last_kind)
         if fired and agg:
             extra = None
+            head = "组 %s 里所有模型都失败了" % group
             if agg == "quota":
                 # 有人在冷却就按真实剩余时间；一个都没冷却（比如设了"连续挂两次
                 # 才冷却"）就别吓客户等一分钟——给个 5 秒，让它尽快再试一次。
                 extra = {"retry_after": HEALTH.soonest(members) or 5}
-            return self.fail(KIND_TO_CODE.get(agg, 502),
-                             "组 %s 里所有模型都失败了" % group, tried, extra, agg)
+            elif agg in ("transient", "other"):
+                # 临时故障：结论先说"过几秒再来"，明细跟在后面。
+                # 以前这里只说"所有模型都失败了"，客户端要么按服务器错误猛拍，
+                # 要么直接放弃；带上 Retry-After，SDK 才会好好退避。
+                extra = {"retry_after": HEALTH.soonest(members) or 3}
+                head = ("组 %s 暂时不可用（成员多半在限流/抖动，已自动轮换），请几秒后重试"
+                        % group)
+            return self.fail(KIND_TO_CODE.get(agg, 502), head, tried, extra, agg)
         if left:
+            # 一个都没打出去（全在冷却）：只有全组异口同声才照实说，
+            # 两种硬原因混着就降级成"过几秒再试"。
+            snap = HEALTH.snapshot()
+            cool_kinds = [(snap.get(m) or {}).get("kind") or "" for m in members]
+            agg2 = worst_kind(cool_kinds, "", strict=True)
             # 冷却原因一致时用真实类别：额度用尽就回 429，key 错就回 401。
             # 否则同一时刻同一组，先到的客户端收到 429、后到的收到 503，
             # 一个会退避、一个会立刻重试，行为莫名其妙。
             return self.fail(503, "组 %s 全在冷却，最快 %s 后恢复" % (group, human_left(left)),
-                             tried, {"retry_after": left}, agg or "transient")
+                             tried, {"retry_after": left}, agg2 or "transient")
         if probing:
             return self.fail(503, "组 %s 正在恢复（别的会话在试），2 秒后再来" % group,
                              tried, {"retry_after": 2}, "transient")
