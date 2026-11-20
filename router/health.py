@@ -318,7 +318,7 @@ def concur_cap(member, cfg=None):
     return 0
 
 
-def _concur_save():
+def save_concur():
     """原子写。学到的值丢了不算事，写坏文件才是事。"""
     with CONCUR_LOCK:
         data = json.dumps(CONCUR, ensure_ascii=False, indent=2) + "\n"
@@ -400,7 +400,7 @@ def forget_concur(member=None):
             n = len(CONCUR)
             CONCUR.clear()
     if n:
-        _concur_save()
+        save_concur()
     return n
 
 
@@ -774,7 +774,7 @@ class Health(object):
                        if old else
                        "%s 学到并发上限 %d（同时跑两个就报错，以后一个一个来）" % (member, new))
         if new != old or msg:
-            _concur_save()
+            save_concur()
         return msg
 
     def _cap_heal(self, member, cfg=None):
@@ -809,7 +809,7 @@ class Health(object):
                                 member, CAP_HEAL_EVERY, new)
                         changed = True
         if changed:
-            _concur_save()
+            save_concur()
         return msg
 
 

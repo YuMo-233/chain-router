@@ -24,6 +24,7 @@ from .core import *
 from .thinking import *
 from .thinking import _tag_prefix_len, _tag_prefix_len_any
 from .health import *
+from . import health        # 存并发自学值那个函数是下划线开头的，import * 带不出来
 from .speed import *
 from .config import *
 from .page import *
@@ -110,8 +111,19 @@ def migrate_member_keys(old_cfg, new_cfg):
         for om, nm in mapping.items():
             if om in HEALTH.state:
                 HEALTH.state[nm] = HEALTH.state.pop(om)
+    concur_moved = False
+    with CONCUR_LOCK:
+        for om, nm in mapping.items():
+            if om in CONCUR:
+                CONCUR[nm] = CONCUR.pop(om)
+                concur_moved = True
+    if concur_moved:
+        try:
+            health.save_concur()      # 下划线开头的不会被 import * 带出来
+        except Exception:
+            pass
     for om, nm in mapping.items():
-        log("成员改名 %s → %s，测速/健康记录已跟着搬" % (om, nm))
+        log("成员改名 %s → %s，测速/健康/并发记录已跟着搬" % (om, nm))
 
 
 

@@ -126,7 +126,7 @@ check("连续报忙到上限后记了失败次数", snap["fails"] >= 1, snap)
 # ---------------------------------------------------------------- 5 成功逐级放宽
 reset()
 S.CONCUR["fake/m1"] = {"cap": 2, "at": 0, "ok": 0, "why": "测试"}
-H._concur_save()
+H.save_concur()
 for i in range(H.CAP_HEAL_EVERY):
     tok = h.acquire("fake/m1")
     h.settle("fake/m1", True, tok=tok, cfg=CFG, inflight=h.inflight_of("fake/m1"))
@@ -135,7 +135,7 @@ check("连续成功 5 次把上限放宽到 3", H.concur_cap("fake/m1") == 3, H.
 
 # 到顶丢弃
 S.CONCUR["fake/m1"] = {"cap": H.CAP_MAX - 1, "at": 0, "ok": 0, "why": "测试"}
-H._concur_save()
+H.save_concur()
 for i in range(H.CAP_HEAL_EVERY):
     tok = h.acquire("fake/m1")
     h.settle("fake/m1", True, tok=tok, cfg=CFG, inflight=h.inflight_of("fake/m1"))
@@ -157,7 +157,7 @@ CFG["concurrency_by_member"] = {}
 # ---------------------------------------------------------------- 7 重启读回
 reset()
 S.CONCUR["fake/m2"] = {"cap": 2, "at": 123, "ok": 3, "why": "撞过一次"}
-H._concur_save()
+H.save_concur()
 S.CONCUR.clear()
 H.load_concur()
 check("重启后自学值读回来了", H.concur_cap("fake/m2") == 2, H.concur_cap("fake/m2"))
@@ -174,7 +174,7 @@ check("坏文件当没有，不崩", H.concur_cap("x/y") == 0, H.concur_cap("x/y
 # ---------------------------------------------------------------- 8 全组占满
 reset()
 S.CONCUR["fake/m1"] = {"cap": 1, "at": 0, "ok": 0, "why": ""}
-H._concur_save()
+H.save_concur()
 h.acquire("fake/m1")       # m1 占满
 check("m1 满了但 m2 没满：不算全组饱和", not h.saturated(["fake/m1", "fake/m2"]))
 S.CONCUR["fake/m2"] = {"cap": 1, "at": 0, "ok": 0, "why": ""}
