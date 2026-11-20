@@ -29,6 +29,7 @@ from .speed import *
 from .config import *
 from .page import *
 from . import members      # 成员快照：完整历史 = 全局记录 ∪ 快照，按 id 去重
+from . import sessions     # 会话指纹：调用记录里「这条属于哪个会话」，内容自算不靠代理
 
 def set_pin(group, member, minutes):
     """把某个成员临时提到最前。minutes<=0 表示取消。"""
@@ -483,6 +484,16 @@ class Handler(BaseHTTPRequestHandler):
             page = (q.get("page") or ["1"])[0]
             size = (q.get("size") or ["50"])[0]
             return self.member_history(member, page, size)
+        if path == "/_session_history":
+            # 「这个会话都跑过哪些请求」：短号是会话指纹算出来的，老记录没存就没得翻
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(self.path).query)
+            sess = (q.get("sess") or [""])[0]
+            page = (q.get("page") or ["1"])[0]
+            size = (q.get("size") or ["50"])[0]
+            return self.session_history(sess, page, size)
         if path == "/_logs":
             # 终端镜像的增量拉取：?since=上次拿到的最大序号，只回比它新的。
             # since 省略（首次打开页签）= 把手上还留着的全给它（最多 RAW_KEEP 行）。
@@ -595,6 +606,7 @@ class Handler(BaseHTTPRequestHandler):
             total = len(LOG)
             logs = [{"time": x.get("time") or "", "group": x.get("group") or "",
                      "ask": ask_view(x.get("ask")), "member": x.get("member") or "",
+                     "sess": x.get("sess") or "",
                      "result": x.get("result") or "", "ms": x.get("ms") or 0,
                      "tok": x.get("tok") or 0, "ts": x.get("ts") or 0,
                      # 这次请求的用量（输入/输出/合计/缓存命中）。老记录只有 tok，
@@ -1110,6 +1122,7 @@ class Handler(BaseHTTPRequestHandler):
         for x in data["rows"]:
             out.append({"time": x.get("time") or "", "group": x.get("group") or "",
                         "ask": ask_view(x.get("ask")), "member": x.get("member") or "",
+                        "sess": x.get("sess") or "",
                         "result": x.get("result") or "", "ms": x.get("ms") or 0,
                         "tok": x.get("tok") or 0, "ts": x.get("ts") or 0,
                         "tin": x.get("tin"), "tout": x.get("tout"),
@@ -1121,6 +1134,42 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(200, {"ok": True, "member": member,
                                     "rows": out, "total": data["total"],
                                     "page": data["page"], "size": data["size"]})
+
+    def session_history(self, sess, page="1", size="50"):
+        """某个会话的完整历史：全局调用记录里 sess 相同的行，去重、倒序分页。
+        和成员历史一样走独立接口，点会话短号才拉。"""
+        if not sess:
+            return self.fail(400, "缺 sess 参数")
+        try:
+            page_n = max(1, int(page))
+        except ValueError:
+            page_n = 1
+        try:
+            size_n = max(1, min(int(size), 500))
+        except ValueError:
+            size_n = 50
+        with LOG_LOCK:
+            rows = [x for x in LOG if (x.get("sess") or "") == sess]
+        rows.sort(key=lambda x: (x.get("ts") or 0, str(x.get("id") or "")), reverse=True)
+        total = len(rows)
+        start = (page_n - 1) * size_n
+        page_rows = rows[start:start + size_n]
+        out = []
+        for x in page_rows:
+            out.append({"time": x.get("time") or "", "group": x.get("group") or "",
+                        "ask": ask_view(x.get("ask")), "member": x.get("member") or "",
+                        "sess": x.get("sess") or "",
+                        "result": x.get("result") or "", "ms": x.get("ms") or 0,
+                        "tok": x.get("tok") or 0, "ts": x.get("ts") or 0,
+                        "tin": x.get("tin"), "tout": x.get("tout"),
+                        "tcache": x.get("tcache"),
+                        "ttot": x.get("ttot"), "est": bool(x.get("est")),
+                        "ok": x.get("ok"),
+                        "tries": len(x.get("attempts") or []),
+                        "attempts": x.get("attempts") or []})
+        return self.send_json(200, {"ok": True, "sess": sess,
+                                    "rows": out, "total": total,
+                                    "page": page_n, "size": size_n})
 
     def timeout_suggest(self):
         """
@@ -1414,6 +1463,8 @@ class Handler(BaseHTTPRequestHandler):
         # 「别再试下一个了」。这两个东西混用，慢模型就永远等不到自己的耐心值。
         self.hard_deadline = (t_start + total) if total > 0 else 0
         ask = first_ask(body)
+        # 「这条属于哪个会话」：拿请求内容自算，不依赖任何中间代理的标签
+        sess = sessions.session_id(body, self.headers)
 
         rounds = 0
         fired = 0          # 这一轮真的打出去几次（决定要不要重来）
@@ -1538,7 +1589,7 @@ class Handler(BaseHTTPRequestHandler):
                                                       "ms": int((time.time() - t0) * 1000)})
                                 remember({"time": time.strftime("%H:%M:%S"), "group": group,
                                           "member": member, "result": "截断",
-                                          "ms": int((time.time() - t0) * 1000), "ask": ask,
+                                          "ms": int((time.time() - t0) * 1000), "ask": ask, "sess": sess,
                                           "ok": False, "attempts": self.attempts})
                                 return
                             HEALTH.settle(member, True, tok=tok, cfg=self.cfg, inflight=inf0)
@@ -1549,7 +1600,7 @@ class Handler(BaseHTTPRequestHandler):
                             row_ok = {"time": time.strftime("%H:%M:%S"), "group": group,
                                       "member": member,
                                       "result": "成功（已裁剪重试）" if trimmed else "成功",
-                                      "ms": int((time.time() - t0) * 1000), "ask": ask,
+                                      "ms": int((time.time() - t0) * 1000), "ask": ask, "sess": sess,
                                       "ok": True, "attempts": self.attempts}
                             # 自动测速读的就是这些行：有 token 数才算得出 tps
                             if getattr(self, "last_tok", 0):
@@ -1658,7 +1709,7 @@ class Handler(BaseHTTPRequestHandler):
                             last_request = (getattr(exc, "code", 400), reason)
                             remember({"time": time.strftime("%H:%M:%S"), "group": group,
                                       "member": member, "result": "请求被拒",
-                                      "ms": int((time.time() - t0) * 1000), "ask": ask,
+                                      "ms": int((time.time() - t0) * 1000), "ask": ask, "sess": sess,
                                       "ok": False, "attempts": list(self.attempts)})
                         break
                 finally:
@@ -1727,7 +1778,7 @@ class Handler(BaseHTTPRequestHandler):
                   "result": ("全部冷却" if left else
                              ("恢复中" if probing else
                               ("全部占满" if sat else "全部失败"))),
-                  "ms": int((time.time() - t_start) * 1000), "ask": ask,
+                  "ms": int((time.time() - t_start) * 1000), "ask": ask, "sess": sess,
                   "ok": False, "attempts": list(self.attempts)})
         # 这一轮真的打过上游（fired>0）却全挂了：要把它真实的原因告诉客户端。
         # 额度用尽就回 429，key 错了就回 401——正是它们刚才把成员打进冷却的。
@@ -2658,6 +2709,7 @@ def main():
     load_calls()          # 调用记录也接着用：概览能往前翻，自动测速不用重新攒样本
     members.load_members()   # 各成员的成功快照：长期不用的成员靠它留住速度记忆
     members.backfill_from_calls(LOG)   # 升级首次启动：从现有记录给每个成员补 12 条
+    sessions.load_sessions()   # 会话登记表：重启后老会话还能认出同一个短号
     load_concur()         # 自己学到的并发上限也读回来：重启不该忘掉撞过的车
 
     SLOTS.reset(int(CONFIG.get("max_concurrency") or 64))

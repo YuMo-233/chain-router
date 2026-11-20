@@ -350,6 +350,9 @@ td.num.tot{font-weight:600;color:var(--ink)}
   display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .mem .name{cursor:pointer}
 .mem .name:hover{text-decoration:underline;color:var(--brand)}
+/* 会话短号：看着像个链接，点开看这个会话跑过的全部请求 */
+.sesslink{color:#2563eb;text-decoration:none;font-variant-numeric:tabular-nums}
+.sesslink:hover{text-decoration:underline;color:var(--brand)}
 
 /* toast */
 #toasts{position:fixed;right:22px;bottom:84px;z-index:90;display:flex;flex-direction:column;gap:8px;align-items:flex-end}
@@ -840,7 +843,15 @@ function logKey(x){
 function mhistKey(x){
   return (x.ts||0)+"|"+(x.time||"")+"|"+(x.member||"")+"|"+(x.ms||0);
 }
-function mhistRowHtml(x, ri){
+// 会话格：点短号看这个会话的完整历史。老记录没存会话就显示「—」，不猜。
+function sessCell(x){
+  var s=(x&&x.sess)||"";
+  if(!s) return '<td class="dim">—</td>';
+  return '<td class="mono dim2"><a href="javascript:void 0" class="sesslink" '+
+    'data-act="session-history" data-sess="'+esc(s)+'" '+
+    'title="看看这个会话一共跑过哪些请求">#'+esc(s)+'</a></td>';
+}
+function mhistRowHtml(x, ri, sessMode){
   var okk=(x.ok===true)||(x.ok==null&&(x.result==="成功"||x.result==="成功（已裁剪重试）"));
   var m=logMeta(x);
   var tk=tokOf(x);
@@ -849,7 +860,8 @@ function mhistRowHtml(x, ri){
   return '<tr class="logrow'+(m.canopen?" canopen":"")+(open?" open":"")+'"'+
     (m.canopen?' data-act="mhist-open" data-row="'+ri+'" title="点开看这一次内部过了哪些模型、为什么换人"':'')+'>'+
     '<td class="dim2" style="white-space:nowrap">'+esc(logWhen(x))+'</td><td>'+esc(x.group)+'</td>'+
-    '<td class="dim hs">'+esc(x.ask||"—")+'</td>'+
+    // 会话历史里满屏都是同一个会话，第三列换成「模型」才有信息量
+    (sessMode?'<td class="mono">'+esc(x.member||"—")+'</td>':sessCell(x))+
     '<td><span class="tag '+(okk?"ok":"bad")+'">'+esc(x.result)+'</span>'+
       (m.badge?' <span class="dim2" style="font-size:11.5px">'+m.badge+'</span>':'')+'</td>'+
     '<td class="num dim2">'+x.ms+'ms</td>'+
@@ -870,7 +882,15 @@ function mhistPager(pages, cur){
 }
 function openMemberHistory(member){
   if(!member) return;
-  S.mhist={member:member, page:1, size:50, total:0, rows:[], open:{}};
+  S.mhist={kind:"member", key:member, page:1, size:50, total:0, rows:[], open:{}};
+  renderMhist();
+  mhistFetch();
+}
+// 会话历史：从「会话」格里的短号点进来，看这个会话一共跑过哪些请求。
+// 和成员历史共用一套弹层，只是数据源换成 /_session_history。
+function openSessionHistory(sess){
+  if(!sess) return;
+  S.mhist={kind:"sess", key:sess, page:1, size:50, total:0, rows:[], open:{}};
   renderMhist();
   mhistFetch();
 }
@@ -894,9 +914,11 @@ function renderMhist(){
   var s=S.mhist; if(!s) return;
   var m=$("#mask");
   var pages=Math.max(1, Math.ceil(s.total/s.size));
+  var isSess = s.kind==="sess";
   var body;
   if(!s.rows.length){
-    body='<div class="dim" style="padding:26px 18px;text-align:center">这个模型还没有调用记录</div>';
+    body='<div class="dim" style="padding:26px 18px;text-align:center">'+
+      (isSess?"这个会话还没有能翻到的记录":"这个模型还没有调用记录")+'</div>';
   }else{
     body='<div class="mhist-bar">'+
       '<span class="dim2" style="font-size:12px">共 '+s.total+' 条</span>'+
@@ -905,17 +927,20 @@ function renderMhist(){
           [20,50,100].map(function(n){ return '<option value="'+n+'"'+(s.size===n?" selected":"")+'>'+n+'</option>'; }).join("")+
         '</select> 条</label>'+
       '<span class="mhist-hint">按时间倒序，最新在上。点带「转了 N 次 / 跳过 M 个」的行能展开内部明细。</span></div>'+
-      '<div class="tw"><table><tr><th>时间</th><th>组</th><th class="hs">问的什么</th>'+
+      '<div class="tw"><table><tr><th>时间</th><th>组</th>'+
+        (isSess?'<th>模型</th>':'<th class="hs">问的什么</th>')+
         '<th>结果</th><th class="num">耗时</th>'+
         '<th class="num tokio">输入</th><th class="num tokio">输出</th>'+
         '<th class="num tokio" title="这次输入里有多少 token 是从上游缓存读的（上游报的，不估算）">缓存</th>'+
         '<th class="num">合计</th></tr>'+
-      s.rows.map(function(x,ri){ return mhistRowHtml(x,ri); }).join("")+
+      s.rows.map(function(x,ri){ return mhistRowHtml(x,ri,isSess); }).join("")+
       '</table></div>';
   }
   m.innerHTML=
     '<div class="dialog wide" role="dialog" aria-modal="true">'+
-      '<div class="dh" id="mhist-ttl">'+esc(s.member)+' <span class="dim2" style="font-weight:400;font-size:12px">的调用历史</span></div>'+
+      '<div class="dh" id="mhist-ttl">'+esc(isSess?"#"+s.key:s.key)+
+        ' <span class="dim2" style="font-weight:400;font-size:12px">'+
+        (isSess?"这个会话的全部请求":"的调用历史")+'</span></div>'+
       '<div class="db">'+body+'</div>'+
       '<div class="mhist-foot">'+mhistPager(pages,s.page)+
         '<span style="flex:1"></span>'+
@@ -931,13 +956,16 @@ function renderMhist(){
 }
 function mhistFetch(){
   var s=S.mhist; if(!s) return;
-  var url="/_member_history?member="+encodeURIComponent(s.member)+
-          "&page="+s.page+"&size="+s.size;
+  var isSess = s.kind==="sess";
+  var url = isSess
+    ? "/_session_history?sess="+encodeURIComponent(s.key)+"&page="+s.page+"&size="+s.size
+    : "/_member_history?member="+encodeURIComponent(s.key)+"&page="+s.page+"&size="+s.size;
+  var bad = isSess?"读不到这个会话的历史":"读不到这个模型的历史";
   return fetch(url,{cache:"no-store"}).then(function(r){ return r.json(); }).then(function(d){
-    if(!d || !d.ok){ toast("读不到这个模型的历史","bad"); return; }
+    if(!d || !d.ok){ toast(bad,"bad"); return; }
     s.total=d.total||0; s.rows=d.rows||[]; s.page=d.page||1;
     renderMhist();
-  }).catch(function(){ toast("读不到这个模型的历史","bad"); });
+  }).catch(function(){ toast(bad,"bad"); });
 }
 /* ---------------- 每次请求的 token ----------------
    只摆上游真报的三个数：输入 / 输出 / 合计。老记录里我们只存过输出，
@@ -1122,13 +1150,13 @@ function viewOverview(){
          }).join('')+
        '</select></label></div>';
   var lp=logPageState();
-  h+='<div class="tw"><table><tr><th>时间</th><th>组</th><th class="hs">问的什么</th>'+
+  h+='<div class="tw"><table><tr><th>时间</th><th>组</th><th>会话</th>'+
      '<th>最终用的模型</th><th>结果</th><th class="num">耗时</th>'+
      '<th class="num tokio" title="这次请求发给上游的输入 token（上游报的，不估算；含缓存命中的部分）">输入</th>'+
      '<th class="num tokio" title="这次请求上游吐出的输出 token（含思考）">输出</th>'+
      '<th class="num tokio" title="这次输入里有多少 token 是从上游缓存读的（上游报的，不估算）">缓存</th>'+
      '<th class="num" title="这次请求一共花了多少 token（上游报的合计；没报就按输入+输出算）">合计</th></tr>';
-  if(!lp.rows.length) h+='<tr><td colspan="9" class="dim" style="padding:16px 12px">还没有调用</td></tr>';
+  if(!lp.rows.length) h+='<tr><td colspan="10" class="dim" style="padding:16px 12px">还没有调用</td></tr>';
   lp.rows.forEach(function(x,ri){
     var okk=(x.ok===true)||(x.ok==null&&(x.result==="成功"||x.result==="成功（已裁剪重试）"));
     var m=logMeta(x);
@@ -1140,7 +1168,7 @@ function viewOverview(){
     h+='<tr class="logrow'+(m.canopen?" canopen":"")+(open?" open":"")+'"'+
        (m.canopen?' data-act="logopen" data-row="'+ri+'" title="点开看这一次内部过了哪些模型、为什么换人"':'')+'>'+
        '<td class="dim2" style="white-space:nowrap">'+esc(logWhen(x))+'</td><td>'+esc(x.group)+'</td>'+
-       '<td class="dim hs">'+esc(x.ask||"—")+'</td><td class="mono">'+esc(x.member||"—")+'</td>'+
+       sessCell(x)+'<td class="mono">'+esc(x.member||"—")+'</td>'+
        '<td><span class="tag '+(okk?"ok":"bad")+'">'+esc(x.result)+'</span>'+
          (m.badge?' <span class="dim2" style="font-size:11.5px">'+m.badge+'</span>':'')+'</td>'+
        '<td class="num dim2">'+x.ms+'ms</td>'+
@@ -1557,7 +1585,7 @@ function viewSettings(){
       '</div></details></div></div>';
 
   h+='<div class="card"><div class="card-h"><b>隐私</b></div><div class="card-b">'+
-    '<div class="field"><label>概览页「问的什么」怎么显示</label>'+
+    '<div class="field"><label>调用记录里「问的什么」怎么显示</label>'+
       '<div class="seg">'+
         '<button data-act="seg" '+P("show_prompt")+' data-val="short" class="'+(c.show_prompt==="short"?"on":"")+'">只显示前 6 个字</button>'+
         '<button data-act="seg" '+P("show_prompt")+' data-val="full" class="'+(c.show_prompt==="full"?"on":"")+'">显示全文</button>'+
@@ -2598,6 +2626,7 @@ document.addEventListener("click", async function(ev){
   }
 
   if(act==="member-history"){ openMemberHistory(b.dataset.member); return; }
+  if(act==="session-history"){ openSessionHistory(b.dataset.sess); return; }
   if(act==="mhist-close"){ if(S.mhist) closeMhist(); return; }
   if(act==="mhist-page"){
     if(!S.mhist) return;

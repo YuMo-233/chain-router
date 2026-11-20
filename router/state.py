@@ -60,6 +60,16 @@ MEMBER_SNAP = {}             # 成员 -> [row, ...]，新的在前，最多 MEMB
 MEMBER_SNAP_KEEP = 12
 MEMBER_SNAP_LOCK = threading.Lock()
 MEMBERS_PATH = os.path.join(RUNTIME_DIR, "members.json")
+
+# ---- 会话指纹：调用记录里「这条属于哪个会话」。
+# 客户端每轮把整段对话历史重新发上来，所以同一会话的请求有稳定的内容特征。
+# 这里登记「短号 -> 特征集合」，认出来的请求就是老会话，认不出来才发新号。
+# 落盘是为了重启后老会话还能认出来（只在内存里的话，重启第一条请求就全变新会话）。
+SESSION_TTL = 30 * 24 * 3600   # 登记超过 30 天没见就不再认（久了内容也会变）
+SESSIONS_KEEP = 200            # 最多登记这么多个会话，满了淘汰最久没见的
+SESSIONS = {}                  # 短号 -> {"head":[...],"tail":[...],"first":ts,"last":ts,"n":计数}
+SESSIONS_LOCK = threading.Lock()
+SESSIONS_PATH = os.path.join(RUNTIME_DIR, "sessions.json")
 SLOTS = None
 LIST_CACHE = {}      # (供应商, 地址, 密钥) -> (时间, [模型 id])，缓存 5 分钟
 LIST_LOCK = threading.Lock()
