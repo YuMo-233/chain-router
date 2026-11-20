@@ -471,6 +471,32 @@ class Handler(BaseHTTPRequestHandler):
             page = (q.get("page") or ["1"])[0]
             size = (q.get("size") or ["50"])[0]
             return self.member_history(member, page, size)
+        if path == "/_logs":
+            # 终端镜像的增量拉取：?since=上次拿到的最大序号，只回比它新的。
+            # since 省略（首次打开页签）= 把手上还留着的全给它（最多 RAW_KEEP 行）。
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(self.path).query)
+            try:
+                since = int((q.get("since") or ["0"])[0])
+            except ValueError:
+                since = 0
+            with RAW_LOCK:
+                rows = [{"n": n, "t": t, "m": m, "k": k}
+                        for (n, t, m, k) in RAWS if n > since]
+                last = state.RAW_SEQ
+                oldest = RAWS[0][0] if RAWS else 0
+            out = {"ok": True, "rows": rows, "last": last, "oldest": oldest,
+                   "keep": RAW_KEEP}
+            # 服务重启后序号回到 1：页面拿旧序号来拉永远拉不到新东西，
+            # 看到 last < since 就该清屏、把 since 归零
+            if last < since:
+                out["reset"] = True
+            # 请求的起点比内存里最老的还早：中间有日志在页签没开时滚出去了
+            elif oldest > since + 1 and oldest > 0:
+                out["truncated"] = True
+            return self.send_json(200, out)
         if path == "/favicon.ico":
             return self.send_bytes(204, "image/x-icon", b"")
         if path == "/healthz":
@@ -2614,39 +2640,40 @@ def main():
     SLOTS.reset(int(CONFIG.get("max_concurrency") or 64))
     port = int(CONFIG.get("listen_port") or 18800)
     state.ACTUAL_PORT = port
-    print("=" * 62)
-    print(" 路由组服务已启动")
+    # 横幅逐行进 raw()：终端照旧，网页「运行日志」页签里也能看到同一份
+    raw("=" * 62)
+    raw(" 路由组服务已启动")
     for name, ms in (CONFIG.get("chains") or {}).items():
         # 中文占两格，%-20s 会把列对歪，这里按显示宽度补空格
         w = sum(2 if east_asian_width(ch) in "WF" else 1 for ch in name)
-        print("   %s %d 个成员" % (name + " " * max(1, 20 - w), len(ms)))
+        raw("   %s %d 个成员" % (name + " " * max(1, 20 - w), len(ms)))
         for i, m in enumerate(ms, 1):
-            print("        %d. %s" % (i, m))
+            raw("        %d. %s" % (i, m))
     if not CONFIG.get("chains"):
-        print("   （还没有配置路由组，去 config.json 的 chains 里写一条）")
-    print(" 接口    http://127.0.0.1:%d/v1" % port)
-    print(" 模型名  就是上面那些组名，客户端里直接填（老的 combo:组名 也还认）")
-    print(" 状态页  http://127.0.0.1:%d/" % port)
-    print(" 并发    %s（排队最多等 %s 秒）"
-          % (CONFIG.get("max_concurrency", 64), CONFIG.get("queue_timeout", 30)))
-    print(" 超时    流式 %s 秒没出字算死 / 非流式 %s 秒没回算死 / 整组 %s 秒"
-          % (CONFIG.get("silent_timeout", 45),
-             CONFIG.get("plain_first_timeout", 90),
-             CONFIG.get("chain_timeout", 120)))
-    print(" 提示    改完 config.json 会自动生效，不用重启")
-    print("=" * 62, flush=True)
+        raw("   （还没有配置路由组，去 config.json 的 chains 里写一条）")
+    raw(" 接口    http://127.0.0.1:%d/v1" % port)
+    raw(" 模型名  就是上面那些组名，客户端里直接填（老的 combo:组名 也还认）")
+    raw(" 状态页  http://127.0.0.1:%d/" % port)
+    raw(" 并发    %s（排队最多等 %s 秒）"
+        % (CONFIG.get("max_concurrency", 64), CONFIG.get("queue_timeout", 30)))
+    raw(" 超时    流式 %s 秒没出字算死 / 非流式 %s 秒没回算死 / 整组 %s 秒"
+        % (CONFIG.get("silent_timeout", 45),
+           CONFIG.get("plain_first_timeout", 90),
+           CONFIG.get("chain_timeout", 120)))
+    raw(" 提示    改完 config.json 会自动生效，不用重启")
+    raw("=" * 62)
 
     try:
         srv = Server(("127.0.0.1", port), Handler)
     except OSError as e:
         if e.errno in (48, 98, 10048):
-            print("")
-            print("端口 %d 已经被占用了。" % port)
-            print("  最可能：这个程序已经开着一个，直接打开 http://127.0.0.1:%d/ 看看" % port)
-            print("  如果确认没开：可能是上次关窗口没退干净，等 10 秒再试，")
-            print("  或者把 config.json 里的 listen_port 改成 18801 之类的别的数字。")
+            raw("")
+            raw("端口 %d 已经被占用了。" % port)
+            raw("  最可能：这个程序已经开着一个，直接打开 http://127.0.0.1:%d/ 看看" % port)
+            raw("  如果确认没开：可能是上次关窗口没退干净，等 10 秒再试，")
+            raw("  或者把 config.json 里的 listen_port 改成 18801 之类的别的数字。")
         else:
-            print("启动失败：%s" % e)
+            raw("启动失败：%s" % e)
         return
 
     if CONFIG.get("open_browser", True) and want_browser:
@@ -2662,7 +2689,7 @@ def main():
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        print("\n已停止")
+        raw("已停止")
 
 
 if __name__ == "__main__":

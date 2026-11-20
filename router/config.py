@@ -1248,46 +1248,50 @@ def ensure_listen_key():
 
 
 def load_config():
-    """读配置；有语法错就把位置和那一行打出来，不要一崩了之。"""
+    """读配置；有语法错就把位置和那一行打出来，不要一崩了之。
+
+    这里用 raw() 而不是 log()：多行指引是一整块，前面挂个时间戳反而看不清。
+    启动阶段的这些话同时进网页「运行日志」页签。
+    """
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            raw = json.load(f)
+            doc = json.load(f)
     except json.JSONDecodeError as e:
-        print("")
-        print("config.json 第 %d 行第 %d 列写错了：%s" % (e.lineno, e.colno, e.msg))
+        raw("")
+        raw("config.json 第 %d 行第 %d 列写错了：%s" % (e.lineno, e.colno, e.msg))
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
                 line = (f.readlines()[e.lineno - 1] or "").rstrip()
-            print("   这一行是：%s" % line)
-            print("   " + " " * (len("   这一行是：") - 2) + "^")
+            raw("   这一行是：%s" % line)
+            raw("   " + " " * (len("   这一行是：") - 2) + "^")
         except Exception:
             pass
-        print("")
-        print("常见原因：上一行结尾少了逗号、多了一个逗号、引号没配对、括号没闭合。")
+        raw("")
+        raw("常见原因：上一行结尾少了逗号、多了一个逗号、引号没配对、括号没闭合。")
         bak = os.path.join(RUNTIME_DIR, "config.json.bak")
         if os.path.exists(bak):
             try:
                 with open(bak, "r", encoding="utf-8") as f:
                     json.load(f)
-                print("旁边有一份完好的备份 %s ——把它复制成 config.json 就能先跑起来。" % bak)
+                raw("旁边有一份完好的备份 %s ——把它复制成 config.json 就能先跑起来。" % bak)
             except Exception:
                 pass
-        print("改好再运行一次。")
+        raw("改好再运行一次。")
         return None
     except FileNotFoundError:
-        print("找不到配置文件：%s" % CONFIG_PATH)
+        raw("找不到配置文件：%s" % CONFIG_PATH)
         return None
     except Exception as e:
-        print("config.json 读不了：%s" % e)
+        raw("config.json 读不了：%s" % e)
         return None
-    cfg, bad = normalize(raw)
+    cfg, bad = normalize(doc)
     if bad:
-        print("")
-        print("config.json 有几处写不对，程序没法正常跑：")
+        raw("")
+        raw("config.json 有几处写不对，程序没法正常跑：")
         for b in bad:
-            print("   · %s" % b)
-        print("")
-        print("（能自动纠正的已经改了；上面这些改好再运行。）")
+            raw("   · %s" % b)
+        raw("")
+        raw("（能自动纠正的已经改了；上面这些改好再运行。）")
         if not cfg.get("chains"):
             return None
     return cfg

@@ -1,5 +1,6 @@
 """state：全部跨模块全局态的单一定义点。可变容器（CONFIG/SPEED）只就地
 更新不重绑定；需要重绑定的（ACTUAL_PORT）用 state.属性 显式引用。"""
+import collections
 import hashlib
 import http.client
 import json
@@ -41,6 +42,16 @@ CALLS_KEEP = 1200           # 内存和界面上最多保留多少条：对齐�
                             # 界面能翻到文件里全部存下的记录，磁盘占用不变
 CALLS_ROTATE = 1200         # 文件长到这个行数就压缩重写一次
 CALLS_LOCK = threading.Lock()
+
+# ---- 运行日志：终端窗口里滚出来的那些字在网页上的镜像。
+# 只存内存、重启清空（终端关了就没了，它也一样）。每条带自增序号 RAW_SEQ，
+# 页面按序号增量拉取，不用每次拖动 2000 行。
+RAW_KEEP = 2000              # 满了丢最老的
+# [(序号, "HH:MM:SS", 正文, 类别), ...] 旧的在前。类别：log=运行日志（网页前面挂时间戳）、
+# raw=原样输出（横幅/多行报错，网页不挂时间戳，保持它自己的排版）
+RAWS = collections.deque(maxlen=RAW_KEEP)
+RAW_LOCK = threading.Lock()
+RAW_SEQ = 0                  # 已分配的最大序号，0 表示一条都还没有
 
 # ---- 成员快照：每个成员单独存最近 MEMBER_SNAP_KEEP 条**成功**记录，持久落盘，
 # 不随全局 calls.jsonl 轮转被挤掉。长期不用的成员靠它找回自己的速度记忆。

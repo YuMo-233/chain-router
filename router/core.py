@@ -22,8 +22,27 @@ from .state import *
 from . import state        # 亲和表 AFFINITY 要跨函数就地读写，用模块属性引用
 from . import members      # 成员快照：每条成功真实流量顺手记一份
 
+def _raw_add(ts, msg, kind):
+    """把一行塞进网页镜像用的环形缓冲。序号单调递增，页面按序号增量拉。"""
+    with RAW_LOCK:
+        state.RAW_SEQ += 1
+        RAWS.append((state.RAW_SEQ, ts, msg, kind))
+
+
+def raw(msg):
+    """原样一行进终端 + 网页（不加时间戳）。
+
+    启动横幅、多行报错指引这类「方块字」用它：自己在终端里排版，
+    前面加个 [00:00:00] 反而把框弄歪。运行日志请用 log()。
+    """
+    _raw_add(None, msg, "raw")
+    print(msg, flush=True)
+
+
 def log(msg):
-    print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+    ts = time.strftime("%H:%M:%S")
+    _raw_add(ts, msg, "log")
+    print("[%s] %s" % (ts, msg), flush=True)
 
 
 def remember(row, count=True):

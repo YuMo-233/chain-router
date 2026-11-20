@@ -253,6 +253,23 @@ select.inp{appearance:none;background-image:url("data:image/svg+xml;utf8,<svg xm
 /* 空状态 */
 .empty{padding:30px 18px;text-align:center;color:var(--dim2);font-size:13px}
 
+/* 运行日志：黑底等宽，跟终端窗口一个样子。
+   高度按视口算，自己内部滚动——日志一条条往里加，不能让整页跟着往下长 */
+.rlog-bar{display:flex;gap:8px;align-items:center;margin:0 0 10px;flex-wrap:wrap}
+.rlog-cnt{font-size:12px;color:var(--dim2)}
+.rlog{background:#0d1117;color:#c9d1d9;border:1px solid #1f2937;border-radius:10px;
+  padding:10px 12px;height:calc(100vh - 250px);min-height:260px;overflow-y:auto;
+  font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,Menlo,monospace;
+  white-space:pre-wrap;word-break:break-word;user-select:text}
+.rlog .rw{padding:0 2px;border-radius:3px}
+.rlog .rw:hover{background:#161b22}
+.rlog .lt{color:#7ee787}
+.rlog .rw.plain{color:#9aa4b2}     /* 横幅/多行指引：保留自己的排版，颜色压暗一档 */
+.rlog-hint{font-size:11.5px;color:var(--dim2);margin-top:8px;line-height:1.5}
+@media (max-width:860px){
+  .rlog{height:calc(100vh - 300px);min-height:200px}
+}
+
 /* 提示条 */
 .note{display:flex;gap:9px;padding:10px 12px;border-radius:9px;font-size:12.5px;line-height:1.55;
   background:#f8f9fb;color:#4b5563;border:1px solid var(--line2)}
@@ -397,6 +414,7 @@ td.num.tot{font-weight:600;color:var(--ink)}
       <button data-act="tab" data-tab="providers"><span class="ico">☁</span>供应商</button>
       <button data-act="tab" data-tab="aliases"><span class="ico">⌁</span>别名与默认</button>
       <button data-act="tab" data-tab="settings"><span class="ico">⚙</span>运行参数</button>
+      <button data-act="tab" data-tab="rawlog"><span class="ico">▤</span>运行日志</button>
       <button data-act="tab" data-tab="data"><span class="ico">⇩</span>数据与备份</button>
     </nav>
     <div class="sidefoot"><span class="dot" id="livedot"></span><span id="sideaddr">127.0.0.1</span></div>
@@ -671,7 +689,8 @@ function loadCfg(){
 /* ---------------- 渲染入口 ---------------- */
 var TITLES={overview:["概览","各组的健康状态和最近调用"],chains:["路由组","一个组就是一条「排队等着试」的模型链"],
   providers:["供应商","接口地址和密钥"],aliases:["别名与默认","让客户端用熟悉的名字调你的组"],
-  settings:["运行参数","超时、并发、隐私开关"],data:["数据与备份","配置文件、回退、导出"]};
+  settings:["运行参数","超时、并发、隐私开关"],data:["数据与备份","配置文件、回退、导出"],
+  rawlog:["运行日志","终端窗口里滚出来的那些字，重启清空"]};
 
 function render(){
   if(!S.cfg) return;
@@ -702,11 +721,21 @@ function render(){
   else if(S.tab==="providers") html+=viewProviders();
   else if(S.tab==="aliases") html+=viewAliases();
   else if(S.tab==="settings") html+=viewSettings();
+  else if(S.tab==="rawlog"){
+    // 日志页签不走整页重绘：行 DOM 是增量维护的。容器不在就建一个，
+    // 已经在就什么都不做（render 只负责切页签那一次，后续靠 2 秒的增量拉取）
+    if(!document.getElementById("rlog-box")){
+      $("#view").innerHTML=viewRawlog();
+    }
+    syncRawlog();
+    return;
+  }
   else html+=viewData();
   $("#view").innerHTML=html;
   syncTestButtons();
   window.scrollTo(0,y);
 }
+
 
 /* ---------------- 概览 ---------------- */
 /* 最近调用分页：状态放内存（S.logPage/S.logSize），刷新页面回到第 1 页。
@@ -1471,6 +1500,93 @@ function viewSettings(){
       '<div class="hint">这张表经常被截图发出去，默认只留开头几个字。</div></div>'+
   '</div></div>';
   return h;
+}
+
+/* ---------------- 运行日志（终端镜像） ---------------- */
+/* 终端里滚出来的字在网页上的镜像：只存内存、重启清空。
+   渲染不走整页 innerHTML——日志是高频滚动的流，整页重绘会又卡又丢滚动位置。
+   这里自己维护行 DOM，增量追加 + 跟滚。 */
+function viewRawlog(){
+  // 每次进页签都从头拉一遍：清屏/离开页签后序号已经推到最新，
+  // 不重置的话回来是一片空白
+  if(!S.rlog) S.rlog={since:0, follow:true, timer:null, rows:[], total:null, missed:0};
+  else { S.rlog.since=0; S.rlog.rows=[]; S.rlog.missed=0; }
+  setTimeout(startRawlog, 0);   // DOM 还没插进文档，拉数据放下一拍
+  return '<div class="card"><div class="card-b">'+
+    '<div class="rlog-bar"><b>运行日志</b><span class="rlog-cnt" id="rlog-cnt">正在载入…</span>'+
+      '<div style="flex:1"></div>'+
+      '<button class="btn sm ghost" data-act="rlog-clear" title="只清网页上这一份，终端和服务器都没被清">清屏</button>'+
+      '<button class="btn sm" id="rlog-follow" data-act="rlog-follow" title="新日志来了自动滚到底。往上翻会自动暂停">跟随中</button>'+
+    '</div>'+
+    '<div class="rlog" id="rlog-box"></div>'+
+    '<div class="rlog-hint">这里就是终端窗口里滚出来的那些字：运行日志、启动横幅、配置报错，'+
+      '按时间混排。只存在内存里，服务一重启就清空（跟关掉终端窗口一样）。</div>'+
+  '</div></div>';
+}
+function rlogLineHtml(r){
+  // log 行：绿色时间戳 + 正文；raw 行（横幅/多行指引）整行原样，不挂时间戳
+  if(r.k==="raw") return '<div class="rw plain">'+esc(r.m)+'</div>';
+  return '<div class="rw"><span class="lt">['+esc(r.t)+']</span> '+esc(r.m)+'</div>';
+}
+function syncRawlog(){
+  var box=$("#rlog-box"); if(!box) return;
+  var st=S.rlog;
+  // 追加前先判断「是不是本来就贴着底」：追加后 box 变长了，再看就永远不在底。
+  // 之前写反了，导致往上翻也不暂停、暂停了也照样往下滚
+  var nearBottom = box.scrollHeight-box.scrollTop-box.clientHeight < 40;
+  if(st.rows.length){
+    var frag=document.createDocumentFragment();
+    st.rows.forEach(function(r){
+      var tmp=document.createElement("div");
+      tmp.innerHTML=rlogLineHtml(r);
+      frag.appendChild(tmp.firstChild);
+    });
+    box.appendChild(frag);
+    st.rows=[];
+    if(st.follow && nearBottom) box.scrollTop=box.scrollHeight;
+  }
+  // 本地也不留无限长：后端最多 2000 条，多留一倍余量够防抖了
+  while(box.childNodes.length>4000) box.removeChild(box.firstChild);
+  var cnt=$("#rlog-cnt");
+  if(cnt) cnt.textContent = (st.total==null ? "" : ("本次启动共 "+st.total+" 条，内存里最多留 2000 条"))
+    + (st.missed ? ("（有 "+st.missed+" 条在你没看的时候滚出去了）") : "");
+  var fb=$("#rlog-follow");
+  if(fb){ fb.textContent = st.follow?"跟随中":"已暂停"; fb.className="btn sm"+(st.follow?"":" ghost"); }
+}
+async function rawlogFetch(){
+  var st=S.rlog; if(!st) return;
+  try{
+    var r=await fetch("/_logs?since="+st.since,{cache:"no-store"});
+    var d=await r.json();
+    if(!d||!d.ok) return;
+    if(d.reset){
+      // 服务重启过：序号从头开始，页面上的旧行已经是上一个进程的了
+      var box=$("#rlog-box"); if(box) box.innerHTML="";
+      st.since=0; st.missed=0;
+      var again=await fetch("/_logs?since=0",{cache:"no-store"}).then(function(x){ return x.json(); });
+      if(again&&again.ok) d=again;
+    }
+    if(d.truncated) st.missed += (d.oldest-1-st.since);
+    st.since=d.last;
+    st.total = d.last-d.oldest+1;
+    st.rows=st.rows.concat(d.rows||[]);
+    syncRawlog();
+  }catch(e){ /* 服务暂时没响应，下个周期再拉 */ }
+}
+function startRawlog(){
+  var st=S.rlog; if(!st||st.timer) return;
+  var box=$("#rlog-box");
+  if(box){ box.onscroll=function(){
+    // 用户往上翻离底 40px 开外 → 自动暂停跟随；翻回底部 → 自动恢复
+    var atEnd=box.scrollHeight-box.scrollTop-box.clientHeight<40;
+    if(st.follow && !atEnd){ st.follow=false; syncRawlog(); }
+    else if(!st.follow && atEnd){ st.follow=true; syncRawlog(); }
+  }; }
+  rawlogFetch();
+  st.timer=setInterval(rawlogFetch, 2000);
+}
+function stopRawlog(){
+  var st=S.rlog; if(st&&st.timer){ clearInterval(st.timer); st.timer=null; }
 }
 
 /* ---------------- 数据 ---------------- */
@@ -2398,6 +2514,23 @@ document.addEventListener("click", async function(ev){
     return;
   }
 
+  if(act==="rlog-follow"){
+    if(!S.rlog) return;
+    S.rlog.follow=!S.rlog.follow;
+    syncRawlog();
+    if(S.rlog.follow){ var bx=$("#rlog-box"); if(bx) bx.scrollTop=bx.scrollHeight; }
+    return;
+  }
+  if(act==="rlog-clear"){
+    // 只清网页上这一份；后端缓冲还在，下次进页签又能拉回来
+    var bx2=$("#rlog-box");
+    if(bx2) bx2.innerHTML="";
+    // since 不动（已经追到最新），清完之后只有新日志会进来，旧的不会被补回来
+    if(S.rlog) S.rlog.rows=[];
+    toast("网页上这份清掉了；之后的日志照常继续进来");
+    return;
+  }
+
   if(act==="member-history"){ openMemberHistory(b.dataset.member); return; }
   if(act==="mhist-close"){ if(S.mhist) closeMhist(); return; }
   if(act==="mhist-page"){
@@ -2417,6 +2550,8 @@ document.addEventListener("click", async function(ev){
   }
 
   if(act==="tab"||act==="jump"||act==="goto"){
+    // 离开运行日志页签时停掉它的定时器；离开前记住是否在跟随
+    if(S.tab==="rawlog" && act==="tab") stopRawlog();
     S.tab=b.dataset.tab;
     // 切页先用最新状态渲染：不拉的话冷却/测速徽标还是上一个 5 秒周期的旧数据
     await loadState();
@@ -2918,6 +3053,9 @@ function tick(){
     }
     // 空闲时连配置一起读（磁盘上改过的自动跟上）并整页重绘，
     // 不用再手动点「重新读取」。配置没变时 loadCfg 会跳过重绘，开销很小。
+    // 运行日志页签例外：行 DOM 是增量流，整页重绘会抖掉滚动位置，
+    // 它自己 2 秒拉一次增量，这里不插手
+    if(S.tab==="rawlog") return;
     render();
   }).catch(function(){ /* 服务暂时没响应就保持现有页面 */ });
 }
