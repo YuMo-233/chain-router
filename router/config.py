@@ -400,6 +400,12 @@ def normalize(cfg):
         except Exception:
             log("chain_fuse 要写 0~3600 的整数（秒），已按 600 处理")
             cfg["chain_fuse"] = 600
+    else:
+        # 键缺省时也得把默认值补上：整组总时限设为 0（文档支持的"不限时"）时，
+        # 全靠 fuse 兜底防止一个卡死连接永远占并发槽。以前 DEFAULTS 里的 600
+        # 只喂给了页面表单，normalize 不补 → 真正运行时 fuse=0，既无总时限
+        # 也无兜底，和词汇表承诺的"保险丝"对不上。
+        cfg["chain_fuse"] = 600
     # 每个成员的耐心值：手改歪了也不拦启动——能用的留下，看不懂的丢掉
     _tb = cfg.get("timeout_by_member")
     if _tb is not None:

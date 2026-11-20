@@ -76,6 +76,19 @@ print("---- 跑通一次就洗掉降权 ----")
 HEALTH.settle("fake/m1", True, tok=None, cfg={"demote_seconds": 60})
 check("成功后降权清零", HEALTH.demote_left("fake/m1") == 0)
 
+print("---- 避让窗口不能吞掉真故障 ----")
+# 场景：成员刚因一次抖动进入避让（until 被推到 +几秒、cooling=False），
+# 紧接着另一个并发请求带回 402 余额不足。以前「until>now 就 return」会把这次
+# 硬故障整个吞掉：fails 不加、不冷却，坏成员被反复重试。现在只在该窗口确实
+# 是「冷却」时才去重，硬故障必须照常记账。
+settle_once("fake/m7", False, "transient", "HTTP 429 频率限制")     # 先进避让
+s = HEALTH.snapshot()["fake/m7"]
+check("先落在避让里（cooling=False）", s["avoid"] is True and s["fails"] == 0, (s["avoid"], s["fails"]))
+settle_once("fake/m7", False, "quota", "HTTP 402 余额不足")         # 紧跟着真没钱
+s = HEALTH.snapshot()["fake/m7"]
+check("避让没吞掉硬故障：fails 记上了", s["fails"] >= 1, s["fails"])
+check("避让没吞掉硬故障：转成真冷却", s["cooling"] is True and s["left"] > 0, (s["cooling"], s["left"]))
+
 print("---- 降权排序：排到队尾，但还在队里 ----")
 settle_once("fake/m3", False, "transient", "超时")
 order = order_by_demote(["fake/m3", "fake/m4", "fake/m5"])

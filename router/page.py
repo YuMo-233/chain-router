@@ -820,8 +820,10 @@ function healthTag(m){
   // 必须单独一档——判成红色「冷却」夸大了，判成绿色「可用」是骗人：
   // 灯是绿的、门是锁的，人就会问「明明还有一个可用，怎么全挂了」
   if(m.left>0 && m.avoid){
+    // 避让结束≠满血复活：抖动避让几秒一过，往往紧接着还有一段降权（排到队尾）。
+    // 提示不能写"照常参与"，否则人会以为第 6 秒就跟没出过事一样。
     return '<span class="tag warn" data-coolleft="'+m.left+'" data-coolword="避让" title="'+
-           esc(m.last||"")+'；只是暂时让开，不是故障，'+m.left+' 秒后照常参与">避让 '+m.left+' 秒</span>';
+           esc(m.last||"")+'；只是暂时让开，不是故障，'+m.left+' 秒后能再用，但可能先排到队尾">避让 '+m.left+' 秒</span>';
   }
   if(m.left>0){
     var thaw=new Date(Date.now()+m.left*1000);

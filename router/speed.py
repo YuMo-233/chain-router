@@ -69,14 +69,20 @@ def load_speed():
                 # 字段类型校验：手改过的 speed.json 若把 tps 写成字符串，
                 # 前端排序会静默变成 NaN。坏一条别拖垮整张表。
                 tps = v.get("tps")
-                if isinstance(tps, bool) or not isinstance(tps, (int, float)) or tps <= 0:
+                # NaN <= 0 恒为 False、inf 也照过，所以光看 <=0 挡不住脏值：
+                # 非有限数会被 json.dumps 原样写成裸 NaN/Infinity，浏览器 JSON.parse
+                # 直接抛错，整个状态接口拿不到数据、页面卡死。isdigit 之外必须查 isfinite。
+                if (isinstance(tps, bool) or not isinstance(tps, (int, float))
+                        or not math.isfinite(tps) or tps <= 0):
                     dropped += 1
                     continue          # 只剩自动读数的那种条目，剥掉 auto 后就是空的
                 # 耗时和 token 数也得在：标题按「整轮 X 秒吐出 Y 个 token」拼，
                 # 缺一个就写成「整轮 NaN 秒吐出 undefined 个 token」，不如不要这条
                 ms, tok = v.get("ms"), v.get("tok")
-                if (isinstance(ms, bool) or not isinstance(ms, (int, float)) or ms <= 0
-                        or isinstance(tok, bool) or not isinstance(tok, (int, float)) or tok <= 0):
+                if (isinstance(ms, bool) or not isinstance(ms, (int, float))
+                        or not math.isfinite(ms) or ms <= 0
+                        or isinstance(tok, bool) or not isinstance(tok, (int, float))
+                        or not math.isfinite(tok) or tok <= 0):
                     dropped += 1
                     continue
                 SPEED[k] = v

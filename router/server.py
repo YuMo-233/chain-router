@@ -114,6 +114,13 @@ def migrate_member_keys(old_cfg, new_cfg):
 
 
 
+# 写响应时代表「客户端已经走了」的一组异常。除了明显的 BrokenPipe/Reset，
+# 还必须包含 socket.timeout：慢消费者把发送缓冲写满时，到点抛的是 socket.timeout，
+# 这是「对面不读了」而不是「上游超时」，不能让它穿到上游错误分类里去冤枉好成员。
+_WRITE_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
+               socket.timeout, TimeoutError, OSError)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "chain-router/1.2"
@@ -143,23 +150,30 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.wfile.write(data)
             self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        except _WRITE_GONE:
             self.close_connection = True
             raise ClientGone()
 
-    def client_gone(self):
+    def client_gone(self, trust_half_close=True):
         """
         等待间隙里客户端是不是已经走了。写响应能发现断线，但「等 5 秒再回头」
         这段没有任何 IO，agent 掐断后我们还在后台一轮轮敲上游、改健康状态——
         页面上就看到成员自己左右跳。这里用 MSG_PEEK 看一眼，不吞掉客户端数据：
         peek 到空字节 = 对面已经关闭；有数据 = 还连着（可能是流水线下一个请求）。
+
+        trust_half_close=False 用于「还没给客户端发过任何东西」的时刻：客户端
+        发完请求只关写端（shutdown(SHUT_WR)）但仍等响应，是合法写法，peek 到空
+        不等于它走了。这种情况下别据此中止——真走了的话，第一次 write 会抛
+        BrokenPipe，同样会收手，代价只有一个字节。
         """
         try:
             import select
             r, _, _ = select.select([self.connection], [], [], 0)
             if not r:
                 return False
-            return self.connection.recv(1, socket.MSG_PEEK) == b""
+            if self.connection.recv(1, socket.MSG_PEEK) != b"":
+                return False
+            return trust_half_close
         except (BlockingIOError, socket.timeout):
             return False
         except (OSError, ConnectionError):
@@ -185,7 +199,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
             self.end_headers()
             self.wfile.write(raw)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        except _WRITE_GONE:
             self.close_connection = True
             raise ClientGone()
 
@@ -1320,10 +1334,17 @@ class Handler(BaseHTTPRequestHandler):
         last_request = None    # 上游说"你这个请求本身不行"时记下来，最后再透给客户端
         last_kind = ""         # 最后一次失败的类别，决定最后回给客户端的错误形状
         while True:
-            if self.client_gone():
-                raise ClientGone("客户端在回退过程中断开")
             fired = 0
             for i, member in enumerate(members):
+                # 客户端在首字前就断开时，别把这一组剩下的成员挨个敲完——
+                # 敲了要给成员记冷却、写尝试记录，正是「断线收手」要避免的后台空转。
+                # 但还没给客户端发过任何东西时，别把「半关闭（发了请求就关写端、
+                # 仍在等响应）」当成「走了」——那是合法写法，误杀等于一个字节都不回。
+                # 真走了的话，第一次 write 会抛 BrokenPipe，同样会收手。
+                if self.client_gone(trust_half_close=(fired_any > 0)
+                                    and (i > 0 or fired > 0)):
+                    raise ClientGone("客户端在回退过程中断开" if i == 0
+                                     else "客户端在回退成员前断开")
                 # 不用 i+1 计数：前面几个成员可能在冷却里被跳过，
                 # 那样 x-router-tries 会报"试了 3 个"，其实只打了 1 个。
                 if self.deadline and time.time() > self.deadline:
@@ -1443,9 +1464,10 @@ class Handler(BaseHTTPRequestHandler):
                             log("上下文超长：已裁剪历史到 %.0f%%，后续成员按裁剪版重试"
                                 % (TRIM_RATIO * 100))
                 except ClientGone:
-                    # 客户端走了，我们不知道上游到底行不行——只松开探针，
-                    # 绝不能记"成功"，否则一次断线就把刚踩到的坑抹平了。
-                    HEALTH.release(member, tok)
+                    # 客户端走了，我们不知道上游到底行不行——绝不能记"成功"，
+                    # 否则一次断线就把刚踩到的坑抹平了。探针交给下面的 finally
+                    # 统一松开：这里再 release 一次会和 finally 叠着扣两次 inflight，
+                    # 等于把别的并发请求的名额也借走了（inflight 变少 → 并发上限被放宽）。
                     log("客户端断开，%s 的结果未知" % member)
                     raise
                 except Exception as e:

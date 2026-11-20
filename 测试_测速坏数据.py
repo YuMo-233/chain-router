@@ -43,6 +43,11 @@ recs = {
     "fake/tps_str": {"tps": "40.9", "ms": 1442, "tok": 59},
     "fake/tps_neg": {"tps": -1, "ms": 1000, "tok": 40},
     "fake/tps_bool": {"tps": True, "ms": 1000, "tok": 40},
+    # 非有限数：<=0 挡不住它们，json.dumps 会原样写成裸 NaN/Infinity，
+    # 浏览器 JSON.parse 直接抛错 → 整个状态接口拿不到、页面卡死
+    "fake/tps_nan": {"tps": float("nan"), "ms": 1000, "tok": 40},
+    "fake/tps_inf": {"tps": float("inf"), "ms": 1000, "tok": 40},
+    "fake/ms_nan": {"tps": 50.0, "ms": float("nan"), "tok": 40},
     # 失败记录：不该落盘，读到了也丢
     "fake/err": {"err": "HTTP 429", "at": 1},
     # 只有自动采样的旧滑窗：读进来要剥掉，剥完是空的
@@ -60,6 +65,9 @@ check("缺 token 的丢了", "fake/no_tok" not in kept)
 check("tps 写成字符串的丢了", "fake/tps_str" not in kept)
 check("tps 负数的丢了", "fake/tps_neg" not in kept)
 check("tps 是布尔的丢了", "fake/tps_bool" not in kept)
+check("tps 是 NaN 的丢了", "fake/tps_nan" not in kept)
+check("tps 是 inf 的丢了", "fake/tps_inf" not in kept)
+check("ms 是 NaN 的丢了", "fake/ms_nan" not in kept)
 check("失败记录不进来", "fake/err" not in kept)
 check("只剩自动滑窗的旧条目也丢", "fake/autoonly" not in kept)
 check("没冤枉好记录：只剩它一条", list(kept.keys()) == ["fake/good"], list(kept.keys()))
