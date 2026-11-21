@@ -505,8 +505,11 @@ var S = {tab:"chains", cfg:null, state:null, dirty:false, errors:[], models:{}, 
                              DOM 上，而 5 秒轮询会把 #view 整个重建——不托在这里，
                              用户一读就看着它自己收回去 */
          logOpenCard:false,   /* 路由组页「最近调用」整块卡片展开着没有，同理要托管 */
-         logPage:1, logSize:50, logOpen:{}};   /* 最近调用：第几页、每页几条（只存内存，刷新回第一页）；
-                                                  logOpen 记哪些行被点开了（键是 logKey，不是行号） */
+         logPage:1, logSize:50, logOpen:{},
+         cfgSeq:0,   /* 用户每改一次配置就 +1。用它判断"拉配置的请求发出后、
+                        数据回来前，用户有没有动过手"——动过就丢掉这份数据 */
+         settle:0,   /* 拖动松手后的一小段静默期（时间戳），让落位动画走完再重绘 */
+         stateOk:true}; /* 最近一次 /_state 是否成功。决定 livedot 该绿还是红 */
 
 function $(s){ return document.querySelector(s); }
 function esc(s){
@@ -753,6 +756,7 @@ function refreshPins(){
   });
 }
 function touch(){
+  S.cfgSeq++;   // 发出的拉配置请求回来时，看这个数变了没有——变了说明数据已经过期
   if(!S.dirty){ S.dirty=true; $("#savebar").classList.add("on"); }
   syncTestButtons();
 }
@@ -762,13 +766,27 @@ function cleanDirty(){
 
 function loadState(){
   return fetch("/_state",{cache:"no-store"}).then(function(r){ return r.json(); })
-    .then(function(d){ if(d&&d.ok){ S.state=d; $("#sideaddr").textContent="127.0.0.1:"+d.port; } })
-    .catch(function(){ $("#livedot").style.background="#ef4444"; });
+    .then(function(d){
+      if(d&&d.ok){
+        S.state=d; S.stateOk=true;
+        $("#sideaddr").textContent="127.0.0.1:"+d.port;
+        // 以前红过一次就红到底：瞬时断一下（服务重启、网络抖动）之后
+        // 明明恢复了，灯也不变回来。成功就该恢复绿色
+        $("#livedot").style.background="#22c55e";
+      }
+    })
+    .catch(function(){ S.stateOk=false; $("#livedot").style.background="#ef4444"; });
 }
-function loadCfg(){
+/* guard=true 只有轮询用：请求发出后用户改过配置（S.cfgSeq 变了），
+   这份数据就是过期的，直接丢掉——不然刚拖好的顺序、刚加的成员
+   会被磁盘上的旧版本盖回去，保存条也跟着消失，看起来就是"自己弹回去了"。
+   用户主动发起的读取（保存后、放弃改动、恢复备份）不带 guard，照旧覆盖。 */
+function loadCfg(guard){
+  var seq0=S.cfgSeq;
   return fetch("/_config",{cache:"no-store"}).then(function(r){ return r.json(); })
     .then(function(d){
       if(!d||!d.ok) throw new Error("读不到配置");
+      if(guard && seq0!==S.cfgSeq) return;   // 数据在路上时用户动过手：这份不要了
       var c=d.config;
       c.listen_key="";
       if(!c.disabled || typeof c.disabled!=="object" || Array.isArray(c.disabled)) c.disabled={};
@@ -2056,7 +2074,8 @@ async function testOne(g, m, btn){
       d.ok?"ok":"bad",
       null, null, d.ok?"":String((d.results&&d.results[0]&&d.results[0].reason)||""));
     // 测试会改健康状态，路由组页有健康徽标，重绘一次让它跟上
-    loadState().then(function(){ if(S.tab==="chains") render(); });
+    // （走 renderIfIdle：测试这几秒里用户可能拖到一半、打字到一半）
+    renderIfIdle();
   }catch(e){
     S.lastTest[g]={ok:false,results:[],error:String(e.message||e)};
     if(box) box.innerHTML=testBox(g);
@@ -2117,7 +2136,8 @@ async function testGroup(g, btn){
             (failRows.length===1?"不通："+dispName(failRows[0].member):"一个都没通"), d.ok?"ok":"bad",
       null, null, d.ok?"":failRows.map(function(x){ return dispName(x.member)+"："+x.reason; }).join("\n")||String(d.error||""));
     // 测试会改健康状态，路由组页有健康徽标，重绘一次让它跟上
-    loadState().then(function(){ if(S.tab==="chains") render(); });
+    // （走 renderIfIdle：测试这几秒里用户可能拖到一半、打字到一半）
+    renderIfIdle();
   }catch(e){
     S.lastTest[g]={ok:false,error:String(e.message||e)};
     if(box) box.innerHTML=testBox(g);
@@ -2436,6 +2456,16 @@ function dragHold(){
   return !!document.querySelector(".sortable-chosen,.sortable-ghost,.drag-sort-ghost") ||
          document.body.classList.contains("drag-sorting");
 }
+/* "拉完状态就重绘"的统一入口：测速/测试/冷却倒计时这些异步链路完成后
+   想重绘页面，都得走这里——调用时判一次忙，loadState 回来后再判一次
+   （跟 tick 同一个坑：数据在路上这几百毫秒里用户可能才抓起一行拖、
+   才点进输入框，不重判就会把拖到一半的行、打了一半的字整页拆掉）。
+   非 chains 页没有可拖的行，照旧直接刷状态即可。 */
+function renderIfIdle(){
+  if(S.tab!=="chains"){ loadState(); return; }
+  if(busyNow()){ loadState(); return; }   // 只刷状态数据，不碰 DOM
+  loadState().then(function(){ if(!busyNow()) render(); });
+}
 /* 拖完只刷新序号文字和 data-i（其他行的 HANDLER 都按 data-group/data-i 定位，
    data-i 不更新的话「停用/置顶」会点到邻居身上）。不重绘整页，避让动画才留得住。 */
 function syncMemIndex(box){
@@ -2479,6 +2509,7 @@ function initMemSortable(){
         var moved=arr.splice(from,1)[0];
         arr.splice(to,0,moved);
         syncMemIndex(box);
+        S.settle=Date.now()+400;   // 落位动画还在走：给 5 秒轮询一小段静默期，别让整页重绘把动画打断
         touch();
         toast("顺序已调整，点「保存并生效」写入配置","ok",{
           label:"撤销", fn:function(){
@@ -2526,6 +2557,19 @@ function buildOutline(){
   syncOutline();
   initOutlineSortable();
 }
+/* 目录条目的 data-oci 要跟卡片在页面里的顺序一致（点目录跳转按它找卡片）。
+   卡片被拖动挪位后只需按 DOM 顺序重新编号，不用重建列表——重建会让
+   刚落位的条目重新播放让位动画，看起来像拖拽"弹回"了。
+   目录条目顺序和卡片顺序一致（Sortable 挪目录、insertBefore 挪卡片），
+   所以两边都按下标重编即可。 */
+function renumberOutline(){
+  [].forEach.call(document.querySelectorAll("#outline .olist a"),function(a,i){
+    a.dataset.oci=i;
+  });
+  [].forEach.call(document.querySelectorAll("[data-oc]"),function(el,i){
+    el.dataset.oci=i;
+  });
+}
 function syncOutline(){
   var nav=document.getElementById("outline");
   if(!nav || !nav.classList.contains("show")) return;
@@ -2572,11 +2616,29 @@ function initOutlineSortable(){
       var names=cards.slice();
       names.splice(to,0,names.splice(from,1)[0]);
       saveProvOrder(names.map(function(c){ return c.dataset.pvcard; }));
-      // 真实卡片跟着挪到同一位置（Sortable 已经把目录里的 <a> 挪好了）
+      // 真实卡片跟着挪到同一位置（Sortable 已经把目录里的 <a> 挪好了）。
+      // 卡片没有过渡，直接搬会瞬移：目录在做 150ms 补间，正文一帧跳到位，
+      // 看着就是"目录在动、内容啪一下"。先记每张卡的旧位置，搬完再把
+      // 位移差用 transform 补回来过渡到 0（FLIP），和目录动画同时落定
+      var before={};
+      cards.forEach(function(c){ before[c.dataset.pvcard]=c.getBoundingClientRect().top; });
       var ref=cards[to];
       if(ref && to<from) moved.parentNode.insertBefore(moved, ref);
       else if(ref) moved.parentNode.insertBefore(moved, ref.nextSibling);
-      buildOutline();   // 重建目录：卡片顺序变了，data-oci 得重排
+      [].forEach.call(document.querySelectorAll("[data-pvcard]"), function(c){
+        var dy=(before[c.dataset.pvcard]||0)-c.getBoundingClientRect().top;
+        if(!dy) return;
+        c.style.transition="none";
+        c.style.transform="translateY("+dy+"px)";
+        // 强制一次回流，让起始位置生效后再开过渡
+        void c.offsetHeight;
+        c.style.transition="transform .15s";
+        c.style.transform="";
+        setTimeout(function(){ c.style.transition=""; }, 170);
+      });
+      renumberOutline();   // 只重排 data-oci，不重建目录列表——重建会让刚落位的 <a> 重新播放动画，看着像弹回去
+      setTimeout(syncOutline, 170);   // 落位动画结束后再算"正在看"高亮：动画中矩形还在半路，立刻算等于白算
+      S.settle=Date.now()+400;   // 卡片挪位的瞬间 5 秒轮询若恰好在路上，整页重绘会把刚挪的 DOM 再挪一遍，行抽一下才稳；给一小段静默期
       toast("显示位置已调整（只影响这一页的排列，不影响路由，不用保存）","ok");
     }
   });
@@ -3099,11 +3161,18 @@ document.addEventListener("click", async function(ev){
     if(c.chains[g2].indexOf(full)>=0){ toast("这个模型已经在这个组里了","bad"); return; }
     c.chains[g2].push(full);
     S.lastProv[g2]=prov;
+    // 先把输入框清了再重绘：重绘前的 grabTempInputs 只抓非空值，
+    // 空框就不会被回填旧模型名——旧名残留会让下拉按旧名过滤，
+    // 满屏"已在组里"的灰条，看着像刚才那下加入被撤销了
+    var row0=document.querySelector('[data-addrow="'+CSS.escape(g2)+'"] [data-minput]');
+    if(row0) row0.value="";
     touch(); render();
     var ni=document.querySelector('[data-addrow="'+CSS.escape(g2)+'"] [data-minput]');
-    // 焦点回去的同时列表自己展开（用的是缓存，不用重新拉）——
-    // 以前点完加入输入框就空了，想加下一个还得再点一次"拉模型列表"
-    if(ni){ ni.focus(); mdropRefresh(g2, true); }
+    // 焦点回去 + 列表从头展开（输入框已清空，showing 全量列表）——
+    // 以前点完加入输入框就空了，想加下一个还得再点一次"拉模型列表"；
+    // 现在清空重开，接着挑就行。focus() 触发的 focusin 也会走 mdropRefresh，
+    // 这行先不手动开，留给 focusin 只弹一次
+    if(ni){ ni.focus(); }
     toast("已加入「"+g2+"」，可以接着挑下一个");
     return;
   }
@@ -3165,7 +3234,7 @@ document.addEventListener("click", async function(ev){
         .catch(function(e){ toast("没成功："+(e.message||e),"bad"); return null; });
     };
     if(act==="unpin"){
-      await doPin(cur?cur.member:"",0); await loadState(); render();
+      await doPin(cur?cur.member:"",0); renderIfIdle();
       toast("已取消置顶","ok"); return;
     }
     var i7=+b.dataset.i, mem7=c.chains[g5]&&c.chains[g5][i7];
@@ -3173,7 +3242,7 @@ document.addEventListener("click", async function(ev){
     // pins 表里的 member 是显示名（后端翻过）；发给后端的要是 pid 串
     var dn7=dispName(mem7);
     if(cur&&cur.member===dn7){
-      await doPin(mem7,0); await loadState(); render(); toast("已取消置顶","ok");
+      await doPin(mem7,0); renderIfIdle(); toast("已取消置顶","ok");
       return;
     }
     var v=await dialog({
@@ -3194,7 +3263,7 @@ document.addEventListener("click", async function(ev){
     var mins=parseInt(v,10);
     var res=await doPin(mem7,mins);
     if(!res) return;
-    await loadState(); render();
+    renderIfIdle();
     // 用服务端算出来的剩余时间说话，避免"我填 2000 分钟，它其实只认 1440"
     var left=res.pins&&res.pins[g5]?res.pins[g5].left:mins*60;
     // 这里必须明说"不用保存"：页面顶部有保存条，凡是改了什么都会亮起来；
@@ -3322,9 +3391,12 @@ function busyNow(){
   // 免得整页重建把光标、选区、掩码态、弹层全清掉
   var typing = document.activeElement &&
     /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+  // 确认框/输入框弹层开着也算忙：处理器在弹窗前就把 S.cfg 抓在手里了，
+  // 轮询若在弹窗期间换掉 S.cfg，点「确定」后的改动会落在旧对象上，静默丢失
+  if(document.querySelector("#mask.on")) return true;
+  var selecting=false;
   // 只有选中了会被重绘的内容（#view 里的）才算 busy：弹窗/顶栏里的选区
   // 重绘碰不到，不该因为复制了一段日志就把 5 秒刷新永久冻住
-  var selecting=false;
   if(window.getSelection){
     var selsel=window.getSelection();
     if(String(selsel)){
@@ -3333,13 +3405,22 @@ function busyNow(){
     }
   }
   var keying = !!document.querySelector("input[data-unlock]:not([readonly]), input[data-unlock]:not([data-mask])");
-  return S.dirty || typing || selecting || keying;
+  // 拖拽中/刚松手也算忙：拖着的时候整页重建会把 Sortable 手里的行拆掉
+  // （行弹回或消失）；刚松手的几百毫秒里落位动画还在走，重建会让动画断掉、
+  // 行抽一下才稳住——两种看起来都是"回弹"
+  return S.dirty || typing || selecting || keying || dragHold() ||
+         (!!S.settle && Date.now()<S.settle);
 }
 function tick(){
   if(S.busy) return;
-  var busy = busyNow();
-  var run = busy ? Promise.resolve() : loadCfg().catch(function(){ return null; });
+  var busy0 = busyNow();
+  var run = busy0 ? Promise.resolve() : loadCfg(true).catch(function(){ return null; });
   run.then(function(){ return loadState(); }).then(function(){
+    // 判忙是这一轮开始时的事，数据回来已经过了一段网络时间。这期间用户
+    // 可能才点进输入框、才按下行，或者才抓起一行拖——这时还按开头那个
+    // "不忙"继续整页重建，打了一半的字、拖到一半的行就都没了。
+    // 所以动手前再问一次现在忙不忙，忙就退回"只刷状态"那条路。
+    var busy = busy0 || busyNow();
     if(!busy){
       var el=$("#livetime");
       if(el){ var d=new Date(); el.textContent="数据更新于 "+
@@ -3360,8 +3441,10 @@ function tick(){
     }
     if(busy){
       // 正在拖某一行的手：连状态都别刷，只改文字不动 DOM——
-      // 整页一旦重建，Sortable 手里那行的引用就失效，落点会算错、行会闪
-      if(dragHold()){ $("#livedot").style.background="#22c55e"; return; }
+      // 整页一旦重建，Sortable 手里那行的引用就失效，落点会算错、行会闪。
+      // 涂绿要以最近一次 /_state 成功为准：服务真挂了拖着不动也该保持红色，
+      // 别让人看着绿灯等一个不会来的响应
+      if(dragHold()){ if(S.stateOk!==false) $("#livedot").style.background="#22c55e"; return; }
       if(S.tab==="chains") refreshPins();   // 只刷置顶那几块，输入框不动
       return;
     }
@@ -3394,8 +3477,9 @@ Promise.all([loadState(), loadCfg()]).then(function(){
       }
       else x.removeAttribute("data-coolleft");
     });
-    if(!document.querySelector("[data-coolleft]") && S.tab==="chains" && !busyNow())
-      loadState().then(render);
+    // 归零后的重绘走 renderIfIdle：跟 tick 同一个坑，loadState 在路上
+    // 这几百毫秒里用户可能才抓起一行拖、才点进输入框，不重判就会打断
+    if(!document.querySelector("[data-coolleft]") && S.tab==="chains") renderIfIdle();
   }, 1000);
   // 后台标签页的定时器被浏览器钳到分钟级：切回来时倒计时虚高、状态发旧。
   // 一回到前台就立刻拉一轮，别让人盯着假秒数等
