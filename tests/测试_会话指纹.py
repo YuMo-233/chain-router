@@ -7,11 +7,15 @@
   ③ 尾巴锚点（后 5 条消息的哈希，开头被压缩改写时兜底）
 外加：登记表落盘读回、过期清理、上限淘汰、_write 不在锁内调用（自锁死回归）。
 """
+import io
 import os
 import shutil
 import sys
 import tempfile
 import time
+
+# emoji 有代理对字符，Windows 控制台默认 GBK 打不出来——统一转 UTF-8
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -123,6 +127,44 @@ sid = SS.session_id({"messages": msgs(("user", "自锁死回归样本"))})
 dt = time.time() - t0
 check("session_id 不自锁死（2 秒内返回）", dt < 2.0, "%.2fs" % dt)
 check("回归样本也拿到短号", len(sid) == 6, sid)
+
+# ---------- emoji：给会话一张脸 ----------
+st.SESSIONS.clear()
+e1 = SS.session_id({"messages": msgs(("user", "会话一号"))})
+em1 = st.SESSIONS[e1].get("emoji")
+check("会话第一次露面就认领 emoji", em1 in SS.EMOJI_POOL, em1)
+e2 = SS.session_id({"messages": msgs(("user", "会话二号"))})
+em2 = st.SESSIONS[e2].get("emoji")
+check("两个会话拿到不同的 emoji", em1 and em2 and em1 != em2, (em1, em2))
+check("emoji_of 查得到、查不到给空串",
+      SS.emoji_of(e1) == em1 and SS.emoji_of("没这个号") == "" and SS.emoji_of(None) == "")
+
+# 同一会话往后长一轮：emoji 不换（这里得真的把历史叠上去，换个说法就是新会话了）
+e1_next = SS.session_id({"messages": msgs(("user", "会话一号"), ("assistant", "回答"),
+                                          ("user", "接着问"))})
+check("同一会话 emoji 永久固定", e1_next == e1 and SS.emoji_of(e1_next) == em1,
+      (e1, e1_next, SS.emoji_of(e1_next)))
+
+# 落盘读回：emoji 跟着登记表一起存
+SS._flush()
+st.SESSIONS.clear()
+SS.load_sessions()
+check("落盘读回后 emoji 还在", SS.emoji_of(e1) == em1, SS.emoji_of(e1))
+
+# 池子够大：登记表上限 200，池子至少这个数，保证一人一个不撞
+check("emoji 池子不少于会话上限", len(SS.EMOJI_POOL) >= st.SESSIONS_KEEP,
+      "%d vs %d" % (len(SS.EMOJI_POOL), st.SESSIONS_KEEP))
+check("池子里没有重复", len(set(SS.EMOJI_POOL)) == len(SS.EMOJI_POOL))
+
+# 淘汰回收：最久没见的会话被挤掉后，它的 emoji 回到空闲池、能被新会话领走
+# （分配是随机的，只验「重新领到了一个」，不验拿到同一个）
+st.SESSIONS.clear()
+first = SS.session_id({"messages": msgs(("user", "第一个会话"))})
+first_emoji = SS.emoji_of(first)
+st.SESSIONS.pop(first)
+again = SS.session_id({"messages": msgs(("user", "重新来的会话"))})
+check("淘汰后 emoji 能被重新领走", SS.emoji_of(again) in SS.EMOJI_POOL,
+      (first_emoji, SS.emoji_of(again)))
 
 SS._flush()
 SS._DIRTY[0] = False        # 目录马上要删了，别让退出时的兜底写入刷一条假报错

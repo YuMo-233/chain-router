@@ -607,6 +607,7 @@ class Handler(BaseHTTPRequestHandler):
             logs = [{"time": x.get("time") or "", "group": x.get("group") or "",
                      "ask": ask_view(x.get("ask")), "member": x.get("member") or "",
                      "sess": x.get("sess") or "",
+                     "semoji": sessions.emoji_of(x.get("sess")),
                      "result": x.get("result") or "", "ms": x.get("ms") or 0,
                      "tok": x.get("tok") or 0, "ts": x.get("ts") or 0,
                      # 这次请求的用量（输入/输出/合计/缓存命中）。老记录只有 tok，
@@ -1123,6 +1124,7 @@ class Handler(BaseHTTPRequestHandler):
             out.append({"time": x.get("time") or "", "group": x.get("group") or "",
                         "ask": ask_view(x.get("ask")), "member": x.get("member") or "",
                         "sess": x.get("sess") or "",
+                        "semoji": sessions.emoji_of(x.get("sess")),
                         "result": x.get("result") or "", "ms": x.get("ms") or 0,
                         "tok": x.get("tok") or 0, "ts": x.get("ts") or 0,
                         "tin": x.get("tin"), "tout": x.get("tout"),
@@ -1159,6 +1161,7 @@ class Handler(BaseHTTPRequestHandler):
             out.append({"time": x.get("time") or "", "group": x.get("group") or "",
                         "ask": ask_view(x.get("ask")), "member": x.get("member") or "",
                         "sess": x.get("sess") or "",
+                        "semoji": sessions.emoji_of(x.get("sess")),
                         "result": x.get("result") or "", "ms": x.get("ms") or 0,
                         "tok": x.get("tok") or 0, "ts": x.get("ts") or 0,
                         "tin": x.get("tin"), "tout": x.get("tout"),

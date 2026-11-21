@@ -130,6 +130,12 @@ try:
     sess_a = sa2
     check("A 的两轮认出同一个会话", sa1 == sa2, "%s vs %s" % (sa1, sa2))
     check("B 是新会话", sb != sa1, "%s vs %s" % (sb, sa1))
+    check("A 的记录带 emoji", all(x.get("semoji") for x in logs[1:]),
+          str([x.get("semoji") for x in logs]))
+    check("A 两轮 emoji 相同", logs[1]["semoji"] == logs[2]["semoji"],
+          str((logs[1]["semoji"], logs[2]["semoji"])))
+    check("A 与 B emoji 不同", logs[0]["semoji"] != logs[1]["semoji"],
+          str((logs[0]["semoji"], logs[1]["semoji"])))
     check("短号是 6 位十六进制", all(len(x) == 6 and all(c in "0123456789abcdef" for c in x)
                                 for x in (sa1, sb)), str((sa1, sb)))
 

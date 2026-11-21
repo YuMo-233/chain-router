@@ -16,6 +16,7 @@ import atexit
 import hashlib
 import json
 import os
+import random
 import tempfile
 import threading
 import time
@@ -25,6 +26,53 @@ from .state import *
 _SAVE_LOCK = threading.Lock()
 _LAST_SAVE = [0.0]
 _DIRTY = [False]
+
+# 会话的标志形象：200 个风格差异大的 emoji，一个会话认领一个、用完不换。
+# 6 位十六进制在表格里长一个样，翻记录时眼睛抓不住；emoji 一眼就分得清
+# 「这条和上一条是不是同一轮对话」。登记表上限也是 200，池子刚好一人一个。
+# 挑的时候刻意避开长得像的（😀😃😄 只留一个），也避开带明确褒贬含义、
+# 容易被误读成「这个会话失败了」的脸。
+EMOJI_POOL = [
+    # —— 动物 ——
+    "🐱", "🐶", "🦊", "🐼", "🦁", "🐸", "🐵", "🐷", "🐮", "🐯",
+    "🐨", "🐰", "🐭", "🐹", "🦔", "🦦", "🦥", "🦄", "🐔", "🐧",
+    "🦉", "🦆", "🦅", "🦋", "🐝", "🐢", "🐙", "🦑", "🦀", "🐡",
+    "🐠", "🐬", "🐳", "🦈", "🐊", "🦎", "🐍", "🦕", "🦖", "🐘",
+    "🦒", "🦓", "🐆", "🐅", "🐻", "🐺", "🦌", "🐐", "🐑", "🐴",
+    # —— 表情 ——
+    "👽", "🤖", "😎", "🥺", "🤯", "😴", "🤔", "🙃", "🥳", "😇",
+    "🤠", "🥸", "🤓", "🧐", "😌", "🫠", "🥴", "🤪", "😵‍💫", "🫡",
+    "👻", "🎃", "💀", "🤡", "🧙", "🧚", "🧜", "🧛", "🦸", "🦹",
+    "👶", "🧑‍🚀", "🧑‍🍳", "🧑‍🎨", "🧑‍🔬", "🧑‍🌾", "🧑‍✈️", "🕵️", "💂", "🥷",
+    # —— 食物 ——
+    "🍕", "🍔", "🍟", "🌮", "🌯", "🍜", "🍣", "🍤", "🍩", "🍪",
+    "🎂", "🍰", "🧁", "🍫", "🍬", "🍭", "🍦", "🍨", "🍧", "🥧",
+    "🍓", "🍒", "🍑", "🍍", "🥝", "🍇", "🍉", "🍊", "🍋", "🥑",
+    "🌽", "🥕", "🍄", "🥦", "🧄", "🧅", "🥐", "🥖", "🧀", "🥞",
+    # —— 物件 ——
+    "🚀", "🛸", "✈️", "🚁", "⛵", "🚂", "🚗", "🚲", "🛹", "🛼",
+    "🎸", "🎺", "🥁", "🎹", "🎻", "🪕", "🎤", "🎧", "🎬", "📷",
+    "🔮", "🧩", "🎲", "🎯", "🎰", "🪄", "🔭", "🔬", "🧪", "🧬",
+    "⚙️", "🔧", "🔨", "🪚", "🧲", "🔋", "💡", "🕯️", "📚", "📜",
+    "🗺️", "🧭", "⏳", "⌛", "🕰️", "🔔", "🎁", "🎈", "🎉", "🏆",
+    "⭐", "🌟", "✨", "🌈", "🔥", "❄️", "🌊", "🌋", "🌪️", "⚡",
+    "🌵", "🌻", "🌹", "🌷", "🍀", "🌿", "🍁", "🌲", "🌴", "🪴",
+    "🌙", "☀️", "🌍", "🪐", "☄️", "🌠", "🫧", "💎", "🧊", "🪞",
+]
+
+
+def _pick_emoji():
+    """从池子里随便挑一个还没被别的会话占着的。返回空串＝池子满了。
+
+    随机而不是按顺序取第一个：按顺序的话，前几个会话永远拿🐱🐶🦊，
+    开三年也是这几张脸，毫无意思。随机的代价是「同一个新会话在不同机器上
+    脸不同」——但 emoji 只是给人眼的提示，真要对照还是看后面那个短号。
+
+    只在这一步随机一次，结果立刻写进登记表，之后重启、翻页都不变。
+    调用方必须已经持有 SESSIONS_LOCK。"""
+    used = {rec.get("emoji") for rec in SESSIONS.values() if rec.get("emoji")}
+    free = [e for e in EMOJI_POOL if e not in used]
+    return random.choice(free) if free else ""
 
 
 def _mint(code):
@@ -160,8 +208,16 @@ def _find_or_mint(code, head, tail, now):
             return sid
     sid = _mint(code)
     SESSIONS.setdefault(sid, {"code": code, "head": [], "tail": [],
+                              "emoji": _pick_emoji(),
                               "first": now, "last": now, "n": 0})
     return sid
+
+
+def emoji_of(sid):
+    """这个会话的 emoji（认领过才有）。页面显示用。
+    只读一个值，dict.get 本身是原子的，不必拿锁。"""
+    rec = SESSIONS.get(sid or "")
+    return (rec or {}).get("emoji") or ""
 
 
 def _bump(sid, head, tail, now):
@@ -170,6 +226,10 @@ def _bump(sid, head, tail, now):
     if not rec:
         rec = {"code": "", "head": [], "tail": [], "first": now, "last": now, "n": 0}
         SESSIONS[sid] = rec
+    # 第一次露面就认领一个 emoji，写进登记表、以后不换（重启也不变）。
+    # 池子被占满（200 个会话都在）就留空，页面只显示短号
+    if not rec.get("emoji"):
+        rec["emoji"] = _pick_emoji()
     rec["last"] = now
     rec["n"] = int(rec.get("n") or 0) + 1
     # 特征集合各留最近 8 个：会话「长」了，开头会加新条目，尾巴会往后挪
@@ -245,11 +305,20 @@ def load_sessions():
         data = {}
     except Exception:
         data = {}
+    need_save = False
     with SESSIONS_LOCK:
         SESSIONS.clear()
         for k, v in data.items():
             if isinstance(v, dict) and isinstance(k, str):
                 SESSIONS[k] = v
+        # emoji 是后加的：老登记表里的会话还没有，读回时补发一遍。
+        # 立刻写回盘，免得每次启动都重算（结果一样，只是白算）
+        for rec in SESSIONS.values():
+            if not rec.get("emoji"):
+                rec["emoji"] = _pick_emoji()
+                need_save = True
+    if need_save:
+        _save_throttled()
 
 
 # 优雅退出前把没写下去的补上

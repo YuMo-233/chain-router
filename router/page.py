@@ -350,9 +350,13 @@ td.num.tot{font-weight:600;color:var(--ink)}
   display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .mem .name{cursor:pointer}
 .mem .name:hover{text-decoration:underline;color:var(--brand)}
-/* 会话短号：看着像个链接，点开看这个会话跑过的全部请求 */
-.sesslink{color:#2563eb;text-decoration:none;font-variant-numeric:tabular-nums}
-.sesslink:hover{text-decoration:underline;color:var(--brand)}
+/* 会话格：emoji 当会话的脸，短号小字跟在后面 */
+.sesslink{color:#2563eb;text-decoration:none;font-variant-numeric:tabular-nums;
+  display:inline-flex;align-items:center;gap:5px}
+.sesslink:hover .sesscode{text-decoration:underline;color:var(--brand)}
+.semoji{font-size:16px;line-height:1}
+.sesscode{font-size:11.5px}
+td.nowrap{white-space:nowrap}
 
 /* toast */
 #toasts{position:fixed;right:22px;bottom:84px;z-index:90;display:flex;flex-direction:column;gap:8px;align-items:flex-end}
@@ -843,13 +847,16 @@ function logKey(x){
 function mhistKey(x){
   return (x.ts||0)+"|"+(x.time||"")+"|"+(x.member||"")+"|"+(x.ms||0);
 }
-// 会话格：点短号看这个会话的完整历史。老记录没存会话就显示「—」，不猜。
+// 会话格：emoji 负责一眼认出，后面小字短号负责精确对照。点开看这个会话
+// 的完整历史。老记录没存会话就显示「—」，不猜。
 function sessCell(x){
   var s=(x&&x.sess)||"";
   if(!s) return '<td class="dim">—</td>';
-  return '<td class="mono dim2"><a href="javascript:void 0" class="sesslink" '+
+  var em=(x.semoji||"");
+  return '<td class="nowrap"><a href="javascript:void 0" class="sesslink" '+
     'data-act="session-history" data-sess="'+esc(s)+'" '+
-    'title="看看这个会话一共跑过哪些请求">#'+esc(s)+'</a></td>';
+    'title="看看这个会话一共跑过哪些请求">'+(em?'<span class="semoji">'+em+'</span>':'')+
+    '<span class="mono dim2 sesscode">#'+esc(s)+'</span></a></td>';
 }
 function mhistRowHtml(x, ri, sessMode){
   var okk=(x.ok===true)||(x.ok==null&&(x.result==="成功"||x.result==="成功（已裁剪重试）"));
