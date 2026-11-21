@@ -86,6 +86,12 @@ code,.mono{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",mo
 .card-h b.mid{font-family:ui-monospace,Consolas,monospace;font-size:13.5px;letter-spacing:0}
 .card-b{padding:16px 18px}
 .card-b.tight{padding:6px 0}
+/* 折叠卡片的标题行：summary 自己就是 .card-h，去掉原生三角箭头，改用自绘的箭头（收起点右、展开转下） */
+summary.card-h{cursor:pointer;list-style:none}
+summary.card-h::-webkit-details-marker{display:none}
+summary.card-h>b::before{content:"▸";display:inline-block;width:12px;margin-right:6px;color:var(--dim2);
+  transition:transform .15s}
+details[open]>summary.card-h>b::before{transform:rotate(90deg)}
 .dim{color:var(--dim)}
 .dim2{color:var(--dim2)}
 .mono{font-size:12.5px;word-break:break-all}
@@ -454,8 +460,7 @@ td.nowrap{white-space:nowrap}
       <div><b>路由组</b><small>坏了自动换下一个</small></div>
     </div>
     <nav class="nav" id="nav">
-      <button data-act="tab" data-tab="overview" class="on"><span class="ico">◱</span>概览</button>
-      <button data-act="tab" data-tab="chains"><span class="ico">⇄</span>路由组</button>
+      <button data-act="tab" data-tab="chains" class="on"><span class="ico">⇄</span>路由组</button>
       <button data-act="tab" data-tab="providers"><span class="ico">☁</span>供应商</button>
       <button data-act="tab" data-tab="aliases"><span class="ico">⌁</span>别名与默认</button>
       <button data-act="tab" data-tab="settings"><span class="ico">⚙</span>运行参数</button>
@@ -467,7 +472,7 @@ td.nowrap{white-space:nowrap}
   <main class="main">
     <div class="topbar">
       <div>
-        <h1 id="ttl">概览</h1>
+        <h1 id="ttl">路由组</h1>
         <p id="sub">正在加载…</p>
       </div>
       <div class="grow"></div>
@@ -494,11 +499,12 @@ td.nowrap{white-space:nowrap}
 
 <script>
 "use strict";
-var S = {tab:"overview", cfg:null, state:null, dirty:false, errors:[], models:{}, lastTest:{},
+var S = {tab:"chains", cfg:null, state:null, dirty:false, errors:[], models:{}, lastTest:{},
          lastProv:{}, busy:false, savedAt:0, lastErr:null,
          advOpen:false,   /* 设置页「高级」面板展开着没有。原生 details 的状态只活在
                              DOM 上，而 5 秒轮询会把 #view 整个重建——不托在这里，
                              用户一读就看着它自己收回去 */
+         logOpenCard:false,   /* 路由组页「最近调用」整块卡片展开着没有，同理要托管 */
          logPage:1, logSize:50, logOpen:{}};   /* 最近调用：第几页、每页几条（只存内存，刷新回第一页）；
                                                   logOpen 记哪些行被点开了（键是 logKey，不是行号） */
 
@@ -772,7 +778,7 @@ function loadCfg(){
 }
 
 /* ---------------- 渲染入口 ---------------- */
-var TITLES={overview:["概览","各组的健康状态和最近调用"],chains:["路由组","一个组就是一条「排队等着试」的模型链"],
+var TITLES={chains:["路由组","一个组就是一条「排队等着试」的模型链，顺带看健康和调用"],
   providers:["供应商","接口地址和密钥"],aliases:["别名与默认","让客户端用熟悉的名字调你的组"],
   settings:["运行参数","超时、并发、隐私开关"],data:["数据与备份","配置文件、回退、导出"],
   rawlog:["运行日志","终端窗口里滚出来的那些字，重启清空"]};
@@ -808,7 +814,7 @@ function render(){
   if(!S.cfg) return;
   var y=window.scrollY;
   var keepTemp=grabTempInputs();
-  var t=TITLES[S.tab]||TITLES.overview;
+  var t=TITLES[S.tab]||TITLES.chains;
   $("#ttl").textContent=t[0];
   $("#sub").textContent=t[1];
   [].forEach.call(document.querySelectorAll("#nav button"),function(b){
@@ -829,8 +835,7 @@ function render(){
     });
     html+='</ul></div>';
   }
-  if(S.tab==="overview") html+=viewOverview();
-  else if(S.tab==="chains") html+=viewChains();
+  if(S.tab==="chains") html+=viewChains();
   else if(S.tab==="providers") html+=viewProviders();
   else if(S.tab==="aliases") html+=viewAliases();
   else if(S.tab==="settings") html+=viewSettings();
@@ -853,7 +858,7 @@ function render(){
 }
 
 
-/* ---------------- 概览 ---------------- */
+/* ---------------- 路由组页 ---------------- */
 /* 最近调用分页：状态放内存（S.logPage/S.logSize），刷新页面回到第 1 页。
    0 表示"全部"——条数不多时一屏看完最省事。 */
 var LOG_SIZES=[20,50,100,200,0];
@@ -1155,34 +1160,40 @@ function healthTag(m){
   var tip="上次成功："+ago(m.ok_at);
   return '<span class="tag ok" title="'+esc(tip)+'">可用</span>';
 }
-function viewOverview(){
+/* 顶部统计卡：数字是运行态（来自轮询），不跟配置草稿走，所以一直显示 */
+function statsHtml(){
   var st=S.state;
-  if(!st) return '<div class="card"><div class="empty">正在读取状态…</div></div>';
+  if(!st) return "";
   var s=st.stats, rate=(s.ok+s.fail)?Math.round(s.ok*100/(s.ok+s.fail)):0;
-  var h='<div class="stats">'+
+  return '<div class="stats" data-oc="总体情况">'+
     '<div class="stat"><b>'+s.chains+'</b><span>路由组</span><div class="sub">'+s.members+' 个成员'+
       (s.disabled?' · '+s.disabled+' 个停用':'')+'</div></div>'+
     '<div class="stat"><b>'+s.cooling+'</b><span>冷却中</span><div class="sub">'+(s.untested?s.untested+" 个还没测过":"都跑过了")+'</div></div>'+
     '<div class="stat"><b>'+s.ok+'</b><span>成功</span><div class="sub">本次启动以来</div></div>'+
     '<div class="stat"><b>'+(s.ok+s.fail?rate+"%":"—")+'</b><span>成功率</span><div class="sub">'+(s.ok+s.fail?"失败 "+s.fail+" 次":"还没有请求")+'</div></div>'+
   '</div>';
+}
 
-  if(!st.groups.length){
-    h+='<div class="card"><div class="empty">还没有路由组。跟着下面三步走，一分钟就能用起来：<br><br>'+
-       '<div style="text-align:left;max-width:560px;margin:0 auto">'+
-       '<b>① 添加供应商</b>　去「供应商」页，填上游的地址和密钥（就是给你提供模型的那家）。'+
-       '点「拉取模型」能直接把它家的模型列表抓回来。<br><br>'+
-       '<b>② 建路由组</b>　去「路由组」页新建一个组，把刚加的模型拖进去。'+
-       '排在越前面的越先用，挂了自动换下一个。<br><br>'+
-       '<b>③ 复制地址到客户端</b>　客户端里接口地址填本页顶部那个 <code>/v1</code> 地址，'+
-       '模型名填路由组的名字（名字随便起，客户端写哪个就用哪个组）。'+
-       '接口口令留空就不用填。<br><br></div>'+
-       '<button class="btn primary" data-act="tab" data-tab="providers">先去添加供应商</button>'+
-       '　<button class="btn" data-act="tab" data-tab="chains">直接建路由组</button></div></div>';
-  }
+/* 还没有任何组的空态：三步引导（加供应商 → 建组 → 复制地址） */
+function emptyGuideHtml(){
+  return '<div class="card" data-oc="还没开始"><div class="empty">还没有路由组。跟着下面三步走，一分钟就能用起来：<br><br>'+
+     '<div style="text-align:left;max-width:560px;margin:0 auto">'+
+     '<b>① 添加供应商</b>　去「供应商」页，填上游的地址和密钥（就是给你提供模型的那家）。'+
+     '点「拉取模型」能直接把它家的模型列表抓回来。<br><br>'+
+     '<b>② 建路由组</b>　在下面新建一个组，把刚加的模型拖进去。'+
+     '排在越前面的越先用，挂了自动换下一个。<br><br>'+
+     '<b>③ 复制地址到客户端</b>　客户端里接口地址填本页最下面那个 <code>/v1</code> 地址，'+
+     '模型名填路由组的名字（名字随便起，客户端写哪个就用哪个组）。'+
+     '接口口令留空就不用填。<br><br></div>'+
+     '<button class="btn primary" data-act="tab" data-tab="providers">先去添加供应商</button>'+
+     '　<button class="btn" data-act="add-chain">直接建路由组</button></div></div>';
+}
 
-  // 临时置顶：不写进配置，也不改顺序，只是"接下来这段时间先试它"。
-  // 不显眼地摆出来，人会忘了自己置顶过，然后奇怪为什么老是这一家。
+/* 临时置顶提示：不写进配置，也不改顺序，只是"接下来这段时间先试它"。
+   不显眼地摆出来，人会忘了自己置顶过，然后奇怪为什么老是这一家。 */
+function pinsHtml(){
+  var st=S.state, h="";
+  if(!st) return h;
   var pn=st.pins||{};
   Object.keys(pn).forEach(function(g){
     var dead=pn[g].active===false;
@@ -1192,43 +1203,26 @@ function viewOverview(){
     h+='<div class="note '+(dead?"warn":"pin")+'" style="margin-bottom:14px"><span>组「'+esc(g)+'」临时置顶 <code>'+esc(dispName(pn[g].member))+'</code>'+
        tail+'<a href="#" data-act="unpin" data-group="'+esc(g)+'">现在取消</a></span></div>';
   });
+  return h;
+}
 
-  st.groups.forEach(function(g){
-    var rows=g.members.map(function(m,i){
-      // m.id 是 pid 串；给人看的名字用 display（后端翻好的），查读数也用显示名
-      var dn=m.display||dispName(m.id);
-      return '<div class="mem'+(m.disabled?" off":"")+'"><span class="idx">'+(i+1)+'</span>'+
-        '<span class="name" data-act="member-history" data-member="'+esc(m.id)+'" title="点开看这个模型的全部调用历史（不受面板保留条数限制，按时间倒序、可翻页）">'+esc(dn)+'</span>'+
-        (m.disabled
-          ? '<span class="tag plain" title="保存后不再参与这个组，但没被删掉">已停用</span>'
-          : healthTag(m)+ (m.last&&m.last!=="正常"?'<span class="why" title="'+esc(m.last)+'">'+esc(m.last)+'</span>':''))+
-        concurTag(dn)+
-        spdHtml(dn)+
-        '</div>';
-    }).join("");
-    h+='<div class="card" data-oc="'+esc(g.name)+'">'+
-      '<div class="card-h"><b class="mid" title="'+esc(g.name)+'">'+esc(g.name)+'</b>'+
-        '<span class="grow"></span>'+
-        '<button class="btn ghost sm" data-act="copy" data-text="'+esc(g.name)+'"'+
-          ' title="客户端里 model 填这个（就是组名，不加前缀）">复制模型名</button>'+
-        '<button class="btn sm" data-act="test" data-group="'+esc(g.name)+'">测一下</button>'+
-      '</div>'+
-      '<div class="card-b tight">'+(rows||'<div class="empty">这个组是空的</div>')+'</div>'+
-      '<div class="tres" data-tres="'+esc(g.name)+'" style="padding:0 18px">'+testBox(g.name)+'</div>'+
-    '</div>';
-  });
-
-  h+='<div class="card" data-oc="最近调用"><div class="card-h"><b>最近调用</b><span class="grow"></span>'+
+/* 最近调用：整块做成可折叠卡片（默认收起），省得把配组页面撑很长。
+   展开状态托管在 S.logOpenCard——5 秒轮询会重建 DOM，原生 details 不托管就会自己收回去。 */
+function logCardHtml(){
+  var lp=logPageState();
+  var h='<div class="card" data-oc="最近调用"><details id="logbox"'+logOpenAttr()+'><summary class="card-h" style="cursor:pointer">'+
+     '<b>最近调用</b>'+
+     '<span class="grow"></span>'+
      '<span class="dim2" style="font-size:11.5px" title="记录会存到 calls.jsonl，重启也在；'+
-       '最多保留最近 '+CALLS_KEEP+' 条，更早的自动丢掉">共 '+logsAll().length+' 条</span>'+
+       '最多保留最近 '+CALLS_KEEP+' 条，更早的自动丢掉">共 '+logsAll().length+' 条</span></summary>'+
+     '<div class="card-h"><span class="grow"></span>'+
      '<label class="dim2" style="font-size:11.5px;display:flex;align-items:center;gap:6px">每页'+
        '<select class="inp pgsize">'+
          LOG_SIZES.map(function(n){
-           return '<option value="'+n+'"'+(n===logPageState().size?' selected':'')+'>'+
+           return '<option value="'+n+'"'+(n===lp.size?' selected':'')+'>'+
              (n?n+" 条":"全部")+'</option>';
          }).join('')+
        '</select></label></div>';
-  var lp=logPageState();
   h+='<div class="tw"><table><tr><th>时间</th><th>组</th><th>会话</th>'+
      '<th>最终用的模型</th><th>结果</th><th class="num">耗时</th>'+
      '<th class="num tokio" title="这次请求发给上游的输入 token（上游报的，不估算；含缓存命中的部分）">输入</th>'+
@@ -1258,9 +1252,16 @@ function viewOverview(){
        '</tr>';
     if(open) h+=attemptsRow(x);
   });
-  h+='</table></div>'+pagerHtml(lp)+'</div>';
+  // 分页条放到折叠区里，收起时整个表（含分页）都不占地方
+  h+='</table></div>'+pagerHtml(lp)+'</details></div>';
+  return h;
+}
 
-  h+='<div class="card" data-oc="怎么接进客户端"><div class="card-h"><b>怎么接进客户端</b></div><div class="card-b">'+
+/* 「怎么接进客户端」：一次性配置说明，放页面最底下 */
+function connectHtml(){
+  var st=S.state;
+  if(!st) return "";
+  var h='<div class="card" data-oc="怎么接进客户端"><div class="card-h"><b>怎么接进客户端</b></div><div class="card-b">'+
      '<div class="field"><label>接口地址（OpenAI 兼容）</label>'+
        '<div style="display:flex;gap:8px"><input class="inp mono" readonly value="http://127.0.0.1:'+st.port+'/v1">'+
        '<button class="btn" data-act="copy" data-text="http://127.0.0.1:'+st.port+'/v1">复制</button></div>'+
@@ -1288,14 +1289,19 @@ function viewChains(){
   if(S.state) S.state.groups.forEach(function(g){
     g.members.forEach(function(mm){ hmap[mm.id]=mm; });
   });
-  var h='<div class="note" style="margin-bottom:14px">'+
+  /* 顶部：全局健康摘要（统计卡），数字是运行态，一直显示 */
+  var h=statsHtml();
+  // 临时置顶提醒条，放在各组卡片之前，显眼
+  h+=pinsHtml();
+  // 操作说明条：写清楚怎么拖、停用/置顶是什么意思
+  h+='<div class="note" style="margin-bottom:14px">'+
     '<span style="display:block">按顺序从上往下试：第一个能用就直接返回，坏了才看下一个，所以把最稳的放最上面。<br>'+
     '调顺序就按住每行最左边的 <b>⋮⋮</b> 上下拖——被拖的行跟着手走，其他行自动让位，拖到屏幕边上页面还会自己滚（拖完要点保存才写进配置）。<br>'+
     '「<b>停用</b>」把成员摘出去但不删配置（点保存后生效）；「<b>置顶</b>」让接下来一段时间先试它（<b>点了就生效，不用保存</b>，到期自动恢复）。<br>'+
     '两者都只影响<b>之后发起的请求</b>：正在出字的流不会被掐断，别的会话也不会被牵连。<br>'+
     '客户端里的模型名就填<b>组名本身</b>，不用加 <code>combo:</code> 前缀（老写法还认，只是页面上不再显示）。</span></div>';
   if(!names.length){
-    h+='<div class="card"><div class="empty">还没有路由组<br><br><button class="btn primary" data-act="add-chain">新建一个</button></div></div>';
+    h+=emptyGuideHtml();
   }
   names.forEach(function(g){
     var off=offOf(g);
@@ -1315,7 +1321,8 @@ function viewChains(){
         '<span class="name" data-act="member-history" data-member="'+esc(m)+'" title="点开看这个模型的全部调用历史（不受面板保留条数限制，按时间倒序、可翻页）">'+esc(dn)+(bad?' <span class="tag bad">供应商不存在</span>':'')+'</span>'+
         '<span class="tag brand ptag" title="只影响新的请求，不动配置里的顺序"'+(pn?'':' style="display:none"')+'>'+esc(pinTxt)+'</span>'+
         (isOff?'<span class="tag plain" title="保存后不再参与这个组">已停用</span>'
-              :(hmap[m]?healthTag(hmap[m]):''))+
+              :(hmap[m]?healthTag(hmap[m])+(hmap[m].last&&hmap[m].last!=="正常"
+                  ?'<span class="why" title="'+esc(hmap[m].last)+'">'+esc(hmap[m].last)+'</span>':''):'') )+
         concurTag(dn)+
         spdHtml(dn)+
         '<span class="ops">'+
@@ -1358,7 +1365,11 @@ function viewChains(){
       '<div class="tres" data-tres="'+esc(g)+'" style="padding:0 18px">'+testBox(g)+'</div>'+
     '</div>';
   });
-  h+='<button class="btn" data-act="add-chain">＋ 新建路由组</button>';
+  // 空态那张引导卡里已经有「直接建路由组」，这里再放一个就重复了
+  if(names.length) h+='<button class="btn" data-act="add-chain">＋ 新建路由组</button>';
+  // 查账和接客户端的说明都收在页面末尾：最近调用默认折叠，展开才占地方
+  if(names.length) h+=logCardHtml();
+  h+=connectHtml();
   return h;
 }
 
@@ -1460,6 +1471,7 @@ function viewAliases(){
    放内存（和翻页、展开行同一套口径），刷新页面回到默认收起；
    存 localStorage 的话，以后想回到"默认收起"得去清缓存，不值当。 */
 function advOpenAttr(){ return S.advOpen?" open":""; }
+function logOpenAttr(){ return S.logOpenCard?" open":""; }
 function viewSettings(){
   var c=S.cfg;
   function row(title, hint, key, unit){
@@ -2017,8 +2029,8 @@ async function askSpeed(payload, btn, g, busyText){
     }else{
       toast(d.error||"一个都没测通","bad");
     }
-    // 概览和路由组页都有健康徽标，测试/测速会改健康状态，两页都要重绘
-    loadState().then(function(){ if(S.tab==="overview"||S.tab==="chains") render(); });
+    // 测试/测速会改健康状态，路由组页有健康徽标，重绘一次让它跟上
+    loadState().then(function(){ if(S.tab==="chains") render(); });
   }catch(e){
     toast("测速请求没发出去："+(e.message||e),"bad");
   }finally{
@@ -2043,8 +2055,8 @@ async function testOne(g, m, btn){
               :(dn+" 不通"+(d.results&&d.results[0]&&d.results[0].cooling?"，冷却维持原样":"")),
       d.ok?"ok":"bad",
       null, null, d.ok?"":String((d.results&&d.results[0]&&d.results[0].reason)||""));
-    // 概览和路由组页都有健康徽标，测试会改健康状态，两页都要重绘
-    loadState().then(function(){ if(S.tab==="overview"||S.tab==="chains") render(); });
+    // 测试会改健康状态，路由组页有健康徽标，重绘一次让它跟上
+    loadState().then(function(){ if(S.tab==="chains") render(); });
   }catch(e){
     S.lastTest[g]={ok:false,results:[],error:String(e.message||e)};
     if(box) box.innerHTML=testBox(g);
@@ -2104,8 +2116,8 @@ async function testGroup(g, btn){
     toast(d.ok?("通了："+dispName(d.member)+"（冷却已解除）"):
             (failRows.length===1?"不通："+dispName(failRows[0].member):"一个都没通"), d.ok?"ok":"bad",
       null, null, d.ok?"":failRows.map(function(x){ return dispName(x.member)+"："+x.reason; }).join("\n")||String(d.error||""));
-    // 概览和路由组页都有健康徽标，测试会改健康状态，两页都要重绘
-    loadState().then(function(){ if(S.tab==="overview"||S.tab==="chains") render(); });
+    // 测试会改健康状态，路由组页有健康徽标，重绘一次让它跟上
+    loadState().then(function(){ if(S.tab==="chains") render(); });
   }catch(e){
     S.lastTest[g]={ok:false,error:String(e.message||e)};
     if(box) box.innerHTML=testBox(g);
@@ -3282,6 +3294,7 @@ document.addEventListener("click", async function(ev){
 //   ① 点 summary 时先自己把预期状态记下（click 会冒泡，稳）；
 //   ② toggle 监听兜底（toggle 不冒泡，必须挂捕获阶段）。
 // 重绘时 advOpenAttr() 把 open 属性写回新的 DOM，于是它不会自己折叠。
+// 「最近调用」折叠卡（logbox）同理：不托管的话 5 秒轮询一重建就自己收回去。
 document.addEventListener("click", function(ev){
   var s=ev.target && ev.target.closest ? ev.target.closest("summary") : null;
   if(!s || !s.parentNode || s.parentNode.id!=="advbox") return;
@@ -3291,6 +3304,7 @@ document.addEventListener("click", function(ev){
 document.addEventListener("toggle", function(ev){
   var d=ev.target;
   if(d && d.id==="advbox") S.advOpen=!!d.open;
+  if(d && d.id==="logbox") S.logOpenCard=!!d.open;
 }, true);
 
 document.addEventListener("keydown", function(ev){
@@ -3380,7 +3394,7 @@ Promise.all([loadState(), loadCfg()]).then(function(){
       }
       else x.removeAttribute("data-coolleft");
     });
-    if(!document.querySelector("[data-coolleft]") && (S.tab==="overview"||S.tab==="chains") && !busyNow())
+    if(!document.querySelector("[data-coolleft]") && S.tab==="chains" && !busyNow())
       loadState().then(render);
   }, 1000);
   // 后台标签页的定时器被浏览器钳到分钟级：切回来时倒计时虚高、状态发旧。

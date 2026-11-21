@@ -108,9 +108,9 @@ console.log("---- 表结构与列数对得上 ----");
 check("表头把输入/输出/缓存/合计排在耗时之后",
       /<th class="num">耗时<\/th>'\+[\s\S]{0,400}?>输入<\/th>[\s\S]{0,200}?>输出<\/th>[\s\S]{0,300}?>缓存<\/th>[\s\S]{0,200}?>合计<\/th>/.test(body));
 // 每行四个 token 格子（输入/输出/缓存/合计），少一个就说明漏渲染了。
-// 只数「最近调用」表（viewOverview）：成员历史弹层那张表也用同样的四格，
+// 只数「最近调用」表（logCardHtml）：成员历史弹层那张表也用同样的四格，
 // 全文件数会把两张表算成 8。
-const ov = pick("viewOverview");
+const ov = pick("logCardHtml");
 check("最近调用表每行 4 个 token 格子",
       (ov.match(/tokCell\(tk&&tk\./g) || []).length === 4,
       (ov.match(/tokCell\(tk&&tk\./g) || []).length);

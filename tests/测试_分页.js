@@ -13,7 +13,9 @@ const body = js.slice(js.indexOf('<script>\n"use strict";\n'), js.lastIndexOf("<
 const picked = [];
 for (const name of ["function esc(", "function logsAll", "function logPageState",
                     "function logWhen", "function pagerHtml", "function logKey",
-                    "function attemptsRow", "function logMeta"]) {
+                    "function attemptsRow", "function logMeta",
+                    // attemptsRow 用 dispName 把成员 pid 串翻成显示名，它又依赖 pidNames
+                    "function pidNames", "function dispName"]) {
   const i = body.indexOf(name);
   if (i < 0) throw new Error("page.py 里找不到 " + name);
   const j = body.indexOf("\n}\n", i) + 3;
