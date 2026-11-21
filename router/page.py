@@ -1538,7 +1538,7 @@ function viewSettings(){
       '<span class="dim2" style="font-size:11.5px">低频、偏技术，不确定就别动</span></div>'+
     '<div class="card-b"><details id="advbox"'+advOpenAttr()+'><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">展开看（12 项）</summary>'+
       '<div style="margin-top:14px">'+
-        row("单次读取超时","一个成员最长读多久。慢模型排前面时可以给大点","request_timeout","秒")+
+        row("单次读取超时","一个成员整轮最多读多久。出字流畅（帧间隔没超静默限制、且不超过 10 秒）会自动续期，总时长最多 4 倍封顶；整组有时限时以组为先。慢模型排前面时可以给大点","request_timeout","秒")+
         row("整组总时限","一组试下来最多花多久，超了就不试了。填 0 = <b>不限</b>（慢模型排在后面时不会被前面的人吃光时间），兜底交给下面的「保险丝」","chain_timeout","秒")+
         row("非流式首字超时","一次性回答（stream=false）多久没回音就换人","plain_first_timeout","秒")+
         '<div class="swrow"><div class="txt"><b>分离内嵌思考标签</b><span>有的上游把思考直接混在正文里，打开后剥出来放进标准的思考字段，正文保持干净（改完要保存）</span></div>'+

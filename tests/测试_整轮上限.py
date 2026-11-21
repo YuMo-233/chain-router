@@ -1,13 +1,14 @@
-"""冒烟：流式「细水长流」必须被整轮上限掐断。
+"""冒烟：流式整轮上限的「续期」与「保底」。
 
-现场：某个上游每隔 40 秒才挤一帧。因为帧间隔低于静默超时（45 秒），
-它永远不算「超时」，于是请求可以无限读下去——线程、并发名额、上游连接
-一直占着，客户端看到的是「请求永不结束」。request_timeout（页面上叫
-「一个成员最长读多久」）本来就是整轮总时长上限，必须真的生效。
+两个现场：
+1. 出字流畅的长输出模型（每 1 秒挤一帧、一直在干活）不该被总时长腰斩——
+   出字流畅自动续期，总时长最多 4 倍封顶（longrun 用例：10 帧跑完不被掐）。
+2. 细水长流的上游就算帧间隔没超静默超时，也逃不过绝对封顶——续期不是
+   无限续，6 秒总时长 × 4 = 24 秒封顶处照样收手（dribble 用例）。
 
-这套配置刻意：silent=2（小）、request_timeout=6（整轮的硬上限）、
-chain_timeout=0 且保险丝也设得很长（60），确保掐断请求的只能是整轮上限，
-不是静默、也不是保险丝，避免测错东西。
+这套配置刻意：silent=2（小，flow_gate = min(2,10) = 2）、request_timeout=6
+（整轮窗口）、chain_timeout=0 且保险丝也设得很长（60），确保掐断请求的
+只能是封顶，不是静默、也不是保险丝，避免测错东西。
 
 跑法：python 测试_整轮上限.py
 """
@@ -57,6 +58,26 @@ class Up(BaseHTTPRequestHandler):
         except Exception:
             model = ""
         Up.hits[model] = Up.hits.get(model, 0) + 1
+        if model == "longrun":
+            # 出字流畅的慢活：每 1 秒挤一帧，共 10 帧后正常收尾（约 11 秒）。
+            # 旧行为会在 6 秒被总时长腰斩；续期生效后必须完整跑完。
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                for i in range(10):
+                    frame = {"id": "chatcmpl-x", "object": "chat.completion.chunk",
+                             "choices": [{"index": 0, "delta": {"content": "长"},
+                                          "finish_reason": None}]}
+                    self.wfile.write(b"data: " + json.dumps(frame, ensure_ascii=False).encode()
+                                     + b"\n\n")
+                    self.wfile.flush()
+                    time.sleep(1)
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except Exception:
+                pass
+            return
         if model != "dribble":
             # 正常成员：很快吐两帧正文 + finish + [DONE]（请求都是流式）
             self.send_response(200)
@@ -75,7 +96,8 @@ class Up(BaseHTTPRequestHandler):
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
             return
-        # 细水长流：每隔 1 秒挤一帧，帧间隔 < silent，永远不触发静默超时
+        # 细水长流：每隔 1 秒挤一帧，帧间隔 < flow_gate（min(2,10)=2），续期一直
+        # 生效 → 在 6×4=24 秒的绝对封顶处被掐，而不是 6 秒
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -125,7 +147,8 @@ cfg = {
     "chain_timeout": 0, "chain_fuse": 60,
     "retry_rounds": 0, "demote_seconds": 60, "session_affinity": False,
     "providers": {"fake": {"base": "http://127.0.0.1:%d/v1" % UP_PORT, "key": "k"}},
-    "chains": {"drib": ["fake/dribble"], "fastg": ["fake/fast"]},
+    "chains": {"drib": ["fake/dribble"], "fastg": ["fake/fast"],
+               "longg": ["fake/longrun"]},
     "default_chain": "drib",
 }
 with open(os.path.join(tmp, "config.json"), "w", encoding="utf-8") as f:
@@ -182,11 +205,17 @@ proc = start_router()
 try:
     check("路由起来了", wait_port(RT_PORT))
 
-    print("---- 细水长流：整轮上限到点必须收手 ----")
+    print("---- 出字流畅：续期生效，11 秒的慢活完整跑完 ----")
+    code3, raw3, secs3 = ask_stream("longg")
+    check("长活不被 6 秒窗口腰斩（续期生效）", 9 <= secs3 < 20, round(secs3, 1))
+    check("完整收尾，没有截断说明",
+          "整轮" not in raw3 and "不完整" not in raw3, raw3[-160:])
+    check("发了 [DONE] 收尾", raw3.rstrip().endswith("[DONE]"), raw3[-40:])
+
+    print("---- 细水长流：续期到 4 倍封顶必须收手 ----")
     code, raw, secs = ask_stream("drib")
-    # 出过字 → 走流式收尾，带截断/整轮说明 + [DONE]；不会无限读下去
-    check("请求在整轮上限附近结束（不会一直读下去）", secs < 15, round(secs, 1))
-    check("确实读过一段（不是首字前就掐）", secs >= 4, round(secs, 1))
+    # 帧间隔 1s ≤ flow_gate → 续期一直生效，在 6×4=24 秒封顶处收手
+    check("请求在封顶附近结束（不会一直读下去）", 18 <= secs < 32, round(secs, 1))
     check("收尾有明确说明（整轮超时/内容可能不完整）",
           "整轮" in raw or "不完整" in raw, raw[-160:])
     check("发了 [DONE] 收尾", raw.rstrip().endswith("[DONE]"), raw[-40:])

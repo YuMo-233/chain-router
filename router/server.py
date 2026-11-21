@@ -2134,6 +2134,16 @@ class Handler(BaseHTTPRequestHandler):
         # 细水长流——那种上游能永远读下去，线程/并发名额/上游连接一直占着，客户端
         # 看到请求永不结束。request_timeout（页面上叫「一个成员最长读多久」）就是
         # 这个整轮总时长上限，必须真的用上。整组有时限时，取二者更早的。
+        # 续期三件套：出字流畅的成员不该被总时长腰斩，但也不能放开到无限——
+        #   · flow_gate：「流畅」的判定线，帧间隔 ≤ 它才算流畅。取 min(silent, 10)
+        #     是防 silent 被配得很大时，细水长流（比如 40 秒挤一帧）钻进续期通道；
+        #   · abs_end：绝对封顶，总时长最多 4 倍（默认 360×4 = 24 分钟），流畅
+        #     到顶也走不到第 25 分钟——防线从「时间一刀切」换成「总预算」；
+        #   · hard_deadline：整组有时限时（chain_timeout>0）仍然组优先，续期
+        #     永远越不过它。
+        abs_end = t0 + total * 4
+        flow_gate = min(float(silent), 10.0)
+        last_line = t0
         hard_end = t0 + total
         if self.hard_deadline:
             hard_end = min(hard_end, self.hard_deadline)
@@ -2148,10 +2158,13 @@ class Handler(BaseHTTPRequestHandler):
                 if remain <= 0:
                     if not started:
                         return False, "整轮 %ds 没出字" % int(total), "transient"
-                    log("流式整轮超过 %ds，按断流收尾" % int(total))
+                    # 消息报真实耗时而不是 total：出字流畅的成员会续期，到点
+                    # 掐断时实际已经跑了 4 倍总时长，报 total 会让人看不懂
+                    ran = int(time.time() - t0)
+                    log("流式整轮超过 %ds，按断流收尾" % ran)
                     self.stream_error = {
                         "message": "这个成员整轮超过 %ds，已按断流收尾（内容可能不完整）"
-                                   % int(total),
+                                   % ran,
                         "type": "server_error", "code": "member_timeout"}
                     self.stream_error_kind = "transient"
                     break
@@ -2172,6 +2185,18 @@ class Handler(BaseHTTPRequestHandler):
                     if dsml_wake_now():
                         continue
                     break
+                # 出字流畅 → 续期：每收到一帧把整轮窗口重置为 now+total，
+                # 被 abs_end（4 倍封顶）和整组 hard_deadline 双重夹住，不可能
+                # 无限占用并发槽。未出字不续期——「整轮 N 秒没出字就换人」的
+                # 原防线原样保留；帧间隔超过 flow_gate 也不续——细水长流的上游
+                # 还是会被原来的总时长掐断。
+                now = time.time()
+                if started and (now - last_line) <= flow_gate:
+                    hard_end = now + total
+                    if self.hard_deadline:
+                        hard_end = min(hard_end, self.hard_deadline)
+                    hard_end = min(hard_end, abs_end)
+                last_line = now
                 if not line.startswith(b"data:"):
                     continue
                 chunk = line[5:].strip()
