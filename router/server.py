@@ -520,6 +520,18 @@ class Handler(BaseHTTPRequestHandler):
             elif oldest > since + 1 and oldest > 0:
                 out["truncated"] = True
             return self.send_json(200, out)
+        if path == "/_vendor/sortable.min.js":
+            # 拖动排序库（SortableJS 1.15.6，MIT）。内置在仓库里而不是走 CDN：
+            # 断网也得能拖。页面自己 same_origin 校验过了才到这，但库文件本身
+            # 没有敏感内容，只再挡一道别的网页套壳引用。
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            vpath = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor", "sortable.min.js")
+            with open(vpath, "rb") as f:
+                raw = f.read()
+            # 内容随版本变化，缓存一周足够；换文件时改文件名或清缓存即可
+            return self.send_bytes(200, "application/javascript; charset=utf-8", raw,
+                                   headers={"Cache-Control": "public, max-age=604800"})
         if path == "/favicon.ico":
             return self.send_bytes(204, "image/x-icon", b"")
         if path == "/healthz":

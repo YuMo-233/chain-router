@@ -200,16 +200,28 @@ select.inp{appearance:none;background-image:url("data:image/svg+xml;utf8,<svg xm
 .mem .ops{display:flex;gap:1px;opacity:.8;transition:.12s;flex-wrap:wrap;justify-content:flex-end}
 .mem .ops .op.danger-gap{margin-left:7px}
 .mem:hover .ops{opacity:1}
-/* 拖动排序：只有小把手能起拖。整行都能拖的话，手机上上下滑页面会误触成拖动 */
+/* 拖动排序：只有小把手能起拖。整行都能拖的话，手机上上下滑页面会误触成拖动。
+   SortableJS（/_vendor/sortable.min.js）负责跟手幽灵行、避让动画、自动滚动、
+   触屏指针捕获。这里只定义视觉：抓住的那行浮起来、其余行平滑滑开、原位置留虚线占位框。 */
 .mem .grip{width:18px;height:22px;flex:none;display:flex;align-items:center;justify-content:center;
-  color:#c3c8d0;cursor:grab;font-size:13px;letter-spacing:-2px;user-select:none;
+  color:#9aa1ab;cursor:grab;font-size:13px;letter-spacing:-2px;user-select:none;
   touch-action:none;border-radius:5px}
 .mem .grip:hover{background:#eef1f5;color:#6b7280}
 .mem .grip:active{cursor:grabbing}
-.mem.dragging{opacity:.55;background:#fff;box-shadow:0 6px 20px rgba(0,0,0,.12);border-radius:10px;z-index:5}
-.mem.dropbefore{box-shadow:inset 0 3px 0 -1px var(--brand)}
-.mem.dropafter{box-shadow:inset 0 -3px 0 -1px var(--brand)}
-@media (hover:none){ .mem .grip{color:#9aa1ab} }
+/* 触屏：把手放大到约 36px 命中区（18px 太窄，手指对不准容易误触旁边按钮） */
+@media (hover:none){
+  .mem .grip{width:36px;height:34px;font-size:16px}
+  .mem{padding-left:10px}
+}
+/* 被拖住的那行（跟手的那份）：浮起来、半透明、带阴影。SortableJS 用 dragClass
+   标它（触屏 fallback 模式用 fallbackClass）。 */
+.mem.drag-sort-ghost{opacity:.55;background:#fff;box-shadow:0 8px 24px rgba(0,0,0,.14);
+  border-radius:10px;z-index:5}
+/* 原位置留下的占位框：一眼看出松手后它会插到哪，不再靠 3px 细线猜 */
+.sortable-ghost{opacity:1;background:#fafbfc;border:1.5px dashed var(--brand-line);border-radius:10px}
+.sortable-ghost>*{opacity:.25}   /* 占位框里原来那行的内容压暗，只留个轮廓 */
+/* 拖拽进行中：所有成员行禁掉自己的 hover 变色，免得滑过时闪来闪去 */
+body.drag-sorting .mem:hover{background:inherit}
 /* 逐个测试的结果列表 */
 .tlist{margin:8px 0 10px;border:1px solid var(--line);border-radius:9px;overflow:hidden}
 .trow{display:flex;align-items:center;gap:8px;padding:7px 12px;font-size:12.5px;
@@ -449,6 +461,8 @@ td.nowrap{white-space:nowrap}
   <button class="btn ghost" data-act="discard">放弃</button>
   <button class="btn primary" data-act="save">保存并生效</button>
 </div>
+
+<script src="/_vendor/sortable.min.js"></script>
 
 <div class="mask" id="mask"></div>
 <div id="toasts" aria-live="polite"></div>
@@ -781,6 +795,7 @@ function render(){
   $("#view").innerHTML=html;
   putTempInputs(keepTemp);
   syncTestButtons();
+  initSortable();
   window.scrollTo(0,y);
 }
 
@@ -1218,7 +1233,7 @@ function viewChains(){
   });
   var h='<div class="note" style="margin-bottom:14px">'+
     '<span style="display:block">按顺序从上往下试：第一个能用就直接返回，坏了才看下一个，所以把最稳的放最上面。<br>'+
-    '调顺序可以按住每行最左边的 <b>⋮⋮</b> 上下拖，比点「上移」快（拖完要点保存才写进配置）。<br>'+
+    '调顺序就按住每行最左边的 <b>⋮⋮</b> 上下拖——被拖的行跟着手走，其他行自动让位，拖到屏幕边上页面还会自己滚（拖完要点保存才写进配置）。<br>'+
     '「<b>停用</b>」把成员摘出去但不删配置（点保存后生效）；「<b>置顶</b>」让接下来一段时间先试它（<b>点了就生效，不用保存</b>，到期自动恢复）。<br>'+
     '两者都只影响<b>之后发起的请求</b>：正在出字的流不会被掐断，别的会话也不会被牵连。<br>'+
     '客户端里的模型名就填<b>组名本身</b>，不用加 <code>combo:</code> 前缀（老写法还认，只是页面上不再显示）。</span></div>';
@@ -1236,7 +1251,7 @@ function viewChains(){
       var pn=(!isOff && pins[g]&&pins[g].member===m)?pins[g]:null;
       var pinTxt=pn?("置顶 · 剩 "+dur(pn.left)+(pn.active===false?"（未生效）":"")):"";
       return '<div class="mem'+(isOff?" off":"")+'" data-pinrow="1" data-group="'+esc(g)+'" data-member="'+esc(m)+'" data-i="'+i+'">'+
-        '<span class="grip" data-act="grip" title="按住这里上下拖，松手换位置（要保存才生效）" aria-label="拖动排序 '+esc(m)+'">⋮⋮</span>'+
+        '<span class="grip" data-act="grip" title="按住这里上下拖，别的行会自动让位，松手落位（要保存才生效）" aria-label="拖动排序 '+esc(m)+'">⋮⋮</span>'+
         '<span class="idx">'+(i+1)+'</span>'+
         '<span class="name" data-act="member-history" data-member="'+esc(m)+'" title="点开看这个模型的全部调用历史（不受面板保留条数限制，按时间倒序、可翻页）">'+esc(m)+(bad?' <span class="tag bad">供应商不存在</span>':'')+'</span>'+
         '<span class="tag brand ptag" title="只影响新的请求，不动配置里的顺序"'+(pn?'':' style="display:none"')+'>'+esc(pinTxt)+'</span>'+
@@ -1250,8 +1265,6 @@ function viewChains(){
             ' token 的小请求，量「输出 token ÷ 整轮耗时」。等首字的时间也算在里面，所以这是你实际感受到的快慢"')+' data-act="speed" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测速 '+esc(m)+'">测速</button>'+
           '<button class="btn op pbtn'+(pn?" pinon":"")+'" '+(isOff?'disabled title="这个成员已停用，置顶也不会被试到。先点「启用」再置顶"':('title="'+(pn?"取消置顶：恢复配置里原来的顺序":"临时置顶：接下来的一段时间，新请求都会先试它，到点自动恢复。只影响请求顺序，不改配置")+'"'))+' data-act="pin" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(pn?"取消置顶 ":"临时置顶 ")+esc(m)+'">'+(pn?"取消置顶":"置顶")+'</button>'+
           '<button class="btn op" title="'+(isOff?"重新启用：保存后它会重新参与这个组":"停用：留在组里但不参与请求，保存后生效。想删干净请点右边的「删除」")+'" data-act="toggle-off" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(isOff?"启用 ":"停用 ")+esc(m)+'">'+(isOff?"启用":"停用")+'</button>'+
-          '<button class="btn op" title="上移：排得更靠前，请求失败时会更先试到它" data-act="move" data-group="'+esc(g)+'" data-i="'+i+'" data-d="-1" aria-label="上移 '+esc(m)+'"'+(i===0?" disabled":"")+'>上移</button>'+
-          '<button class="btn op" title="下移：往后挪，前面的成员都挂了才会轮到它" data-act="move" data-group="'+esc(g)+'" data-i="'+i+'" data-d="1" aria-label="下移 '+esc(m)+'"'+(i===c.chains[g].length-1?" disabled":"")+'>下移</button>'+
           '<button class="btn op danger-gap" title="从这个组里删除 '+esc(m)+'（不会动供应商本身，别的组还在用它就没影响）" data-act="del-member" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="从组里删除 '+esc(m)+'">删除</button>'+
         '</span></div>';
     }).join("");
@@ -2317,63 +2330,77 @@ async function save(force){
 }
 
 /* ---------------- 事件 ---------------- */
-/* 拖动排序：按住小把手上下拖。
-   用 pointer 事件而不是 HTML5 drag 的原因：drag 在触屏上基本不工作，
-   而手机是最需要"懒得点八次上移"的场景。setPointerCapture 之后即使
-   手指滑出那一行，事件也还送到这个把手上，不会中途丢失。 */
-(function(){
-  var DRAG=null;
-  function rowsOf(g){ return [].slice.call(document.querySelectorAll('.mem[data-pinrow][data-group="'+CSS.escape(g)+'"]')); }
-  function clearMarks(){
-    [].forEach.call(document.querySelectorAll(".mem.dragging,.mem.dropbefore,.mem.dropafter"), function(el){
-      el.classList.remove("dragging","dropbefore","dropafter");
+/* 拖动排序交给 SortableJS（/_vendor/sortable.min.js，1.15.6 MIT）。
+   手写版最大的毛病：被拖的行不跟手、落点靠一条 3px 细线猜、松手后整页重绘
+   行瞬间跳位、5 秒轮询还会把拖到一半的 DOM 拆掉。库版全解决了：跟手幽灵行、
+   虚线占位、其余行 animation 平滑让位、视口边缘自动滚、触屏指针自动捕获。
+   这里只做三件事：给每个组的行容器建实例、拖完把顺序写回 S.cfg、
+   拖拽期间让轮询别重绘（见 busyNow 里的 dragHold()）。 */
+function dragHold(){
+  return !!document.querySelector(".sortable-chosen,.sortable-ghost,.drag-sort-ghost") ||
+         document.body.classList.contains("drag-sorting");
+}
+/* 拖完只刷新序号文字和 data-i（其他行的 HANDLER 都按 data-group/data-i 定位，
+   data-i 不更新的话「停用/置顶」会点到邻居身上）。不重绘整页，避让动画才留得住。 */
+function syncMemIndex(box){
+  [].forEach.call(box.querySelectorAll(".mem"), function(row,i2){
+    row.dataset.i=i2;
+    var idx=row.querySelector(".idx");
+    if(idx) idx.textContent=i2+1;
+  });
+}
+function initSortable(){
+  if(!window.Sortable) return;
+  [].forEach.call(document.querySelectorAll("[data-grpcard] .card-b"), function(box){
+    if(box.dataset.sortable==="1") return;
+    box.dataset.sortable="1";
+    var g=box.closest("[data-grpcard]").dataset.grpcard;
+    new Sortable(box, {
+      handle: ".grip",
+      draggable: ".mem",
+      animation: 150,
+      ghostClass: "sortable-ghost",       // 原位置留下的虚线占位框
+      chosenClass: "sortable-chosen",
+      dragClass: "drag-sort-ghost",       // 跟手的那行
+      fallbackClass: "drag-sort-ghost",   // 触屏 fallback 模式下的跟手行
+      scrollSensitivity: 90,
+      scrollSpeed: 14,
+      onStart: function(){
+        document.body.classList.add("drag-sorting");
+      },
+      onEnd: function(evt){
+        document.body.classList.remove("drag-sorting");
+        var from=evt.oldIndex, to=evt.newIndex;
+        if(from===to || from==null || to==null) return;
+        var arr=S.cfg && S.cfg.chains && S.cfg.chains[g];
+        if(!arr || from>=arr.length) return;
+        // Sortable 已经把 DOM 挪好了，只照它的新顺序把数据同步一遍
+        var moved=arr.splice(from,1)[0];
+        arr.splice(to,0,moved);
+        syncMemIndex(box);
+        touch();
+        toast("顺序已调整，点「保存并生效」写入配置","ok",{
+          label:"撤销", fn:function(){
+            var arr2=S.cfg.chains[g];
+            if(!arr2 || arr2[to]!==moved) return;
+            arr2.splice(to,1);
+            arr2.splice(from,0,moved);
+            // DOM 也跟着挪回去，然后只刷序号——不整页重绘，免得行闪一下
+            var rows2=box.querySelectorAll(".mem");
+            var a=rows2[to], ref=rows2[from];
+            if(a && ref){
+              if(from<to) box.insertBefore(a, ref);
+              else box.insertBefore(a, ref.nextSibling);
+            }
+            syncMemIndex(box);
+            toast("已放回原位");
+          }
+        });
+      }
     });
-  }
-  document.addEventListener("pointerdown", function(ev){
-    var grip=ev.target.closest && ev.target.closest(".mem .grip");
-    if(!grip || ev.button>0) return;
-    var row=grip.closest(".mem");
-    var g=row.dataset.group, i=+row.dataset.i;
-    if(!g || isNaN(i)) return;
-    ev.preventDefault();
-    DRAG={g:g, from:i, to:i, el:row, rows:rowsOf(g), y0:ev.clientY, moved:false};
-    try{ grip.setPointerCapture(ev.pointerId); }catch(e){}
-    row.classList.add("dragging");
   });
-  document.addEventListener("pointermove", function(ev){
-    if(!DRAG) return;
-    if(!DRAG.moved && Math.abs(ev.clientY-DRAG.y0)<4) return;   // 手抖不算拖
-    DRAG.moved=true;
-    ev.preventDefault();
-    var others=DRAG.rows.filter(function(r){ return r!==DRAG.el; });
-    var to=0;
-    others.forEach(function(r){
-      var b=r.getBoundingClientRect();
-      if(ev.clientY > b.top+b.height/2) to++;
-    });
-    DRAG.to=Math.max(0, Math.min(to, DRAG.rows.length-1));
-    others.forEach(function(r){ r.classList.remove("dropbefore","dropafter"); });
-    var anchor=others[DRAG.to];
-    if(anchor){
-      anchor.classList.add("dropbefore");
-    }else if(others.length){
-      others[others.length-1].classList.add("dropafter");
-    }
-  });
-  document.addEventListener("pointerup", function(ev){
-    if(!DRAG) return;
-    var d=DRAG; DRAG=null;
-    clearMarks();
-    if(!d.moved || d.to===d.from) return;
-    var arr=S.cfg && S.cfg.chains && S.cfg.chains[d.g];
-    if(!arr) return;
-    var moved=arr.splice(d.from,1)[0];
-    arr.splice(d.to,0,moved);
-    touch(); render();
-    toast("顺序已调整，点「保存并生效」写入配置","ok");
-  });
-  document.addEventListener("pointercancel", function(){ DRAG=null; clearMarks(); });
-})();
+}
+
 
 document.addEventListener("mousedown", function(ev){
   // 输入框已经持焦点时再点它不会触发 focusin，得靠 mousedown 把列表拉出来
@@ -2938,12 +2965,6 @@ document.addEventListener("click", async function(ev){
       }});
     return;
   }
-  if(act==="move"){
-    var g4=b.dataset.group, i4=+b.dataset.i, d=+b.dataset.d, arr=c.chains[g4];
-    var j=i4+d; if(j<0||j>=arr.length) return;
-    var t=arr[i4]; arr[i4]=arr[j]; arr[j]=t;
-    touch(); render(); return;
-  }
   if(act==="toggle-off"){
     var g6=b.dataset.group, i6=+b.dataset.i;
     var mem6=c.chains[g6]&&c.chains[g6][i6]; if(!mem6) return;
@@ -3166,6 +3187,9 @@ function tick(){
       else ut.style.color="";
     }
     if(busy){
+      // 正在拖某一行的手：连状态都别刷，只改文字不动 DOM——
+      // 整页一旦重建，Sortable 手里那行的引用就失效，落点会算错、行会闪
+      if(dragHold()){ $("#livedot").style.background="#22c55e"; return; }
       if(S.tab==="chains") refreshPins();   // 只刷置顶那几块，输入框不动
       return;
     }
