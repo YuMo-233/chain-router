@@ -190,10 +190,11 @@ try:
     check("记录里能看到「并发已满」的跳过明细", busy_skip,
           [(r.get("attempts") or []) for r in logs][:2])
 
+    # pid 解耦后成员行 id 是 pid 串，display 才是显示名
     hmap = {}
     for g in st.get("groups") or []:
         for m in g.get("members") or []:
-            hmap[m["id"]] = m
+            hmap[m["display"] or m["id"]] = m
     a = hmap.get("pa/m1") or {}
     check("撞车后成员 A 没进冷却", int(a.get("left") or 0) == 0, a)
     check("撞车后成员 A 没记失败", int(a.get("fails") or 0) == 0, a)

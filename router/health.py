@@ -291,9 +291,19 @@ def busy_error(kind, reason, inflight):
 
 
 def concur_cap_manual(member, cfg=None):
-    """人写死在 config.json 里的并发上限；没写返回 0。"""
+    """人写死在 config.json 里的并发上限；没写返回 0。
+
+    手填表跟其他 per-member 表一样由 normalize 翻成 pid 键；调用方传进来的
+    串可能是 pid（内部）也可能是显示名（历史链接），两个方向都认。"""
     cfg = cfg if cfg is not None else CONFIG
-    ov = (cfg.get("concurrency_by_member") or {}).get(member)
+    from .core import display_member as _disp
+    t = (cfg.get("concurrency_by_member") or {})
+    ov = t.get(member)
+    if ov is None:
+        for k, v in t.items():
+            if _disp(k) == member:
+                ov = v
+                break
     if isinstance(ov, (int, float)) and not isinstance(ov, bool):
         try:
             n = int(ov)
@@ -311,6 +321,11 @@ def concur_cap(member, cfg=None):
         return n
     with CONCUR_LOCK:
         learned = CONCUR.get(member)
+        if not isinstance(learned, dict):
+            # 自学值内部按 pid 记；收到显示名时翻回 pid 再查一遍
+            from .config import to_pid_member
+            from .core import pid_map
+            learned = CONCUR.get(to_pid_member(member, pid_map()))
     if isinstance(learned, dict):
         c = learned.get("cap")
         if isinstance(c, int) and c >= 1:
@@ -341,8 +356,11 @@ def save_concur():
                 pass
 
 
-def load_concur():
-    """启动读回自学值。坏文件当没有——自学的值本来就可以重新学。"""
+def load_concur(mapping=None):
+    """启动读回自学值。坏文件当没有——自学的值本来就可以重新学。
+
+    mapping 给定时（升级到 pid 那一轮：名字/模型 → pid/模型）按它把旧键翻成
+    新键，免得刚升级就把学到的并发上限全丢。"""
     try:
         with open(CONCUR_PATH, "r", encoding="utf-8") as f:
             d = json.load(f)
@@ -359,6 +377,11 @@ def load_concur():
             for k, v in d.items():
                 if not isinstance(k, str) or "/" not in k or not isinstance(v, dict):
                     continue
+                if mapping:
+                    nm = mapping.get(k)
+                    if not nm:
+                        continue
+                    k = nm
                 cap = v.get("cap")
                 if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
                     continue
@@ -375,7 +398,16 @@ def concur_snapshot(cfg=None):
         for m in live:
             st = HEALTH.state.get(m)
             inf = st.get("inflight", 0) if st else 0
-            ov = (cfg.get("concurrency_by_member") or {}).get(m)
+            # 手填表可能仍以显示名为键（手改 config 没经过 normalize 的场景），
+            # pid 键查不到再按显示名兜一遍，跟 concur_cap_manual 同口径
+            cc_tbl = cfg.get("concurrency_by_member") or {}
+            ov = cc_tbl.get(m)
+            if ov is None:
+                from .core import display_member as _d2
+                for k, v in cc_tbl.items():
+                    if _d2(k) == m:
+                        ov = v
+                        break
             manual = isinstance(ov, (int, float)) and not isinstance(ov, bool) and int(ov) >= 1
             with CONCUR_LOCK:
                 learned = CONCUR.get(m) if isinstance(CONCUR.get(m), dict) else None
@@ -388,7 +420,9 @@ def concur_snapshot(cfg=None):
                           "ok": learned.get("ok") or 0}
             else:
                 out[m] = {"cap": 0, "src": "none", "inflight": inf}
-    return out
+    # 出口翻译：键翻成显示名（并发自学值内部仍按 pid 记）
+    from .core import display_member as _disp
+    return {_disp(k): v for k, v in out.items()}
 
 
 def forget_concur(member=None):

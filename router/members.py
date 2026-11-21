@@ -129,6 +129,11 @@ def record_snapshot(row):
     if not snap_qualifies(row):
         return
     m = row["member"]
+    # calls.jsonl 的行 member 是显示名（落盘口径）；快照键必须跟 live 名单一致
+    # （pid 串），不然 load_members 的"只留 live"过滤会把整份快照当幽灵清掉。
+    from .config import to_pid_member
+    from .core import pid_map
+    m = to_pid_member(m, pid_map()) or m
     with MEMBER_SNAP_LOCK:
         lst = MEMBER_SNAP.setdefault(m, [])
         lst.insert(0, dict(row))
@@ -201,31 +206,41 @@ def snapshot_rows(member):
         return [dict(r) for r in MEMBER_SNAP.get(member) or []]
 
 
-def migrate_member_snap_keys(old_cfg, new_cfg):
-    """供应商改名后，快照里的旧键对不上新名。按「模型名相同、前缀不同、恰好一对一」
-    把快照搬过去（和 migrate_member_keys / migrate_speed_keys 一个约定），
-    搬不了的才丢。"""
-    old_live = {m for ms in ((old_cfg or {}).get("chains") or {}).values() for m in ms}
+def migrate_member_snap_keys(old_cfg, new_cfg, mapping=None):
+    """把快照的旧键搬到新键。
+
+    mapping 给定时（升级迁移：名字/模型 → pid/模型）按它精确搬，搬完不留旧键；
+    没给时退回老规则：按「模型名相同、前缀不同、恰好一对一」猜。
+    """
     new_live = {m for ms in ((new_cfg or {}).get("chains") or {}).values() for m in ms}
     with MEMBER_SNAP_LOCK:
         stale = [m for m in list(MEMBER_SNAP.keys()) if m not in new_live]
         moved = []
-        for old in stale:
-            if "/" not in old:
-                MEMBER_SNAP.pop(old, None)
-                continue
-            model = old.split("/", 1)[1]
-            cands = [m for m in new_live
-                     if m.split("/", 1)[-1] == model and m not in MEMBER_SNAP]
-            if len(cands) == 1:
-                MEMBER_SNAP[cands[0]] = MEMBER_SNAP.pop(old)
-                moved.append("%s → %s" % (old, cands[0]))
-            else:
-                MEMBER_SNAP.pop(old, None)
+        if mapping:
+            for old in stale:
+                nm = mapping.get(old)
+                if nm and nm in new_live and nm not in MEMBER_SNAP:
+                    MEMBER_SNAP[nm] = MEMBER_SNAP.pop(old)
+                    moved.append("%s → %s" % (old, nm))
+                else:
+                    MEMBER_SNAP.pop(old, None)
+        else:
+            for old in stale:
+                if "/" not in old:
+                    MEMBER_SNAP.pop(old, None)
+                    continue
+                model = old.split("/", 1)[1]
+                cands = [m for m in new_live
+                         if m.split("/", 1)[-1] == model and m not in MEMBER_SNAP]
+                if len(cands) == 1:
+                    MEMBER_SNAP[cands[0]] = MEMBER_SNAP.pop(old)
+                    moved.append("%s → %s" % (old, cands[0]))
+                else:
+                    MEMBER_SNAP.pop(old, None)
     if moved:
         # core 导入本模块时 log 还没定义，只能到调用时再取
         from .core import log
-        log("成员快照跟着改名搬了：%s" % "；".join(moved))
+        log("成员快照跟着搬家了：%s" % "；".join(moved))
         _save_members()
 
 
@@ -234,13 +249,22 @@ def member_history(member, global_rows, page=1, size=50):
     （老行回落指纹）去重，时间倒序分页。
 
     返回 {rows, total, page, size}，rows 是当前页（新的在前）。
-    去重时同一 id 优先用全局那条（字段更全，如 attempts 明细）。"""
+    去重时同一 id 优先用全局那条（字段更全，如 attempts 明细）。
+
+    member 可能是 pid 串（页面 data-member）也可能是显示名（旧链接）；
+    快照键跟 live 名单走（pid 串），全局记录的 member 是显示名（落盘口径）——
+    两个都翻出来对，认出哪个就用哪个。"""
+    from .config import to_pid_member
+    from .core import pid_map, display_member
+    m_pid = to_pid_member(member, pid_map()) or member
+    m_disp = display_member(m_pid)
     by_key = {}
     # 先放快照，再用全局记录覆盖同 id 的那条（全局字段更全）
-    for r in snapshot_rows(member):
+    for r in snapshot_rows(m_pid):
         by_key[row_id(r)] = r
     for r in global_rows:
-        if (r.get("member") or "") != member:
+        rm = r.get("member") or ""
+        if rm != m_pid and rm != m_disp:
             continue
         by_key[row_id(r)] = r
     rows = list(by_key.values())

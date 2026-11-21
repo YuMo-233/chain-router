@@ -692,13 +692,40 @@ function offOf(g){
   if(Array.isArray(d)) return d;          // 兼容老页面缓存的全局数组
   return d[g]||[];
 }
+/* ---------------- 成员身份证 <-> 显示名 ----------------
+   成员串（chains 里的 "前缀/模型"）现在前缀是供应商的内部 pid（p_xxxxxxxx），
+   人看不懂也不该看到。所有"给人看"的地方用 dispName() 翻成「供应商名字/模型」；
+   数据里存的、回传给后端的，一律用 pid 串（后端两个都认，但 pid 才是稳定的）。 */
+function pidNames(){
+  return (S.meta && S.meta.config && S.meta.config.pid_names) || {};
+}
+function dispName(member){
+  if(!member) return "";
+  var s=String(member), i=s.indexOf("/");
+  if(i<0) return s;
+  var pre=s.slice(0,i), nm=pidNames()[pre];
+  return (nm?nm:pre)+s.slice(i);
+}
+/* 反过来：页面里拼出来的「供应商名字/模型」-> pid 串。认不出就原样返回，
+   交给后端再试一次（后端对显示名也有兜底解析）。 */
+function pidOf(member){
+  if(!member) return "";
+  var s=String(member), i=s.indexOf("/");
+  if(i<0) return s;
+  var pre=s.slice(0,i), pn=pidNames();
+  if(pn[pre]) return s;                          // 本来就是 pid
+  var hit="";
+  Object.keys(pn).forEach(function(pid){ if(pn[pid]===pre) hit=pid; });
+  return (hit||pre)+s.slice(i);
+}
 /* 只更新置顶相关的那几小块，不动整页 —— 免得打断正在填的输入框。
    （以前路由组页整页只在进入时渲染一次，置顶到期后一直显示"剩 59 秒"。） */
 function refreshPins(){
   var pins=(S.state&&S.state.pins)||{};
   [].forEach.call(document.querySelectorAll("[data-pinrow]"), function(row){
     var g=row.dataset.group, m=row.dataset.member;
-    var p=(pins[g]&&pins[g].member===m)?pins[g]:null;
+    // 置顶表里的 member 是显示名（后端翻过），行上的 data-member 是 pid 串
+    var p=(pins[g]&&pins[g].member===dispName(m))?pins[g]:null;
     var tag=row.querySelector(".ptag");
     if(tag){
       if(p){
@@ -713,7 +740,7 @@ function refreshPins(){
     if(btn && !btn.disabled){
       btn.textContent=p?"取消置顶":"置顶";
       btn.classList.toggle("pinon", !!p);
-      btn.setAttribute("aria-label",(p?"取消置顶 ":"置顶 ")+m);
+      btn.setAttribute("aria-label",(p?"取消置顶 ":"置顶 ")+dispName(m));
       btn.title=p?"取消置顶：恢复配置里原来的顺序"
                  :"临时置顶：接下来的一段时间，新请求都会先试它，到点自动恢复。只影响请求顺序，不改配置";
     }
@@ -930,7 +957,9 @@ function mhistPager(pages, cur){
 }
 function openMemberHistory(member){
   if(!member) return;
-  S.mhist={kind:"member", key:member, page:1, size:50, total:0, rows:[], open:{}};
+  // 传进来的是 pid 串：标题按显示名给人看，查询用 pid 串（后端按串精确匹配，
+  // 显示名会认不出——历史落盘写的是显示名，但后端有翻译兜底，pid 稳）
+  S.mhist={kind:"member", key:member, title:dispName(member), page:1, size:50, total:0, rows:[], open:{}};
   renderMhist();
   mhistFetch();
 }
@@ -986,7 +1015,7 @@ function renderMhist(){
   }
   m.innerHTML=
     '<div class="dialog wide" role="dialog" aria-modal="true">'+
-      '<div class="dh" id="mhist-ttl">'+esc(isSess?"#"+s.key:s.key)+
+      '<div class="dh" id="mhist-ttl">'+esc(isSess?"#"+s.key:(s.title||s.key))+
         ' <span class="dim2" style="font-weight:400;font-size:12px">'+
         (isSess?"这个会话的全部请求":"的调用历史")+'</span></div>'+
       '<div class="db">'+body+'</div>'+
@@ -1074,7 +1103,7 @@ function attemptsRow(x, lp){
     // 上游有时回一整段 HTML 错误页，铺满格子没法看：屏幕上截短，原文放 title
     var show = why.length>70 ? why.slice(0,70)+"…" : why;
     h+='<div class="att"><span class="attn">'+(i+1)+'</span>'+
-       '<span class="attm mono">'+esc(a.member||"")+'</span>'+
+       '<span class="attm mono">'+esc(dispName(a.member||""))+'</span>'+
        '<span class="tag '+cls+'">'+tag+'</span>'+
        '<span class="attw" title="'+esc(a.why||"")+'">'+esc(show||"——")+'</span>'+
        '<span class="dim2" style="white-space:nowrap">'+(a.ms?a.ms+"ms":"")+'</span></div>';
@@ -1160,19 +1189,21 @@ function viewOverview(){
     var tail=dead
       ? (' 已经不起作用了（'+esc(pn[g].why||"成员不可用")+'），还剩 '+dur(pn[g].left)+'，到点自动消失。')
       : ('，还剩 '+dur(pn[g].left)+'，到点自动恢复。');
-    h+='<div class="note '+(dead?"warn":"pin")+'" style="margin-bottom:14px"><span>组「'+esc(g)+'」临时置顶 <code>'+esc(pn[g].member)+'</code>'+
+    h+='<div class="note '+(dead?"warn":"pin")+'" style="margin-bottom:14px"><span>组「'+esc(g)+'」临时置顶 <code>'+esc(dispName(pn[g].member))+'</code>'+
        tail+'<a href="#" data-act="unpin" data-group="'+esc(g)+'">现在取消</a></span></div>';
   });
 
   st.groups.forEach(function(g){
     var rows=g.members.map(function(m,i){
+      // m.id 是 pid 串；给人看的名字用 display（后端翻好的），查读数也用显示名
+      var dn=m.display||dispName(m.id);
       return '<div class="mem'+(m.disabled?" off":"")+'"><span class="idx">'+(i+1)+'</span>'+
-        '<span class="name" data-act="member-history" data-member="'+esc(m.id)+'" title="点开看这个模型的全部调用历史（不受面板保留条数限制，按时间倒序、可翻页）">'+esc(m.id)+'</span>'+
+        '<span class="name" data-act="member-history" data-member="'+esc(m.id)+'" title="点开看这个模型的全部调用历史（不受面板保留条数限制，按时间倒序、可翻页）">'+esc(dn)+'</span>'+
         (m.disabled
           ? '<span class="tag plain" title="保存后不再参与这个组，但没被删掉">已停用</span>'
           : healthTag(m)+ (m.last&&m.last!=="正常"?'<span class="why" title="'+esc(m.last)+'">'+esc(m.last)+'</span>':''))+
-        concurTag(m.id)+
-        spdHtml(m.id)+
+        concurTag(dn)+
+        spdHtml(dn)+
         '</div>';
     }).join("");
     h+='<div class="card" data-oc="'+esc(g.name)+'">'+
@@ -1270,28 +1301,30 @@ function viewChains(){
     var off=offOf(g);
     var pins=(S.state&&S.state.pins)||{};
     var rows=c.chains[g].map(function(m,i){
-      var p=m.split("/")[0], av=Object.keys(c.providers);
-      var bad=!c.providers[p];
+      // m 是 pid 串（内部身份证）；给人看一律翻显示名，"供应商不存在"也按 pid 认
+      var dn=dispName(m);
+      var p=dn.slice(0, dn.indexOf("/")>=0?dn.indexOf("/"):dn.length);
+      var bad=dn.indexOf("/")<0 || !c.providers[p];
       var isOff=off.indexOf(m)>=0;
       // 已停用的成员本来就不会被试到，给它挂"置顶"标签只会让人误会
-      var pn=(!isOff && pins[g]&&pins[g].member===m)?pins[g]:null;
+      var pn=(!isOff && pins[g]&&pins[g].member===dn)?pins[g]:null;
       var pinTxt=pn?("置顶 · 剩 "+dur(pn.left)+(pn.active===false?"（未生效）":"")):"";
       return '<div class="mem'+(isOff?" off":"")+'" data-pinrow="1" data-group="'+esc(g)+'" data-member="'+esc(m)+'" data-i="'+i+'">'+
-        '<span class="grip" data-act="grip" title="按住这里上下拖，别的行会自动让位，松手落位（要保存才生效）" aria-label="拖动排序 '+esc(m)+'">⋮⋮</span>'+
+        '<span class="grip" data-act="grip" title="按住这里上下拖，别的行会自动让位，松手落位（要保存才生效）" aria-label="拖动排序 '+esc(dn)+'">⋮⋮</span>'+
         '<span class="idx">'+(i+1)+'</span>'+
-        '<span class="name" data-act="member-history" data-member="'+esc(m)+'" title="点开看这个模型的全部调用历史（不受面板保留条数限制，按时间倒序、可翻页）">'+esc(m)+(bad?' <span class="tag bad">供应商不存在</span>':'')+'</span>'+
+        '<span class="name" data-act="member-history" data-member="'+esc(m)+'" title="点开看这个模型的全部调用历史（不受面板保留条数限制，按时间倒序、可翻页）">'+esc(dn)+(bad?' <span class="tag bad">供应商不存在</span>':'')+'</span>'+
         '<span class="tag brand ptag" title="只影响新的请求，不动配置里的顺序"'+(pn?'':' style="display:none"')+'>'+esc(pinTxt)+'</span>'+
         (isOff?'<span class="tag plain" title="保存后不再参与这个组">已停用</span>'
               :(hmap[m]?healthTag(hmap[m]):''))+
-        concurTag(m)+
-        spdHtml(m)+
+        concurTag(dn)+
+        spdHtml(dn)+
         '<span class="ops">'+
-          '<button class="btn op" title="单独测这一个：发一个最小请求看通不通（停用的也能测，冷却中的也能测；测通了冷却直接解除）" data-act="test-one" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测试 '+esc(m)+'">测试</button>'+
+          '<button class="btn op" title="单独测这一个：发一个最小请求看通不通（停用的也能测，冷却中的也能测；测通了冷却直接解除）" data-act="test-one" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测试 '+esc(dn)+'">测试</button>'+
           '<button class="btn op" '+(isOff?'disabled data-offdis="1" title="已停用的成员不参与请求，测了也不会被试到。先点「启用」再测"':'title="测速：发一个只要 '+esc(String(c.speed_max_tokens||512))+
-            ' token 的小请求，量「输出 token ÷ 整轮耗时」。等首字的时间也算在里面，所以这是你实际感受到的快慢"')+' data-act="speed" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测速 '+esc(m)+'">测速</button>'+
-          '<button class="btn op pbtn'+(pn?" pinon":"")+'" '+(isOff?'disabled title="这个成员已停用，置顶也不会被试到。先点「启用」再置顶"':('title="'+(pn?"取消置顶：恢复配置里原来的顺序":"临时置顶：接下来的一段时间，新请求都会先试它，到点自动恢复。只影响请求顺序，不改配置")+'"'))+' data-act="pin" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(pn?"取消置顶 ":"临时置顶 ")+esc(m)+'">'+(pn?"取消置顶":"置顶")+'</button>'+
-          '<button class="btn op" title="'+(isOff?"重新启用：保存后它会重新参与这个组":"停用：留在组里但不参与请求，保存后生效。想删干净请点右边的「删除」")+'" data-act="toggle-off" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(isOff?"启用 ":"停用 ")+esc(m)+'">'+(isOff?"启用":"停用")+'</button>'+
-          '<button class="btn op danger-gap" title="从这个组里删除 '+esc(m)+'（不会动供应商本身，别的组还在用它就没影响）" data-act="del-member" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="从组里删除 '+esc(m)+'">删除</button>'+
+            ' token 的小请求，量「输出 token ÷ 整轮耗时」。等首字的时间也算在里面，所以这是你实际感受到的快慢"')+' data-act="speed" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测速 '+esc(dn)+'">测速</button>'+
+          '<button class="btn op pbtn'+(pn?" pinon":"")+'" '+(isOff?'disabled title="这个成员已停用，置顶也不会被试到。先点「启用」再置顶"':('title="'+(pn?"取消置顶：恢复配置里原来的顺序":"临时置顶：接下来的一段时间，新请求都会先试它，到点自动恢复。只影响请求顺序，不改配置")+'"'))+' data-act="pin" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(pn?"取消置顶 ":"临时置顶 ")+esc(dn)+'">'+(pn?"取消置顶":"置顶")+'</button>'+
+          '<button class="btn op" title="'+(isOff?"重新启用：保存后它会重新参与这个组":"停用：留在组里但不参与请求，保存后生效。想删干净请点右边的「删除」")+'" data-act="toggle-off" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(isOff?"启用 ":"停用 ")+esc(dn)+'">'+(isOff?"启用":"停用")+'</button>'+
+          '<button class="btn op danger-gap" title="从这个组里删除 '+esc(dn)+'（不会动供应商本身，别的组还在用它就没影响）" data-act="del-member" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="从组里删除 '+esc(dn)+'">删除</button>'+
         '</span></div>';
     }).join("");
     var lastP=S.lastProv[g]||"";
@@ -1350,7 +1383,10 @@ function viewProviders(){
   if(!names.length) h+='<div class="card"><div class="empty">还没有供应商<br><br><button class="btn primary" data-act="add-provider">添加一个</button></div></div>';
   names.forEach(function(n){
     var p=c.providers[n];
-    var refs=Object.keys(c.chains).filter(function(g){ return c.chains[g].some(function(m){ return m.split("/")[0]===n; }); });
+    var pid=p&&p.pid;
+    var refs=Object.keys(c.chains).filter(function(g){
+      return c.chains[g].some(function(m){ var x=m.indexOf("/")>=0?m.slice(0,m.indexOf("/")):m; return x===n || (pid&&x===pid); });
+    });
     h+='<div class="card" data-pvcard="'+esc(n)+'" data-oc="'+esc(n)+'">'+
       '<div class="card-h"><b data-pvhead="'+esc(n)+'" title="'+esc(n)+'">'+esc(n)+'</b>'+
         (p.key_set?'<span class="tag ok">密钥已设置</span>':'<span class="tag warn">还没有密钥</span>')+
@@ -1489,7 +1525,8 @@ function viewSettings(){
   }
   var ovs=c.cooldown_by_member||{};
   var allm=[];
-  Object.keys(c.chains).forEach(function(g){ c.chains[g].forEach(function(m){ if(allm.indexOf(m)<0) allm.push(m); }); });
+  // chains 里是 pid 串；下拉给人挑的是显示名，写进配置前再翻回去
+  Object.keys(c.chains).forEach(function(g){ c.chains[g].forEach(function(m){ var dn=dispName(m); if(allm.indexOf(dn)<0) allm.push(dn); }); });
   h+='<div class="card" data-oc="失败了怎么办"><div class="card-h"><b>失败了怎么办</b>'+
       '<span class="grow"></span><span class="dim2" style="font-size:11.5px">模型失败后先歇一会儿再试它</span></div>'+
     '<div class="card-b">'+
@@ -1520,7 +1557,7 @@ function viewSettings(){
         '<button class="btn" data-act="add-cc">添加</button>'+
       '</div>'+
       (Object.keys(ccs).length?'<div style="margin-top:10px">'+Object.keys(ccs).map(function(m){
-        return '<span class="chip" style="cursor:default">'+esc(m)+' → 同时最多 '+esc(ccs[m])+' 个'+
+        return '<span class="chip" style="cursor:default">'+esc(dispName(m))+' → 同时最多 '+esc(ccs[m])+' 个'+
           '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-cc" data-member="'+esc(m)+'" title="删掉这条手填上限，改回不限（自己学到的值不受影响）">删除</button></span>';
       }).join("")+'</div>':'')+
       (S.state&&S.state.concur&&Object.keys(S.state.concur).length?
@@ -1578,7 +1615,7 @@ function viewSettings(){
         var v=tbm[m]||{};
         var txt="首字 "+esc(v.silent||v.plain_first||"?")+" 秒";
         if(v.request) txt+=" / 整轮最多 "+esc(v.request)+" 秒";
-        return '<span class="chip" style="cursor:default" title="只影响这个成员，不影响全局超时">'+esc(m)+' → '+txt+
+        return '<span class="chip" style="cursor:default" title="只影响这个成员，不影响全局超时">'+esc(dispName(m))+' → '+txt+
           '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-tm" data-member="'+esc(m)+'" title="删掉这条，改回跟随全局超时">删除</button></span>';
       }).join("")+'</div>':'')+
     '</div></div>';
@@ -1637,7 +1674,7 @@ function viewSettings(){
             // 标清「固定」：这条不跟着失败次数翻倍，填多少就是多少（填 10 也不会涨）
             var txt = (typeof v==="object") ? ("起始 "+v.base+" 秒"+(v.max?" / 封顶 "+v.max+" 秒":"")+(v.mult?" / ×"+v.mult:""))
                                             : ("固定 "+v+" 秒");
-            return '<span class="chip" style="cursor:default">'+esc(m)+' → '+txt+
+            return '<span class="chip" style="cursor:default">'+esc(dispName(m))+' → '+txt+
               '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-cd" data-member="'+esc(m)+'" title="删掉这条单独设置，这个模型改回按错误类型的通用冷却">删除</button></span>';
           }).join("")+'</div>':'')+
         '</details>'+
@@ -1989,6 +2026,8 @@ async function askSpeed(payload, btn, g, busyText){
   }
 }
 async function testOne(g, m, btn){
+  // m 是 pid 串；提示语用显示名，请求原样发（后端两个都认）
+  var dn=dispName(m);
   var old=btn.textContent; btn.disabled=true; btn.textContent="测中…";
   S.lastTest[g]={pending:true};
   var box=document.querySelector('[data-tres="'+CSS.escape(g)+'"]');
@@ -2000,8 +2039,8 @@ async function testOne(g, m, btn){
     S.lastTest[g]={ok:d.ok, single:d.single, member:d.member||"", ms:d.ms||0, text:d.text||"",
                    results:d.results||[], error:d.error||""};
     if(box) box.innerHTML=testBox(g);
-    toast(d.ok?(m+" 通了；若原本在冷却，现在已经解除（下次失败会照常冷却）")
-              :(m+" 不通"+(d.results&&d.results[0]&&d.results[0].cooling?"，冷却维持原样":"")),
+    toast(d.ok?(dn+" 通了；若原本在冷却，现在已经解除（下次失败会照常冷却）")
+              :(dn+" 不通"+(d.results&&d.results[0]&&d.results[0].cooling?"，冷却维持原样":"")),
       d.ok?"ok":"bad",
       null, null, d.ok?"":String((d.results&&d.results[0]&&d.results[0].reason)||""));
     // 概览和路由组页都有健康徽标，测试会改健康状态，两页都要重绘
@@ -2016,8 +2055,9 @@ function sortBySpeed(g){
   // 排序分层：usage 实测 > 估算 > weak > 没测过。
   // 估算和实测差着好几倍口径，混着排会把真实测的压到估算的下面；
   // 超快模型被 weak 标记后也不该垫底（比没测过的还靠后就太冤了）
+  // speed 快照的键是显示名，arr 里是 pid 串——按显示名查
   var tier=function(m){
-    var v=st[m];
+    var v=st[dispName(m)];
     if(!v||v.err) return 3;
     if(v.weak) return 2;
     if(v.est) return 1;
@@ -2032,7 +2072,7 @@ function sortBySpeed(g){
   var sorted=arr.slice().sort(function(a,b){
     var ta=tier(a), tb=tier(b);
     if(ta!==tb) return ta-tb;          // 分层在前：实测永远排在估算前面
-    var va=(ta<=1)?st[a].tps:-1, vb=(tb<=1)?st[b].tps:-1;
+    var va=(ta<=1)?(st[dispName(a)]||{}).tps||-1:-1, vb=(tb<=1)?(st[dispName(b)]||{}).tps||-1:-1;
     if(va!==vb) return vb-va;          // 快的在前
     return idx[a]-idx[b];              // 一样快（或都没测）保持原来的先后
   });
@@ -2061,9 +2101,9 @@ async function testGroup(g, btn){
                    results:d.results||[], error:d.error||""};
     if(box) box.innerHTML=testBox(g);
     var failRows=(d.results||[]).filter(function(x){ return !x.ok && x.reason; });
-    toast(d.ok?"通了："+d.member+"（冷却已解除）":
-            (failRows.length===1?"不通："+failRows[0].member:"一个都没通"), d.ok?"ok":"bad",
-      null, null, d.ok?"":failRows.map(function(x){ return x.member+"："+x.reason; }).join("\n")||String(d.error||""));
+    toast(d.ok?("通了："+dispName(d.member)+"（冷却已解除）"):
+            (failRows.length===1?"不通："+dispName(failRows[0].member):"一个都没通"), d.ok?"ok":"bad",
+      null, null, d.ok?"":failRows.map(function(x){ return dispName(x.member)+"："+x.reason; }).join("\n")||String(d.error||""));
     // 概览和路由组页都有健康徽标，测试会改健康状态，两页都要重绘
     loadState().then(function(){ if(S.tab==="overview"||S.tab==="chains") render(); });
   }catch(e){
@@ -2154,8 +2194,10 @@ function mdropRefresh(g, open){
   var models=S.models[prov]||[];
   var q=inp.value.trim().toLowerCase();
   var inGroup={};
+  // 成员串前缀是 pid，比较前先翻成显示名（下拉里选的是供应商名字）
   ((S.cfg&&S.cfg.chains[g])||[]).forEach(function(m){
-    if(m.indexOf(prov+"/")===0) inGroup[m.slice(prov.length+1)]=1;
+    var dn=dispName(m);
+    if(dn.indexOf(prov+"/")===0) inGroup[dn.slice(prov.length+1)]=1;
   });
   var h="";
   if(!prov){
@@ -2285,9 +2327,12 @@ function localCheck(){
               tab:"chains", grp:g});
     var seen={};
     ms.forEach(function(m){
-      if(!m || m.indexOf("/")<0) e.push({msg:"组「"+g+"」里的「"+m+"」要写成 供应商/模型",tab:"chains"});
-      else if(!c.providers[m.split("/")[0]]) e.push({msg:"组「"+g+"」里的「"+m+"」用到了不存在的供应商",tab:"chains"});
-      if(seen[m]) e.push({msg:"组「"+g+"」里「"+m+"」重复了",tab:"chains"});
+      // 成员串前缀是 pid：「不存在」判断按 pid 查 providers（pid 就在 providers[n].pid）
+      var pid=m.indexOf("/")>=0 ? m.slice(0, m.indexOf("/")) : "";
+      var ok=pid && Object.keys(c.providers).some(function(n){ return c.providers[n].pid===pid; });
+      if(!m || m.indexOf("/")<0) e.push({msg:"组「"+g+"」里的「"+dispName(m)+"」要写成 供应商/模型",tab:"chains"});
+      else if(!ok) e.push({msg:"组「"+g+"」里的「"+dispName(m)+"」用到了不存在的供应商",tab:"chains"});
+      if(seen[m]) e.push({msg:"组「"+g+"」里「"+dispName(m)+"」重复了",tab:"chains"});
       seen[m]=1;
     });
   });
@@ -2604,25 +2649,9 @@ document.addEventListener("input", function(ev){
       if(code1 && newP!==oldP && code1.textContent.indexOf(oldP+"/")===0) code1.textContent=newP+"/";
     }
     if(newP!==oldP){
-      // 名字就是成员前缀，组里的 oldP/xxx 全部跟着换；停用名单、单独冷却配置、
-      // 卡片里所有引用同步改，不整页重渲染，免得光标丢失
+      // pid 解耦后：名字只是显示层，成员串前缀是内部 pid，改名不再动任何成员串。
+      // 供应字典换成新键（顺序保留）；后端会按 pid 对上，测速/健康/历史全部不受影响
       S.cfg.providers=reorder(S.cfg.providers, oldP, newP);
-      Object.keys(S.cfg.chains).forEach(function(g){
-        S.cfg.chains[g]=S.cfg.chains[g].map(function(m){
-          return m.indexOf(oldP+"/")===0 ? newP+"/"+m.slice(oldP.length+1) : m;
-        });
-      });
-      Object.keys(S.cfg.disabled||{}).forEach(function(g){
-        S.cfg.disabled[g]=(S.cfg.disabled[g]||[]).map(function(m){
-          return m.indexOf(oldP+"/")===0 ? newP+"/"+m.slice(oldP.length+1) : m;
-        });
-      });
-      Object.keys(S.cfg.cooldown_by_member||{}).forEach(function(m){
-        if(m.indexOf(oldP+"/")===0){
-          S.cfg.cooldown_by_member[newP+"/"+m.slice(oldP.length+1)]=S.cfg.cooldown_by_member[m];
-          delete S.cfg.cooldown_by_member[m];
-        }
-      });
       el.dataset.provname=newP;
       var card=el.closest(".card");
       if(card){
@@ -2648,13 +2677,9 @@ document.addEventListener("input", function(ev){
       Object.keys(S.lastProv).forEach(function(g){
         if(S.lastProv[g]===oldP) S.lastProv[g]=newP;
       });
-      // 页面上其它引用这个成员名的地方（路由组/概览/设置里的成员行）一并改，
-      // 不然改名不保存就去点「测试/测速」，发出去的还是旧名
-      [].forEach.call(document.querySelectorAll("[data-member]"),function(x){
-        var mv=x.getAttribute("data-member")||"";
-        if(mv===oldP) x.setAttribute("data-member",newP);
-        else if(mv.indexOf(oldP+"/")===0) x.setAttribute("data-member",newP+mv.slice(oldP.length));
-      });
+      // pid_names（pid->名字 对照表）内存里同步改：不重渲染也能正确翻译显示名
+      var pn=S.meta&&S.meta.config&&S.meta.config.pid_names;
+      if(pn) Object.keys(pn).forEach(function(pid){ if(pn[pid]===oldP) pn[pid]=newP; });
       touch();
     }
     return;
@@ -2963,7 +2988,7 @@ document.addEventListener("click", async function(ev){
     if(!mm){ toast("先选一个模型","bad"); return; }
     if(!(nn>=1&&nn<=604800)){ toast("填 1 ~ 604800 之间的秒数（7 天）","bad"); if(secEl) secEl.focus(); return; }
     if(!c.cooldown_by_member) c.cooldown_by_member={};
-    c.cooldown_by_member[mm]=nn;
+    c.cooldown_by_member[pidOf(mm)]=nn;
     touch(); render();
     toast("已给 "+mm+" 单独设成失败后固定冷却 "+nn+" 秒（不随失败次数翻倍）· 保存后生效","ok");
     return;
@@ -2979,7 +3004,7 @@ document.addEventListener("click", async function(ev){
     if(!cm){ toast("先选一个模型","bad"); return; }
     if(!(cn>=1&&cn<=64)){ toast("填 1 ~ 64 之间的个数","bad"); if(cnumEl) cnumEl.focus(); return; }
     if(!c.concurrency_by_member) c.concurrency_by_member={};
-    c.concurrency_by_member[cm]=cn;
+    c.concurrency_by_member[pidOf(cm)]=cn;
     touch(); render();
     toast("已给 "+cm+" 设成同时最多 "+cn+" 个请求 · 保存后生效","ok");
     return;
@@ -2996,7 +3021,7 @@ document.addEventListener("click", async function(ev){
     if(!(tn>=1&&tn<=900)){ toast("填 1 ~ 900 之间的秒数","bad"); if(tnumEl) tnumEl.focus(); return; }
     if(!c.timeout_by_member) c.timeout_by_member={};
     // 页面只填"首字耐心"，流式和非流式都按它来（细分 request 留给人手改 config.json）
-    c.timeout_by_member[tm]={silent:tn, plain_first:tn};
+    c.timeout_by_member[pidOf(tm)]={silent:tn, plain_first:tn};
     touch(); render();
     toast("已给 "+tm+" 单独设成首字耐心 "+tn+" 秒 · 保存后生效","ok");
     return;
@@ -3013,7 +3038,7 @@ document.addEventListener("click", async function(ev){
         var hit=Object.keys(ms).filter(function(m){ return ms[m]&&ms[m].suggest>0; });
         if(!hit.length){ toast("调用记录里还没有「明显偏慢」的成功样本，先手动填一个吧","bad"); return; }
         if(!c.timeout_by_member) c.timeout_by_member={};
-        hit.forEach(function(m){ c.timeout_by_member[m]={silent:ms[m].suggest, plain_first:ms[m].suggest}; });
+        hit.forEach(function(m){ c.timeout_by_member[pidOf(m)]={silent:ms[m].suggest, plain_first:ms[m].suggest}; });
         touch(); render();
         toast("按历史给 "+hit.length+" 个模型填了耐心值（最慢一次 "+Math.round(hit.reduce(function(a,m){ return Math.max(a,ms[m].max_ms); },0)/100)/10+" 秒）· 保存后生效","ok");
       })
@@ -3057,7 +3082,8 @@ document.addEventListener("click", async function(ev){
     var model=row.querySelector("input").value.trim();
     if(!prov){ toast("先选一个供应商","bad"); return; }
     if(!model){ toast("模型名还没填","bad"); row.querySelector("input").focus(); return; }
-    var full=prov+"/"+model;
+    // 下拉/输入框里拼的是「供应商名字/模型」，进配置前翻成 pid 串
+    var full=pidOf(prov+"/"+model);
     if(c.chains[g2].indexOf(full)>=0){ toast("这个模型已经在这个组里了","bad"); return; }
     c.chains[g2].push(full);
     S.lastProv[g2]=prov;
@@ -3073,13 +3099,13 @@ document.addEventListener("click", async function(ev){
     var g3=b.dataset.group, i3=+b.dataset.i;
     var item=c.chains[g3][i3]; if(item===undefined) return;
     var emptied3=c.chains[g3].length===1;
-    if(!await confirmBox("从「"+g3+"」移出 "+item+"？",
+    if(!await confirmBox("从「"+g3+"」移出 "+dispName(item)+"？",
         emptied3?"这个组只剩它一个了，移出后组会变空。保存前随时可以撤销。":"移出后这个组不再把请求发给它（不动供应商本身，别的组还在用它就没影响）。保存前可撤销。",
         "移出", emptied3))
       return;
     c.chains[g3].splice(i3,1);
     touch(); render();
-    toast(emptied3?("已移出 "+item+"，组「"+g3+"」现在空了"):("已从「"+g3+"」移出 "+item),
+    toast(emptied3?("已移出 "+dispName(item)+"，组「"+g3+"」现在空了"):("已从「"+g3+"」移出 "+dispName(item)),
       emptied3?"bad":"warn",
       {label:"撤销", fn:function(){
         var arr2=S.cfg.chains[g3];
@@ -3099,7 +3125,7 @@ document.addEventListener("click", async function(ev){
       list6.splice(k6,1);
       if(!list6.length) delete c.disabled[g6];
       touch(); render();
-      toast("已在组「"+g6+"」启用 "+mem6+" · 点保存后生效","ok");
+      toast("已在组「"+g6+"」启用 "+dispName(mem6)+" · 点保存后生效","ok");
       return;
     }
     var left=c.chains[g6].filter(function(x){ return x!==mem6 && list6.indexOf(x)<0; });
@@ -3109,7 +3135,7 @@ document.addEventListener("click", async function(ev){
     }
     list6.push(mem6); c.disabled[g6]=list6;
     touch(); render();
-    toast("已在组「"+g6+"」停用 "+mem6+" · 点保存后生效，正在跑的请求不受影响","warn");
+    toast("已在组「"+g6+"」停用 "+dispName(mem6)+" · 点保存后生效，正在跑的请求不受影响","warn");
     return;
   }
   if(act==="pin"||act==="unpin"){
@@ -3132,12 +3158,14 @@ document.addEventListener("click", async function(ev){
     }
     var i7=+b.dataset.i, mem7=c.chains[g5]&&c.chains[g5][i7];
     if(!mem7) return;
-    if(cur&&cur.member===mem7){
+    // pins 表里的 member 是显示名（后端翻过）；发给后端的要是 pid 串
+    var dn7=dispName(mem7);
+    if(cur&&cur.member===dn7){
       await doPin(mem7,0); await loadState(); render(); toast("已取消置顶","ok");
       return;
     }
     var v=await dialog({
-      title:"临时置顶「"+mem7+"」",
+      title:"临时置顶「"+dn7+"」",
       text:"从现在起的新请求会先试它；到期自动恢复原来的顺序。这个只存在内存里，"
           +"不会写进配置，重启服务就忘了。",
       input:"30", placeholder:"分钟数，1 ~ 1440",
@@ -3159,7 +3187,7 @@ document.addEventListener("click", async function(ev){
     var left=res.pins&&res.pins[g5]?res.pins[g5].left:mins*60;
     // 这里必须明说"不用保存"：页面顶部有保存条，凡是改了什么都会亮起来；
     // 置顶偏不亮，人就会以为没生效、一直找保存按钮。
-    toast("已置顶 "+mem7+"，"+dur(left)+"后自动取消。已立即生效，不用点保存（置顶只存内存里，重启服务就恢复原顺序）","ok",
+    toast("已置顶 "+dn7+"，"+dur(left)+"后自动取消。已立即生效，不用点保存（置顶只存内存里，重启服务就恢复原顺序）","ok",
       {label:"取消置顶", fn:function(){
         doPin(mem7,0).then(function(){ return loadState(); }).then(render);
       }});
@@ -3174,15 +3202,21 @@ document.addEventListener("click", async function(ev){
   }
   if(act==="del-provider"){
     var n2=b.dataset.name;
+    // 成员串前缀是 pid：按这家供应商的 pid 匹配（老 pid 串兜底按名字比对）
+    var pid2=(c.providers[n2]||{}).pid;
+    var isMine=function(m){
+      var x=m.indexOf("/")>=0?m.slice(0,m.indexOf("/")):m;
+      return x===n2 || (pid2 && x===pid2);
+    };
     // 有组在用的时候别把人拒之门外：直接问他要不要连成员一起删。
     // 以前只回一句"先把成员删掉"，用户得跑去每个组手动删，太折腾。
-    var used=Object.keys(c.chains).filter(function(g){ return c.chains[g].some(function(m){ return m.split("/")[0]===n2; }); });
+    var used=Object.keys(c.chains).filter(function(g){ return c.chains[g].some(isMine); });
     if(used.length){
       var memN=0;
-      used.forEach(function(g){ memN+=c.chains[g].filter(function(m){ return m.split("/")[0]===n2; }).length; });
+      used.forEach(function(g){ memN+=c.chains[g].filter(isMine).length; });
       // 删成员可能把某些组清空。全删光就一个组都不剩了，保存会被拦，
       // 这种情况提前说清楚，别让人点了确定才发现保存不了
-      var emptied=used.filter(function(g){ return c.chains[g].every(function(m){ return m.split("/")[0]===n2; }); });
+      var emptied=used.filter(function(g){ return c.chains[g].every(isMine); });
       if(emptied.length===Object.keys(c.chains).length){
         toast("这个供应商撑起了你所有的路由组，连成员删掉后就一个组都不剩了。先给别的组加点成员再删","bad");
         return;
@@ -3197,7 +3231,7 @@ document.addEventListener("click", async function(ev){
       var removed=0, gone=[];
       Object.keys(c.chains).forEach(function(g){
         var before=c.chains[g].length;
-        c.chains[g]=c.chains[g].filter(function(m){ return m.split("/")[0]!==n2; });
+        c.chains[g]=c.chains[g].filter(function(m){ return !isMine(m); });
         removed+=before-c.chains[g].length;
         if(!c.chains[g].length) gone.push(g);
       });

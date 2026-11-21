@@ -149,23 +149,35 @@ def reload_config(force=False):
                     HEALTH.state.pop(m, None)
         # 供应商的地址/密钥改过了：之前那些失败记录已经不算数了（换 key 本来
         # 就是为了救回来）。不清的话，人刚改完还得对着「冷却 40 分钟」干等。
+        # dirty 按 pid 算（成员串前缀是 pid）：名字变了/新家/删家都算，还有
+        # base、key 动过的。名字没动但换了地址，冷却一样得清。
         new_providers = new.get("providers") or {}
 
         def pget(p, k):
             v = old_providers.get(p)
             return v.get(k) if isinstance(v, dict) else None
 
-        dirty = {p for p in new_providers
-                 if p not in old_providers
-                 or pget(p, "base") != new_providers[p].get("base")
-                 or pget(p, "key") != new_providers[p].get("key")}
-        dirty |= set(old_providers) - set(new_providers)
-        if dirty:
+        old_pid_of = {c.get("pid"): n for n, c in old_providers.items()
+                      if isinstance(c, dict) and c.get("pid")}
+        dirty_pids = set()
+        for name, c in new_providers.items():
+            pid = c.get("pid")
+            oldc = old_providers.get(old_pid_of.get(pid)) if pid in old_pid_of else None
+            oldc = oldc if isinstance(oldc, dict) else {}
+            if pid not in old_pid_of or oldc.get("base") != c.get("base") \
+                    or oldc.get("key") != c.get("key"):
+                dirty_pids.add(pid)
+        for pid in set(old_pid_of) - {c.get("pid") for c in new_providers.values()
+                                      if isinstance(c, dict)}:
+            dirty_pids.add(pid)          # 删掉的供应商：故障记录也该清
+        if dirty_pids:
             with HEALTH.lock:
                 for m in list(HEALTH.state):
-                    if m.split("/", 1)[0] in dirty:
+                    if m.split("/", 1)[0] in dirty_pids:
                         HEALTH.state.pop(m, None)
-            log("供应商设置改过了，它们的旧故障记录已清空：%s" % "、".join(sorted(dirty)))
+            pid_name_now = name_map(new)
+            log("供应商设置改过了，它们的旧故障记录已清空：%s"
+                % "、".join(sorted(pid_name_now.get(p, p) for p in dirty_pids)))
         # 置顶的成员被删了/改了名：那条置顶就没意义了，留着只会在概览上
         # 挂一条"组「x」临时置顶 y"的假消息。
         with PINS_LOCK:
@@ -261,13 +273,36 @@ def normalize(cfg):
         bad.append("providers 要写成 {名字: {...}} 的对象")
         cfg["providers"] = {}
     else:
+        # 先给每家配齐/核对 pid（身份证号）。重复的重新发号，缺的补发——
+        # pid 是内部稳定标识，改名跟它无关，所以名字怎么改 pid 都不动。
+        taken = set()
+        for name, c in provs.items():
+            if isinstance(c, dict) and PID_RE.match(str(c.get("pid") or "")):
+                taken.add(c["pid"])
         for name, c in list(provs.items()):
             if not isinstance(c, dict):
                 bad.append("providers.%s 要写成 {...} 对象（里面放 base 和 key），"
                            "现在写成了 %s" % (name, type(c).__name__))
                 provs.pop(name, None)
-            elif not str(c.get("base") or "").strip():
+                continue
+            if not str(c.get("base") or "").strip():
                 bad.append("providers.%s 少了 base（供应商地址）" % name)
+            pid = str(c.get("pid") or "")
+            if PID_RE.match(pid):
+                if pid in taken and any(c2.get("pid") == pid and c2 is not c
+                                        for n2, c2 in provs.items()
+                                        if isinstance(c2, dict)):
+                    # 同一个 pid 挂在两家身上：重新发号，别让成员串认错人
+                    newp = new_pid(taken)
+                    c["pid"] = newp
+                    taken.add(newp)
+                    log("providers.%s 的 pid %s 和别家重复了，已重新发号 %s"
+                        % (name, pid, newp))
+            else:
+                c["pid"] = new_pid(taken)
+                taken.add(c["pid"])
+
+    nm_pid = pid_map(cfg)
 
     chains = cfg.get("chains")
     if chains is None:
@@ -293,6 +328,10 @@ def normalize(cfg):
                 if re.search(r"[\x00-\x1f]", m):
                     log("chains.%s 里的 %r 带换行/控制字符，已忽略（这种名字只会把日志和状态页弄花）" % (cname, m))
                     ms.remove(m)
+                    continue
+                # 名字/模型 → pid/模型：内部统一按 pid 记。前缀不是有效名字的
+                # （写错了）原样保留，后面的校验会说清楚哪一条坏。
+                ms[ms.index(m)] = to_pid_member(m, nm_pid)
             if not ms:
                 bad.append("chains.%s 里一个能用的成员都没有了" % cname)
 
@@ -322,6 +361,7 @@ def normalize(cfg):
                 if not isinstance(m, str) or "/" not in m:
                     log("cooldown_by_member 的键 %r 要写成 供应商/模型，已忽略" % (m,))
                     continue
+                m = to_pid_member(m, nm_pid)
                 # NaN/Infinity 是合法 JSON（json.loads 不挑），但 int(NaN) 会炸；
                 # 不拦住的话整个热重载每请求崩一次，服务直接瘫痪。
                 if isinstance(v, float) and not math.isfinite(v):
@@ -351,6 +391,7 @@ def normalize(cfg):
                 if not isinstance(m, str) or "/" not in m:
                     log("concurrency_by_member 的键 %r 要写成 供应商/模型，已忽略" % (m,))
                     continue
+                m = to_pid_member(m, nm_pid)
                 if isinstance(v, float) and not math.isfinite(v):
                     log("concurrency_by_member.%s 是 NaN/Infinity，已忽略" % m)
                     continue
@@ -425,6 +466,7 @@ def normalize(cfg):
         if isinstance(_tb, dict):
             for _m, _v in _tb.items():
                 _m = str(_m or "").strip()
+                _m = to_pid_member(_m, nm_pid)
                 if _m not in _live:
                     log("timeout_by_member 里的 %r 不在任何组里，已忽略" % (_m,))
                     continue
@@ -453,7 +495,8 @@ def normalize(cfg):
     dis = cfg.get("disabled")
     chains_now = cfg.get("chains") or {}
     if isinstance(dis, list):
-        members_off = {x for x in dis if isinstance(x, str)}
+        # 旧全局名单存的是「名字/模型」；chains 已是 pid，翻译后比对
+        members_off = {to_pid_member(x, nm_pid) for x in dis if isinstance(x, str)}
         cfg["disabled"] = {}
         for gname, ms in chains_now.items():
             keep = [m for m in ms if m in members_off]
@@ -478,6 +521,7 @@ def normalize(cfg):
             for m in ms:
                 if not isinstance(m, str):
                     continue
+                m = to_pid_member(m, nm_pid)
                 if m not in live:
                     log("disabled.%s 里的 %r 不在这组里，已忽略" % (gname, m))
                     continue
@@ -599,12 +643,65 @@ def mask_secret(s):
     return s[:6] + "…" + s[-4:]
 
 
+# ------------------------------------------------------------ 供应商身份证（pid）
+# providers 的键仍然是「名字」——人看它、客户端写它、页面显示它。但每家多带一个
+# 稳定 pid，成员串在内部一律写成 pid/模型。这样「改名」只动 providers 的键，
+# pid 一动不动：测速、健康/冷却、快照、并发自学值、停用名单、置顶、调用记录
+# 全都按 pid 记，改名再也不会静默丢配置或断历史。
+# 客户端和页面完全看不到 pid：进来时名字→pid，出去时 pid→名字，就在边界上翻一次。
+PID_RE = re.compile(r"^p_[0-9a-f]{8}$")
+
+
+def new_pid(taken=()):
+    """发一个新的 pid。撞了就再抽一个（taken 是已占用的集合）。"""
+    while True:
+        p = "p_" + secrets.token_hex(4)
+        if p not in taken:
+            return p
+
+
+def pid_map(cfg):
+    """名字 → pid。"""
+    out = {}
+    for name, c in ((cfg or {}).get("providers") or {}).items():
+        if isinstance(c, dict) and PID_RE.match(str(c.get("pid") or "")):
+            out[name] = c["pid"]
+    return out
+
+
+def name_map(cfg):
+    """pid → 名字。"""
+    return {p: n for n, p in pid_map(cfg).items()}
+
+
+def to_pid_member(m, nm_pid):
+    """把「名字/模型」翻成「pid/模型」。已经是 pid 开头就原样返回；
+    前缀既不是名字也不是 pid（写错了）也原样返回，交给校验去报错。"""
+    if not isinstance(m, str) or "/" not in m:
+        return m
+    pre, rest = m.split("/", 1)
+    if PID_RE.match(pre):
+        return m
+    p = nm_pid.get(pre)
+    return (p + "/" + rest) if p else m
+
+
+def to_name_member(m, pid_name):
+    """把「pid/模型」翻回「名字/模型」，给页面和客户端看。"""
+    if not isinstance(m, str) or "/" not in m:
+        return m
+    pre, rest = m.split("/", 1)
+    n = pid_name.get(pre)
+    return (n + "/" + rest) if n else m
+
+
 def public_config():
     """给页面看的配置。密钥本身绝不下发，只给掩码和「有没有」。"""
     provs = {}
     for name, c in (CONFIG.get("providers") or {}).items():
         c = c if isinstance(c, dict) else {}
-        provs[name] = {"base": c.get("base") or "", "label": c.get("label") or "",
+        provs[name] = {"pid": c.get("pid") or "", "base": c.get("base") or "",
+                       "label": c.get("label") or "",
                        "key_set": bool(c.get("key")),
                        "key_mask": mask_secret(c.get("key"))}
     sp = CONFIG.get("show_prompt", "short")
@@ -615,6 +712,8 @@ def public_config():
         "listen_key_auto": bool(CONFIG.get("listen_key_auto")),
         "providers": provs,
         "chains": {k: list(v) for k, v in (CONFIG.get("chains") or {}).items()},
+        # pid → 名字：页面拿它把内部 pid/模型 显示成 名字/模型
+        "pid_names": name_map(CONFIG),
         "aliases": dict(CONFIG.get("aliases") or {}),
         "default_chain": CONFIG.get("default_chain") or "",
         "max_concurrency": CONFIG.get("max_concurrency") or 64,
@@ -718,11 +817,21 @@ def config_from_ui(raw, old):
 
     # ---- 供应商
     old_provs = old.get("providers") or {}
+    # 老 pid → 老名字：页面提交里每家都带着自己的 pid（身份证号），
+    # 改名只动名字键，pid 必须原样带过——按 pid 找老配置，才不会把
+    # 改名当成"新供应商"，弄丢 base/key 的继承关系。
+    old_by_pid = {}
+    for oname, oc in old_provs.items():
+        if isinstance(oc, dict) and PID_RE.match(str(oc.get("pid") or "")):
+            old_by_pid[oc["pid"]] = oc
+    # 兜底：老配置还没 pid（第一次升级），按名字对上
+    old_by_name = {n: c for n, c in old_provs.items() if isinstance(c, dict)}
     provs_in = raw.get("providers")
     if not isinstance(provs_in, dict) or not provs_in:
         errs.append("至少要留一个供应商")
         provs_in = {}
     provs = {}
+    seen_pids = {}
     for name, p in provs_in.items():
         name = str(name or "").strip()
         p = p if isinstance(p, dict) else {}
@@ -739,7 +848,11 @@ def config_from_ui(raw, old):
         elif not re.match(r"^https?://", base):
             errs.append("供应商「%s」的地址要以 http:// 或 https:// 开头" % name)
         label = str(p.get("label") or "").strip()
-        oldp = old_provs.get(name) if isinstance(old_provs.get(name), dict) else {}
+        # 按提交里带的 pid 认老配置；pid 不认识（新加的/旧格式）再按名字认
+        opid = str(p.get("pid") or "")
+        oldp = old_by_pid.get(opid) if opid and PID_RE.match(opid) else None
+        if oldp is None:
+            oldp = old_by_name.get(name) or {}
         if p.get("key_clear"):
             key = ""
         else:
@@ -761,6 +874,18 @@ def config_from_ui(raw, old):
             cb = oldp.get("cache_breakpoints")
         if cb:
             item["cache_breakpoints"] = True
+        # pid 的继承：优先信提交里带的；没有就沿用按名字/按 pid 认出的老 pid；
+        # 都没有（真新家）发新号。同一 pid 被两家提交带上时，后到的重新发号，
+        # 不然 normalize 里又要对齐一遍。
+        if opid and PID_RE.match(opid):
+            item["pid"] = opid
+        elif oldp.get("pid") and PID_RE.match(str(oldp.get("pid"))):
+            item["pid"] = oldp["pid"]
+        else:
+            item["pid"] = new_pid(seen_pids)   # 真新家：现场发号
+        if item.get("pid") in seen_pids:
+            item["pid"] = new_pid(seen_pids)
+        seen_pids.setdefault(item.get("pid"), name)
         provs[name] = item
 
     # ---- 路由组
@@ -791,17 +916,20 @@ def config_from_ui(raw, old):
             if "/" not in m:
                 errs.append("组「%s」里的「%s」要写成 供应商/模型" % (gname, m))
                 continue
-            pn, mn = m.split("/", 1)
-            if pn not in provs:
+            # 页面提交的是「pid/模型」（页面内部全按 pid 记）；
+            # 手改/脚本可能还是「名字/模型」。这里统一翻成 pid 再校验。
+            mp = to_pid_member(m, pid_map({"providers": provs}))
+            pn, mn = mp.split("/", 1)
+            if pn not in [c.get("pid") for c in provs.values()]:
                 errs.append("组「%s」里的「%s」用到了不存在的供应商「%s」" % (gname, m, pn))
                 continue
             if not mn.strip():
                 errs.append("组「%s」里的「%s」没写模型名" % (gname, m))
                 continue
-            if m in picked:
+            if mp in picked:
                 warns.append("组「%s」里 %s 重复了，已自动去掉重复的那项" % (gname, m))
                 continue
-            picked.append(m)
+            picked.append(mp)
         if picked:
             chains[gname] = picked
         elif gname not in chains:
@@ -901,9 +1029,11 @@ def config_from_ui(raw, old):
         # 没带这个字段（脚本 / 旧页面缓存）时沿用磁盘上的，而不是当成"全部启用"
         dis_in = old.get("disabled") or {}
     dis = {}
+    # 名字/模型 → pid/模型（老脚本可能还提交名字前缀）
+    nm_pid_now = pid_map(cfg)
     if isinstance(dis_in, list):
         # 老页面传来的全局数组：翻译成"这些成员在哪个组就停哪个组"
-        want = {x for x in dis_in if isinstance(x, str)}
+        want = {to_pid_member(x, nm_pid_now) for x in dis_in if isinstance(x, str)}
         for gname, ms in (cfg.get("chains") or {}).items():
             keep = [m for m in ms if m in want]
             if keep:
@@ -922,6 +1052,7 @@ def config_from_ui(raw, old):
                 m = m.strip() if isinstance(m, str) else ""
                 if not m:
                     continue
+                m = to_pid_member(m, nm_pid_now)
                 if m not in cfg["chains"][gname]:
                     warns.append("组「%s」里没有 %s，停用名单里这一项已忽略" % (gname, m))
                     continue
@@ -977,6 +1108,7 @@ def config_from_ui(raw, old):
         live = {m for ms in (cfg.get("chains") or {}).values() for m in ms}
         for m, v in ov_in.items():
             m = str(m or "").strip()
+            m = to_pid_member(m, nm_pid_now)
             if m not in live:
                 warns.append("单独冷却里的「%s」不在任何组里，已忽略" % m)
                 continue
@@ -1012,6 +1144,7 @@ def config_from_ui(raw, old):
         live = {m for ms in (cfg.get("chains") or {}).values() for m in ms}
         for m, v in cc_in.items():
             m = str(m or "").strip()
+            m = to_pid_member(m, nm_pid_now)
             if m not in live:
                 warns.append("并发上限里的「%s」不在任何组里，已忽略" % m)
                 continue
@@ -1103,6 +1236,7 @@ def config_from_ui(raw, old):
         live = {m for ms in (cfg.get("chains") or {}).values() for m in ms}
         for m, v in tm_in.items():
             m = str(m or "").strip()
+            m = to_pid_member(m, nm_pid_now)
             if m not in live:
                 warns.append("耐心值里的「%s」不在任何组里，已忽略" % m)
                 continue
@@ -1179,6 +1313,34 @@ def rotate_backup():
                 pass
     except Exception:
         pass
+
+
+def legacy_member_map(raw_doc, new_cfg):
+    """升级到 pid 的旧成员串 → 新串。
+
+    raw_doc 是【磁盘上的原始 JSON】（normalize 前，chains 还是名字前缀）——
+    旧串从这里拿；new_cfg 是 normalize 后的配置（pid 已补齐、即将写盘）——
+    pid 是 normalize 现场发的号，必须以它为准，别处再 normalize 会发新号对不上。
+    """
+    if not isinstance(raw_doc, dict) or not isinstance(new_cfg, dict):
+        return {}
+    nm_pid = pid_map(new_cfg)
+    if not nm_pid:
+        return {}
+    out = {}
+    for ms in (raw_doc.get("chains") or {}).values():
+        if not isinstance(ms, list):
+            continue
+        for m in ms:
+            if not isinstance(m, str) or "/" not in m:
+                continue
+            pre = m.split("/", 1)[0]
+            if PID_RE.match(pre):
+                continue            # 已经是 pid 前缀，不用搬
+            p = nm_pid.get(pre)
+            if p:
+                out[m] = p + "/" + m.split("/", 1)[1]
+    return out
 
 
 def write_config(cfg):

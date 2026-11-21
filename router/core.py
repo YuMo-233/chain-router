@@ -56,6 +56,10 @@ def remember(row, count=True):
     snap = None
     row.setdefault("ts", int(time.time()))   # 跨天以后只靠 "HH:MM:SS" 认不出是哪一天
     row.setdefault("id", members.new_id())   # 身份证号：快照与全局记录靠它对上去重
+    # 落盘口径：member 写显示名（供应商名字/模型）。pid 只活在内部，
+    # calls.jsonl 的历史才有连续性（改名也不影响按名字翻旧账）。
+    if row.get("member"):
+        row["member"] = display_member(row["member"])
     with LOG_LOCK:
         LOG.insert(0, row)
         del LOG[CALLS_KEEP:]
@@ -248,6 +252,55 @@ def resolve_group(wanted):
         if hit:
             return hit, False
     return name, False
+
+
+PID_RE = re.compile(r"^p_[0-9a-f]{8}$")
+
+
+def pid_map(cfg=None):
+    """供应商名字 → pid。"""
+    cfg = cfg if cfg is not None else CONFIG
+    return {n: c.get("pid") for n, c in ((cfg or {}).get("providers") or {}).items()
+            if isinstance(c, dict) and c.get("pid")}
+
+
+def name_map(cfg=None):
+    """pid → 供应商名字（显示用）。"""
+    cfg = cfg if cfg is not None else CONFIG
+    return {c.get("pid"): n for n, c in ((cfg or {}).get("providers") or {}).items()
+            if isinstance(c, dict) and c.get("pid")}
+
+
+def display_member(member, cfg=None):
+    """内部成员串（pid/模型）→ 给人看的（供应商名/模型）。认不出原样返回。"""
+    if not isinstance(member, str) or "/" not in member:
+        return member
+    pre, model = member.split("/", 1)
+    nm = name_map(cfg).get(pre)
+    return (nm + "/" + model) if nm else member
+
+
+def resolve_direct_member(name, cfg=None):
+    """客户端直写的「供应商/模型」（绕过组）→ pid/模型；认不出返回 None。
+
+    客户端永远写供应商名字（人看的）；配置里的成员串前缀是 pid。这里按
+    名字对号入座翻成 pid 串，找不到这个名字（或 model 空着）就返回 None，
+    交给上层去报"没有这个组"。已经写 pid 的原样通过。
+    """
+    cfg = cfg if cfg is not None else CONFIG
+    if not isinstance(name, str) or "/" not in name:
+        return None
+    pre, model = name.split("/", 1)
+    if not model.strip():
+        return None
+    if PID_RE.match(pre):
+        # 已经是 pid：确认它真在配置里，在就原样返回
+        return name if pid_valid_in(cfg, pre) else None
+    nm_pid = pid_map(cfg)
+    pid = nm_pid.get(pre)
+    if not pid:
+        return None
+    return pid + "/" + model
 
 
 def suggest_group(name):
@@ -853,13 +906,31 @@ def usage_fields(u):
 # ------------------------------------------------------------ 上游请求
 
 def split_member(member, cfg=None):
+    """成员串拆成 (pid, 模型)。成员串在内部一律是「pid/模型」——pid 是供应商
+    的身份证号（providers 子对象里的 pid 字段），名字只是显示层。"""
     cfg = cfg if cfg is not None else CONFIG
     if "/" not in member:
         raise ValueError("成员要写成 供应商/模型：%s" % member)
-    name, model = member.split("/", 1)
-    if name not in (cfg.get("providers") or {}):
-        raise ValueError("供应商 %s 没在 providers 里定义" % name)
-    return name, model
+    pid, model = member.split("/", 1)
+    if not pid_valid_in(cfg, pid):
+        raise ValueError("供应商 %s 没在 providers 里定义" % pid)
+    return pid, model
+
+
+def pid_valid_in(cfg, pid):
+    """pid 在这份配置里存在吗。"""
+    for c in ((cfg or {}).get("providers") or {}).values():
+        if isinstance(c, dict) and c.get("pid") == pid:
+            return True
+    return False
+
+
+def provider_of(cfg, pid):
+    """pid → (名字, 配置 dict)。找不到返回 (None, None)。"""
+    for name, c in ((cfg or {}).get("providers") or {}).items():
+        if isinstance(c, dict) and c.get("pid") == pid:
+            return name, c
+    return None, None
 
 
 def join_url(base, tail):
@@ -906,8 +977,8 @@ def upstream(member, body, stream, budget=None, cfg=None):
     # cfg 是这个请求进入时的配置快照：中途在页面上保存新配置，
     # 不能把正在跑的这次请求换成另一套 base/key/超时。
     cfg = cfg if cfg is not None else CONFIG
-    pname, model = split_member(member, cfg)
-    conf = cfg["providers"][pname]
+    pid, model = split_member(member, cfg)
+    _, conf = provider_of(cfg, pid)
     payload = dict(body)
     payload["model"] = model
     payload["stream"] = stream

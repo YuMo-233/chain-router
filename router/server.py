@@ -52,11 +52,13 @@ def pins_snapshot():
         snap = {g: {"member": p["member"], "left": left_seconds(p["until"] - now)}
                 for g, p in PINS.items()}
     chains = CONFIG.get("chains") or {}
+    # 成员串是 pid 前缀：出口翻成显示名（active 判断仍按 pid 串做）
     for g, p in snap.items():
         ms = chains.get(g) or []
         p["active"] = p["member"] in ms and p["member"] not in disabled_of(CONFIG, g)
         if not p["active"]:
             p["why"] = "这个成员已停用" if p["member"] in ms else "这个成员已不在组里"
+        p["member"] = display_member(p["member"])
     return snap
 
 
@@ -229,7 +231,8 @@ class Handler(BaseHTTPRequestHandler):
         """
         from urllib.parse import quote
         return {
-            "x-router-used": quote(member, safe="/:@"),
+            # 客户端看到的是显示名（供应商名字/模型），不漏内部 pid
+            "x-router-used": quote(display_member(member), safe="/:@"),
             "x-router-tries": str(getattr(self, "tries_member", 0) or 1),
             "x-router-chain": quote(getattr(self, "group", ""), safe=""),
         }
@@ -583,6 +586,7 @@ class Handler(BaseHTTPRequestHandler):
         provs = CONFIG.get("providers") or {}
         health = HEALTH.snapshot()
         conc = concur_snapshot()
+        pid_name = name_map(CONFIG)   # pid → 显示名，出口翻译只在这层做
         groups = []
         active = []          # 真正会参与请求的 (组, 成员)
         off_total = 0
@@ -596,8 +600,12 @@ class Handler(BaseHTTPRequestHandler):
                     off_total += 1
                 else:
                     active.append(m)
-                cc = conc.get(m) or {}
-                rows.append({"id": m, "left": int(h.get("left") or 0),
+                # concur_snapshot 出口键是显示名（pid→name_map 翻译后），
+                # 内部按 pid 查；认不出 pid 的原样返回时两种键都兜一遍
+                cc = conc.get(m) or conc.get(display_member(m)) or {}
+                # id 给 pid 串（前端回传定位用它）；display 给人看的名字
+                rows.append({"id": m, "display": display_member(m),
+                             "left": int(h.get("left") or 0),
                              "fails": int(h.get("fails") or 0),
                              "kind": h.get("kind") or "",
                              "last": h.get("last") or "",
@@ -617,7 +625,9 @@ class Handler(BaseHTTPRequestHandler):
         with LOG_LOCK:
             total = len(LOG)
             logs = [{"time": x.get("time") or "", "group": x.get("group") or "",
-                     "ask": ask_view(x.get("ask")), "member": x.get("member") or "",
+                     "ask": ask_view(x.get("ask")),
+                     # member 可能还是 pid 前缀（旧记录/迁移前写的）：翻成显示名
+                     "member": display_member(x.get("member") or ""),
                      "sess": x.get("sess") or "",
                      "semoji": sessions.emoji_of(x.get("sess")),
                      "result": x.get("result") or "", "ms": x.get("ms") or 0,
@@ -628,9 +638,12 @@ class Handler(BaseHTTPRequestHandler):
                      "tcache": x.get("tcache"),
                      "ttot": x.get("ttot"), "est": bool(x.get("est")),
                      "ok": x.get("ok"),
-                     # 内部的每次尝试：点开这一行才看，不点就是一个数字
+                     # 内部的每次尝试：点开这一行才看，不点就是一个数字。
+                     # attempts 里的 member 是内部 pid 串，出口翻成显示名
                      "tries": len(x.get("attempts") or []),
-                     "attempts": x.get("attempts") or []}
+                     "attempts": [{"member": display_member(a.get("member") or ""),
+                                   **{k: v for k, v in a.items() if k != "member"}}
+                                  for a in (x.get("attempts") or [])]}
                     for x in LOG]
         # 停用的成员不该算进"冷却中/还没测过"——它们本来就不参与，
         # 算进去会让人以为有活要干。active 是"各组里没被停用"的成员。
@@ -744,8 +757,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(500, {"ok": False,
                                         "errors": ["写 config.json 失败：%s" % e]})
         reload_config(force=True)
-        migrate_member_keys(old, CONFIG)     # 供应商改名时测速/健康记录跟着搬
-        members.migrate_member_snap_keys(old, CONFIG)  # 成员快照的键跟着搬
+        # pid 解耦后改名不再换成员串（前缀是 pid，动不了），这两步只是兜底：
+        # 手改 config.json 直接换前缀（模型名一对一认得出才搬），认不出留原地
+        migrate_member_keys(old, CONFIG)
+        members.migrate_member_snap_keys(old, CONFIG)
         restart = [k for k in ("listen_port", "max_concurrency", "open_browser")
                    if str(old.get(k)) != str(CONFIG.get(k))]
         log("设置页保存了配置：%d 个组、%d 个供应商"
@@ -841,6 +856,8 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             return self.send_json(400, {"ok": False, "errors": ["请求体要是一个 JSON 对象"]})
         member = str(body.get("member") or "").strip()
+        # 页面传过来的可能是显示名（快照出口翻过）：统一翻回 pid 再删
+        member = to_pid_member(member, name_map(CONFIG)) or member
         n = forget_concur(member or None)
         return self.send_json(200, {
             "ok": True, "forgot": n,
@@ -880,12 +897,14 @@ class Handler(BaseHTTPRequestHandler):
         chains = CONFIG.get("chains") or {}
         if group not in chains:
             return bad(404, "没有叫「%s」的组" % group)
+        # 前端可能传 pid 串（正常路径）或显示名（旧缓存/手写请求）：统一翻成 pid
+        member = to_pid_member(member, name_map(CONFIG)) or member
         if minutes > 0:
             if member not in chains[group]:
-                return bad(400, "「%s」不在组「%s」里" % (member, group))
+                return bad(400, "「%s」不在组「%s」里" % (display_member(member), group))
             if member in disabled_of(CONFIG, group):
                 return bad(400, "「%s」在组「%s」里是停用状态，置顶也不会被试到；"
-                                "先点「启用」再置顶" % (member, group))
+                                "先点「启用」再置顶" % (display_member(member), group))
             minutes = min(minutes, 1440)      # 最长一天，再长就该改配置而不是置顶了
         until = set_pin(group, member, minutes)
         if minutes > 0:
@@ -1025,15 +1044,17 @@ class Handler(BaseHTTPRequestHandler):
         self.cfg = cfg
         group = (req.get("group") or "").strip()
         only = (req.get("member") or "").strip()
+        # 前端可能传显示名（名字/模型）：翻成 pid 串再比对
+        only_pid = resolve_direct_member(only, cfg) if only and "/" in only else only
         chains = cfg.get("chains") or {}
         members = chains.get(group) or []
         if not members:
             return self.send_json(200, {"ok": False, "error": "没有这个组：%s" % group})
         if only:
-            if only not in members:
+            if only_pid not in members:
                 return self.send_json(400, {"ok": False,
-                                            "error": "「%s」不在组「%s」里" % (only, group)})
-            targets = [only]
+                                            "error": "「%s」不在组「%s」里" % (display_member(only_pid) if "/" in only_pid else only, group)})
+            targets = [only_pid]
         else:
             # 测的应该是"请求真正会走的那条路"：停用的成员跳过，
             # 否则测出来的成功/失败跟实际请求对不上，人会以为链路修好了。
@@ -1065,7 +1086,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 现在有两种原因：还在冷却（force 本来就能绕过），或者并发已满
                 # （force 也挡——它正被占着，这会儿测出来的"不通"是假的）
                 why = HEALTH.block_reason(member) or "正在冷却"
-                results.append({"member": member, "ok": False,
+                results.append({"member": display_member(member), "ok": False,
                                 "cooling": "冷却" in why, "busy": "占着" in why,
                                 "ms": 0, "reason": why})
                 continue
@@ -1076,7 +1097,7 @@ class Handler(BaseHTTPRequestHandler):
                 ms = int((time.time() - t1) * 1000)
                 HEALTH.settle(member, ok, "" if ok else (kind or "other"), reason, tok, cfg=cfg,
                               manual=True, inflight=inf0)
-                results.append({"member": member, "ok": bool(ok), "ms": ms,
+                results.append({"member": display_member(member), "ok": bool(ok), "ms": ms,
                                 "text": (self.last_text or "").strip()[:60] if ok else "",
                                 "reason": "" if ok else (reason or "")[:500],
                                 "cooling": (not ok) and bool(HEALTH.block_reason(member))})
@@ -1087,7 +1108,7 @@ class Handler(BaseHTTPRequestHandler):
                 kind, _ = classify_exc(e)
                 HEALTH.settle(member, False, kind, explain(e), tok, cfg=cfg,
                                   manual=True, inflight=inf0)
-                results.append({"member": member, "ok": False,
+                results.append({"member": display_member(member), "ok": False,
                                 "ms": int((time.time() - t1) * 1000),
                                 "reason": explain(e)[:150],
                                 # 前端据此提示「冷却维持原样」
@@ -1096,7 +1117,7 @@ class Handler(BaseHTTPRequestHandler):
                 HEALTH.release(member, tok)
         total_ms = int((time.time() - t0) * 1000)
         if only:
-            self.remember_test(group, only,
+            self.remember_test(group, only_pid,
                                "成功" if (results and results[0].get("ok")) else "失败", total_ms,
                                usage=first_usage)
         else:
@@ -1107,10 +1128,15 @@ class Handler(BaseHTTPRequestHandler):
             bads = ["%s：%s" % (r.get("member"), r.get("reason") or "冷却中")
                     for r in results if not r.get("ok") and not r.get("skipped")]
             err = "一个都没通" + (" —— " + "；".join(bads[:3]) if bads else "")
+        # 出口翻译兜底：skipped 行没翻，这里统一再过一遍（已翻的 display_member
+        # 认不出 pid 会原样返回，不会二次翻译）
+        for r in results:
+            if r.get("member"):
+                r["member"] = display_member(r["member"])
         return self.send_json(200, {
             "ok": bool(first_ok),
             "single": bool(only),
-            "member": first_ok or "",
+            "member": display_member(first_ok) if first_ok else "",
             "ms": total_ms,
             "text": (results[0].get("text") or "") if first_ok and results else "",
             "results": results,
@@ -1134,7 +1160,8 @@ class Handler(BaseHTTPRequestHandler):
         out = []
         for x in data["rows"]:
             out.append({"time": x.get("time") or "", "group": x.get("group") or "",
-                        "ask": ask_view(x.get("ask")), "member": x.get("member") or "",
+                        "ask": ask_view(x.get("ask")),
+                        "member": display_member(x.get("member") or ""),
                         "sess": x.get("sess") or "",
                         "semoji": sessions.emoji_of(x.get("sess")),
                         "result": x.get("result") or "", "ms": x.get("ms") or 0,
@@ -1144,8 +1171,10 @@ class Handler(BaseHTTPRequestHandler):
                         "ttot": x.get("ttot"), "est": bool(x.get("est")),
                         "ok": x.get("ok"),
                         "tries": len(x.get("attempts") or []),
-                        "attempts": x.get("attempts") or []})
-        return self.send_json(200, {"ok": True, "member": member,
+                        "attempts": [{"member": display_member(a.get("member") or ""),
+                                      **{k: v for k, v in a.items() if k != "member"}}
+                                     for a in (x.get("attempts") or [])]})
+        return self.send_json(200, {"ok": True, "member": display_member(member),
                                     "rows": out, "total": data["total"],
                                     "page": data["page"], "size": data["size"]})
 
@@ -1171,7 +1200,8 @@ class Handler(BaseHTTPRequestHandler):
         out = []
         for x in page_rows:
             out.append({"time": x.get("time") or "", "group": x.get("group") or "",
-                        "ask": ask_view(x.get("ask")), "member": x.get("member") or "",
+                        "ask": ask_view(x.get("ask")),
+                        "member": display_member(x.get("member") or ""),
                         "sess": x.get("sess") or "",
                         "semoji": sessions.emoji_of(x.get("sess")),
                         "result": x.get("result") or "", "ms": x.get("ms") or 0,
@@ -1181,7 +1211,9 @@ class Handler(BaseHTTPRequestHandler):
                         "ttot": x.get("ttot"), "est": bool(x.get("est")),
                         "ok": x.get("ok"),
                         "tries": len(x.get("attempts") or []),
-                        "attempts": x.get("attempts") or []})
+                        "attempts": [{"member": display_member(a.get("member") or ""),
+                                      **{k: v for k, v in a.items() if k != "member"}}
+                                     for a in (x.get("attempts") or [])]})
         return self.send_json(200, {"ok": True, "sess": sess,
                                     "rows": out, "total": total,
                                     "page": page_n, "size": size_n})
@@ -1222,7 +1254,10 @@ class Handler(BaseHTTPRequestHandler):
             need = max(5, min(need, 900))
             out[m] = {"n": d["n"], "max_ms": d["max"],
                       "suggest": need if need > glob else 0}
-        return self.send_json(200, {"ok": True, "global": int(glob), "members": out})
+        # 出口翻译：键翻成显示名（调用记录里是 pid 前缀）
+        return self.send_json(200, {"ok": True, "global": int(glob),
+                                    "members": {display_member(k): v
+                                                for k, v in out.items()}})
 
     def run_speed(self):
         # 测速同样占并发槽（跟 run_test 一个道理）
@@ -1255,6 +1290,8 @@ class Handler(BaseHTTPRequestHandler):
         group = (req.get("group") or "").strip()
         if not member and not group:
             return self.send_json(400, {"ok": False, "error": "要么给 group，要么给 member"})
+        # 前端可能传显示名（名字/模型）：翻成 pid 串再往下用
+        member = resolve_direct_member(member, cfg) or member
         chains = cfg.get("chains") or {}
         if member:
             if "/" not in member:
@@ -1287,7 +1324,7 @@ class Handler(BaseHTTPRequestHandler):
                 if tok is None:
                     why = HEALTH.block_reason(m) or "正在冷却"
                     out[m] = {"err": why}
-                    fails.append("%s（%s）" % (m, why))
+                    fails.append("%s（%s）" % (display_member(m), why))
                     continue
                 inf0 = HEALTH.inflight_of(m)
                 try:
@@ -1306,11 +1343,11 @@ class Handler(BaseHTTPRequestHandler):
                     if row.get("kind") == "measure":
                         # 掐断 = 慢，不是坏：不记健康失败，免得一个只是慢的成员
                         # 被连测几次就测进冷却。读数位还是放失败记录给页面显示
-                        fails.append("%s：%s" % (m, row["err"]))
+                        fails.append("%s：%s" % (display_member(m), row["err"]))
                         with SPEED_LOCK:
                             SPEED[m] = {"err": row["err"], "at": int(time.time())}
                     else:
-                        fails.append("%s：%s" % (m, row["err"]))
+                        fails.append("%s：%s" % (display_member(m), row["err"]))
                         # 失败记录只放内存：页面能显示"测速失败"，但不写进
                         # speed.json——失败不是测量值，留着只会把文件越养越大
                         with SPEED_LOCK:
@@ -1334,8 +1371,11 @@ class Handler(BaseHTTPRequestHandler):
                 out[m] = row
             save_speed()
             okn = [m for m, v in out.items() if not v.get("err")]
+            # 出口翻译：results 的键翻成显示名（键名变化，前端只按值显示）；
+            # speed 快照键是 pid，交给前端自己按显示名查
+            disp_out = {display_member(k): v for k, v in out.items()}
             return self.send_json(200, {
-                "ok": bool(okn), "results": out, "speed": speed_snapshot(cfg),
+                "ok": bool(okn), "results": disp_out, "speed": speed_snapshot(cfg),
                 "error": ("；".join(fails[:3]) if fails and not okn else ""),
                 "note": ("%d 个成员测通了" % len(okn)) if okn else ""})
         finally:
@@ -1405,10 +1445,12 @@ class Handler(BaseHTTPRequestHandler):
         # 嵌套的成员列表和 live CONFIG 是同一个 list，直接改会篡改全局配置
         members = list(members)
         if not members:
-            # 直接写 供应商/模型 也可以，绕过组，方便临时试某个具体模型
-            head = group.split("/", 1)[0]
-            if "/" in group and head in (cfg.get("providers") or {}):
-                members = [group]
+            # 直接写 供应商/模型 也可以，绕过组，方便临时试某个具体模型。
+            # 客户端写的是供应商名字（人看的），配置里的成员串前缀是 pid——
+            # 名字能对上就翻成 pid 串再往下走。
+            direct = resolve_direct_member(group, cfg)
+            if direct:
+                members = [direct]
             elif not chain_names():
                 return self.fail(400, "config.json 里还没配置任何路由组", None, None, "request")
             else:
@@ -2761,15 +2803,36 @@ def main():
     _cfg0 = load_config()
     if _cfg0 is None:
         return
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            _raw_doc = json.load(f)     # normalize 前的原文，给迁移对照用
+    except Exception:
+        _raw_doc = {}
+    # 一次性升级：老配置的成员串还是「名字/模型」时，先把配置翻成「pid/模型」
+    # 写盘（留备份），再拿同一张映射把三份运行数据的旧键搬过来。顺序不能反：
+    # 先迁数据的话 save_speed 按"不在 live 名单"过滤会把旧键全清掉。
+    # 映射 = 磁盘原文的旧串（名字前缀）× normalize 后的 pid 对照。
+    _mapping = legacy_member_map(_raw_doc, _cfg0)
+    if _mapping:
+        try:
+            rotate_backup()
+            write_config(_cfg0)
+            log("已升级到供应商身份证（pid）：配置里的成员串全部改写，"
+                "旧配置备份在 runtime/backups/")
+        except Exception as e:
+            log("pid 升级写盘失败（%s），成员串保持旧样，本次启动可能找不到供应商" % e)
+            _mapping = {}
     set_config(_cfg0)
     ensure_listen_key()       # 从没设过口令就补一个随机的；设过（含清空）不碰
     load_speed()          # 上次测出来的速度接着用，不用每次开服务都重测一遍
-    migrate_speed_keys()   # 停机期间改过供应商名的话，把测速读数跟着搬过去
+    migrate_speed_keys(_mapping)   # 把测速读数搬到 pid 新键（停机改名/升级一并处理）
     load_calls()          # 调用记录也接着用：概览能往前翻，自动测速不用重新攒样本
     members.load_members()   # 各成员的成功快照：长期不用的成员靠它留住速度记忆
+    if _mapping:
+        members.migrate_member_snap_keys({}, CONFIG, _mapping)  # 快照旧键搬到 pid 新键
     members.backfill_from_calls(LOG)   # 升级首次启动：从现有记录给每个成员补 12 条
     sessions.load_sessions()   # 会话登记表：重启后老会话还能认出同一个短号
-    load_concur()         # 自己学到的并发上限也读回来：重启不该忘掉撞过的车
+    load_concur(_mapping)         # 自己学到的并发上限也读回来：重启不该忘掉撞过的车
 
     SLOTS.reset(int(CONFIG.get("max_concurrency") or 64))
     port = int(CONFIG.get("listen_port") or 18800)

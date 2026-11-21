@@ -97,10 +97,14 @@ try:
 
     # ---- 2. 快照兜底：磁盘上写一个只有快照的成员 ----
     # （进程内直接看 members.json 更方便：/ _member_history 读的是内存快照）
+    # pid 解耦后快照键是「pid/模型」串（跟 live 名单一致），显示名只是入口别称
     mf = os.path.join(tmp, "runtime", "members.json")
     check("members.json 落盘了", os.path.exists(mf))
     md = json.load(open(mf, encoding="utf-8"))
-    check("快照里 fake/m1 有 6 条", len(md.get("fake/m1") or []) == 6, str(len(md.get("fake/m1") or [])))
+    pidkey = [k for k in md if k.endswith("/m1")]
+    check("快照里 fake/m1（pid 键）有 6 条",
+          len(pidkey) == 1 and len(md[pidkey[0]] or []) == 6,
+          str({k: len(v) for k, v in md.items()}))
 
     # ---- 3. 长期没流量：自动测速回落 ----
     sf = os.path.join(tmp, "runtime", "calls.jsonl")

@@ -269,8 +269,9 @@ try:
     att = row.get("attempts") or []
     check("明细里能看到「抖 → 换人 → 回头成功」三次", len(att) == 3,
           [(a.get("member"), a.get("ok")) for a in att])
+    # pid 解耦后成员行 id 是 pid 串（p_xxxx/flap），display 才是显示名
     check("抖过的那家没被记成故障", any(
-        r.get("id") == "fake/flap" and (r.get("fails") or 0) == 0
+        str(r.get("display") or "") == "fake/flap" and (r.get("fails") or 0) == 0
         for g in st8.get("groups") or [] for r in g.get("members") or []))
 
     print("---- 端到端：一抖一没钱 ----")

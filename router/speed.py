@@ -98,14 +98,23 @@ def load_speed():
         log("speed.json 读不出来（%s），测速记录已清空，重新测一遍就好" % e)
 
 
-def migrate_speed_keys():
-    """停机期间改过供应商名的话，speed.json 里的键就对不上了：读数会按
-    「不在 live 名单」被静默清零。按「模型名相同、前缀不同、恰好一对一」
-    把读数搬过去（和 migrate_member_keys 一个约定），搬不了的才丢弃。"""
+def migrate_speed_keys(mapping=None):
+    """把 speed.json 里的旧键搬到新键。
+
+    mapping 给定时（升级迁移：名字/模型 → pid/模型）按它精确搬；
+    没给时退回老规则：按「模型名相同、前缀不同、恰好一对一」猜（停机期间改名）。
+    搬不了的才丢弃（在 live 名单里找不到对应新键）。"""
     live = {m for ms in ((CONFIG or {}).get("chains") or {}).values() for m in ms}
     stale = [m for m in list(SPEED.keys()) if m not in live]
     moved = []
     for old in stale:
+        if mapping:
+            nm = mapping.get(old)
+            if nm and nm not in SPEED:
+                SPEED[nm] = SPEED[old]
+                moved.append("%s → %s" % (old, nm))
+            SPEED.pop(old, None)
+            continue
         if "/" not in old:
             SPEED.pop(old, None)
             continue
@@ -116,7 +125,7 @@ def migrate_speed_keys():
             moved.append("%s → %s" % (old, cands[0]))
         SPEED.pop(old, None)
     if moved:
-        log("测速记录跟着改名搬了：%s" % "；".join(moved))
+        log("测速记录跟着搬家了：%s" % "；".join(moved))
         save_speed()
 
 
@@ -176,7 +185,9 @@ def speed_snapshot(cfg=None):
             # 没有足够样本就别留着 speed.json 里那份旧滑窗读数：
             # 自动读数只有一个来源（调用记录），两份数据迟早对不上
             row.pop("auto", None)
-    return out
+    # 出口翻译：键翻成显示名（页面按名字查，和成员行展示口径一致）
+    from .core import display_member as _disp
+    return {_disp(k): v for k, v in out.items()}
 
 
 # 自动测速直接读调用记录：真实请求每次成功都会带 tok/ms 落一行
@@ -204,9 +215,12 @@ def auto_stats(member, rows=None):
     if rows is None:
         with LOG_LOCK:
             rows = list(LOG)
+    # 调用记录的 member 是显示名（落盘口径），live 名单是 pid 串：
+    # 匹配前把 pid 串翻成显示名，两边的键才对得上
+    disp = display_member(member)
     picked = []
     for x in rows:                      # LOG 是新的在前，所以走到够数就停
-        if x.get("member") != member:
+        if x.get("member") != disp:
             continue
         if not str(x.get("result") or "").startswith("成功"):
             continue
@@ -243,7 +257,7 @@ def auto_stats(member, rows=None):
         return None
     at = 0
     for x in rows:
-        if x.get("member") == member and x.get("ts"):
+        if x.get("member") == disp and x.get("ts"):
             at = int(x["ts"])
             break
     if stale:
