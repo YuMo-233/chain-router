@@ -51,6 +51,30 @@ code,.mono{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",mo
 .topbar .grow{flex:1}
 .wrap{max-width:1000px;padding:22px 34px 140px}
 
+/* ---------- 右侧浮动目录 ----------
+   每页是一个个卡片，卡片一多就得靠滚。这列小字把当前页的卡片列出来，
+   点一下直接跳过去，滚到哪亮到哪。窗口不够宽（<1400px）就整列藏起来，
+   宁可不给，也不让它压在内容上。没有条目的页面干脆不出现。 */
+.outline{position:fixed;top:96px;left:calc(216px + 1000px + 34px + 24px);width:150px;
+  max-height:calc(100vh - 220px);overflow:auto;display:none;z-index:15;
+  padding:10px 8px;border-left:1px solid var(--line2);font-size:12.5px;
+  scrollbar-width:thin}
+.outline.show{display:block}
+.outline .oh{font-size:11px;color:var(--dim2);letter-spacing:.4px;margin:0 0 6px 8px}
+.outline a{display:flex;align-items:center;gap:6px;padding:5px 8px;border-radius:6px;
+  color:var(--dim);text-decoration:none;line-height:1.35;cursor:pointer}
+.outline a:hover{background:#eef1f5;color:#374151}
+.outline a.on{background:#e8efff;color:#1d4ed8;font-weight:600}
+.outline a span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 只有供应商页的导航能拖：把手缩到 12px，平时半隐，悬停才明显 */
+.outline a .ogrip{flex:none;width:12px;color:#c3c8d0;cursor:grab;font-size:11px;
+  letter-spacing:-1px;user-select:none;touch-action:none}
+.outline a:hover .ogrip{color:#8b94a3}
+.outline a .ogrip:active{cursor:grabbing}
+.outline .sortable-chosen{background:#e8efff}
+.outline .sortable-ghost{opacity:.35}
+@media(max-width:1399px){.outline{display:none!important}}
+
 /* ---------- 通用元件 ---------- */
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
   margin-bottom:14px;overflow:hidden}
@@ -452,6 +476,7 @@ td.nowrap{white-space:nowrap}
       <button class="btn ghost sm" id="errbtn" data-act="show-err" style="display:none;color:#9b1c1c;border-color:#f3cdcd" title="最近一次报错的完整信息，可以全文复制给别的 AI 诊断">上次错误</button>
     </div>
     <div class="wrap" id="view"></div>
+    <nav class="outline" id="outline" title="本页目录：点一下跳到对应卡片；滚到哪亮到哪"></nav>
   </main>
 </div>
 
@@ -797,6 +822,7 @@ function render(){
   syncTestButtons();
   initSortable();
   window.scrollTo(0,y);
+  buildOutline();   // 放在 scrollTo 之后：高亮要按最终滚动位置算
 }
 
 
@@ -1149,7 +1175,7 @@ function viewOverview(){
         spdHtml(m.id)+
         '</div>';
     }).join("");
-    h+='<div class="card">'+
+    h+='<div class="card" data-oc="'+esc(g.name)+'">'+
       '<div class="card-h"><b class="mid" title="'+esc(g.name)+'">'+esc(g.name)+'</b>'+
         '<span class="grow"></span>'+
         '<button class="btn ghost sm" data-act="copy" data-text="'+esc(g.name)+'"'+
@@ -1161,7 +1187,7 @@ function viewOverview(){
     '</div>';
   });
 
-  h+='<div class="card"><div class="card-h"><b>最近调用</b><span class="grow"></span>'+
+  h+='<div class="card" data-oc="最近调用"><div class="card-h"><b>最近调用</b><span class="grow"></span>'+
      '<span class="dim2" style="font-size:11.5px" title="记录会存到 calls.jsonl，重启也在；'+
        '最多保留最近 '+CALLS_KEEP+' 条，更早的自动丢掉">共 '+logsAll().length+' 条</span>'+
      '<label class="dim2" style="font-size:11.5px;display:flex;align-items:center;gap:6px">每页'+
@@ -1203,7 +1229,7 @@ function viewOverview(){
   });
   h+='</table></div>'+pagerHtml(lp)+'</div>';
 
-  h+='<div class="card"><div class="card-h"><b>怎么接进客户端</b></div><div class="card-b">'+
+  h+='<div class="card" data-oc="怎么接进客户端"><div class="card-h"><b>怎么接进客户端</b></div><div class="card-b">'+
      '<div class="field"><label>接口地址（OpenAI 兼容）</label>'+
        '<div style="display:flex;gap:8px"><input class="inp mono" readonly value="http://127.0.0.1:'+st.port+'/v1">'+
        '<button class="btn" data-act="copy" data-text="http://127.0.0.1:'+st.port+'/v1">复制</button></div>'+
@@ -1272,7 +1298,7 @@ function viewChains(){
     var opts=Object.keys(c.providers).map(function(p){
       return '<option value="'+esc(p)+'"'+(p===lastP?" selected":"")+'>'+esc(p)+'</option>';
     }).join("");
-    h+='<div class="card" data-grpcard="'+esc(g)+'">'+
+    h+='<div class="card" data-grpcard="'+esc(g)+'" data-oc="'+esc(g)+'">'+
       '<div class="card-h"><b class="mid" title="'+esc(g)+'">'+esc(g)+'</b>'+
         '<span class="grow"></span>'+
         '<button class="btn ghost sm" data-act="copy" data-text="'+esc(g)+'">复制模型名</button>'+
@@ -1304,15 +1330,28 @@ function viewChains(){
 }
 
 /* ---------------- 供应商 ---------------- */
+/* 页面显示顺序：浏览器本地存的展示顺序优先，没排过的新供应商按配置顺序跟在后面。
+   纯粹为了"看着顺眼"，不影响路由；存在 localStorage，每个浏览器各排各的。 */
+function provOrder(){
+  var saved;
+  try{ saved=JSON.parse(localStorage.getItem("prov_order")||"[]"); }catch(e){ saved=[]; }
+  var names=Object.keys(S.cfg.providers);
+  return saved.filter(function(n){ return names.indexOf(n)>=0; })
+    .concat(names.filter(function(n){ return saved.indexOf(n)<0; }));
+}
+function saveProvOrder(names){
+  try{ localStorage.setItem("prov_order", JSON.stringify(names)); }catch(e){}
+}
 function viewProviders(){
-  var c=S.cfg, names=Object.keys(c.providers);
+  var c=S.cfg, names=provOrder();
   var h='<div class="note" style="margin-bottom:14px"><span>'+
-    '密钥存在本机 config.json 里，页面只显示「已设置」，不会回显明文，截图发出去也不会漏。</span></div>';
+    '密钥存在本机 config.json 里，页面只显示「已设置」，不会回显明文，截图发出去也不会漏。'+
+    '右边目录里按住 <b>⋮⋮</b> 可以拖动供应商换显示位置（只影响这里的排列，不影响路由）。</span></div>';
   if(!names.length) h+='<div class="card"><div class="empty">还没有供应商<br><br><button class="btn primary" data-act="add-provider">添加一个</button></div></div>';
   names.forEach(function(n){
     var p=c.providers[n];
     var refs=Object.keys(c.chains).filter(function(g){ return c.chains[g].some(function(m){ return m.split("/")[0]===n; }); });
-    h+='<div class="card">'+
+    h+='<div class="card" data-pvcard="'+esc(n)+'" data-oc="'+esc(n)+'">'+
       '<div class="card-h"><b data-pvhead="'+esc(n)+'" title="'+esc(n)+'">'+esc(n)+'</b>'+
         (p.key_set?'<span class="tag ok">密钥已设置</span>':'<span class="tag warn">还没有密钥</span>')+
         '<span class="grow"></span>'+
@@ -1355,14 +1394,14 @@ function viewProviders(){
 /* ---------------- 别名 ---------------- */
 function viewAliases(){
   var c=S.cfg, groups=Object.keys(c.chains), keys=Object.keys(c.aliases);
-  var h='<div class="card"><div class="card-h"><b>默认组</b></div><div class="card-b">'+
+  var h='<div class="card" data-oc="默认组"><div class="card-h"><b>默认组</b></div><div class="card-b">'+
     '<div class="field" style="max-width:340px"><label>客户端不填 model 时用哪个组</label>'+
       '<select class="inp" '+P("default_chain")+'>'+
         '<option value="">（不指定）</option>'+
         groups.map(function(g){ return '<option value="'+esc(g)+'"'+(c.default_chain===g?" selected":"")+'>'+esc(g)+'</option>'; }).join("")+
       '</select></div></div></div>';
 
-  h+='<div class="card"><div class="card-h"><b>别名</b><span class="grow"></span>'+
+  h+='<div class="card" data-oc="别名"><div class="card-h"><b>别名</b><span class="grow"></span>'+
      '<span class="dim2" style="font-size:11.5px">客户端写左边的名字，实际走右边这个组</span></div>';
   if(!keys.length) h+='<div class="empty">还没有别名。比如把 <code>gpt-4o</code> 指到你自己的组。</div>';
   else{
@@ -1395,14 +1434,14 @@ function viewSettings(){
         '<button class="btn op" data-act="reset" data-key="'+key+'" title="恢复推荐值 '+S.meta.defaults[key]+'">恢复默认</button>'+
       '</div></div>';
   }
-  var h='<div class="card"><div class="card-h"><b>超时与并发</b><span class="grow"></span>'+
+  var h='<div class="card" data-oc="超时与并发"><div class="card-h"><b>超时与并发</b><span class="grow"></span>'+
     '<span class="dim2" style="font-size:11.5px">平时不用动</span></div><div class="card-b">'+
     row("同时进行的请求数","超过这个数的请求会排队，不会当场拒绝","max_concurrency","个")+
     row("排队最多等","排太久还没轮到就返回 503，避免客户端一直卡着","queue_timeout","秒")+
     row("流式首字超时","流式回答多久没吐出第一个字，就判定这个模型没响应、换下一个","silent_timeout","秒")+
   '</div></div>';
 
-  h+='<div class="card"><div class="card-h"><b>服务</b></div><div class="card-b">'+
+  h+='<div class="card" data-oc="服务"><div class="card-h"><b>服务</b></div><div class="card-b">'+
     '<div class="grid2">'+
       '<div class="field"><label>监听端口</label>'+
         '<input class="inp" type="number" '+P("listen_port")+' data-type="num" value="'+esc(c.listen_port)+'">'+
@@ -1451,7 +1490,7 @@ function viewSettings(){
   var ovs=c.cooldown_by_member||{};
   var allm=[];
   Object.keys(c.chains).forEach(function(g){ c.chains[g].forEach(function(m){ if(allm.indexOf(m)<0) allm.push(m); }); });
-  h+='<div class="card"><div class="card-h"><b>失败了怎么办</b>'+
+  h+='<div class="card" data-oc="失败了怎么办"><div class="card-h"><b>失败了怎么办</b>'+
       '<span class="grow"></span><span class="dim2" style="font-size:11.5px">模型失败后先歇一会儿再试它</span></div>'+
     '<div class="card-b">'+
       row("连续失败几次才冷却","2 = 连着挂两次才歇（默认，抖一下不至于少一个能用的人）；1 = 挂一次就歇","fail_threshold","次")+
@@ -1465,7 +1504,7 @@ function viewSettings(){
     '</div></div>';
 
   var ccs=c.concurrency_by_member||{};
-  h+='<div class="card"><div class="card-h"><b>并发上限</b>'+
+  h+='<div class="card" data-oc="并发上限"><div class="card-h"><b>并发上限</b>'+
       '<span class="grow"></span><span class="dim2" style="font-size:11.5px">同时有几个请求能打同一个模型</span></div>'+
     '<div class="card-b">'+
       '<div class="hint" style="margin-bottom:10px">有些模型（尤其免费额度那几家）不支持同时跑两个请求，'+
@@ -1497,7 +1536,7 @@ function viewSettings(){
         '</div>':'')+
     '</div></div>';
 
-  h+='<div class="card"><div class="card-h"><b>测速</b><span class="grow"></span>'+
+  h+='<div class="card" data-oc="测速"><div class="card-h"><b>测速</b><span class="grow"></span>'+
       '<span class="dim2" style="font-size:11.5px">量「输出 token ÷ 整轮耗时」</span></div>'+
     '<div class="card-b">'+
       row("测速请求最多输出","测速就是发一个极小的请求让它数 20 个数。越小越省额度；"+
@@ -1518,7 +1557,7 @@ function viewSettings(){
   // 有的模型能用但慢（有的免费渠道开口要 60 秒）。全局首字超时是 45 秒（流式），
   // 它必然被掐死；而「测试」按钮走非流式、等得更久——于是"测试能通、真用就挂"。
   var tbm=c.timeout_by_member||{};
-  h+='<div class="card"><div class="card-h"><b>慢模型的耐心值</b>'+
+  h+='<div class="card" data-oc="慢模型的耐心值"><div class="card-h"><b>慢模型的耐心值</b>'+
       '<span class="grow"></span><span class="dim2" style="font-size:11.5px">默认跟随全局，只给慢的单独放宽</span></div>'+
     '<div class="card-b">'+
       '<div class="hint" style="margin-bottom:10px">全局首字超时是 <b>'+esc(c.silent_timeout)+' 秒</b>（流式）/<b>'+
@@ -1547,7 +1586,7 @@ function viewSettings(){
   // ---- 高级（低频、偏技术，折叠起来） ----
   // 展开状态由 S.advOpen 托管：轮询每 5 秒把 #view 整个重建一次，不托管的话
   // 用户刚展开、读着读着就自己收回去了（原生 details 的 open 只活在这一份 DOM 上）。
-  h+='<div class="card"><div class="card-h"><b>高级</b><span class="grow"></span>'+
+  h+='<div class="card" data-oc="高级"><div class="card-h"><b>高级</b><span class="grow"></span>'+
       '<span class="dim2" style="font-size:11.5px">低频、偏技术，不确定就别动</span></div>'+
     '<div class="card-b"><details id="advbox"'+advOpenAttr()+'><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">展开看（12 项）</summary>'+
       '<div style="margin-top:14px">'+
@@ -1604,7 +1643,7 @@ function viewSettings(){
         '</details>'+
       '</div></details></div></div>';
 
-  h+='<div class="card"><div class="card-h"><b>隐私</b></div><div class="card-b">'+
+  h+='<div class="card" data-oc="隐私"><div class="card-h"><b>隐私</b></div><div class="card-b">'+
     '<div class="field"><label>调用记录里「问的什么」怎么显示</label>'+
       '<div class="seg">'+
         '<button data-act="seg" '+P("show_prompt")+' data-val="short" class="'+(c.show_prompt==="short"?"on":"")+'">只显示前 6 个字</button>'+
@@ -1706,7 +1745,7 @@ function stopRawlog(){
 /* ---------------- 数据 ---------------- */
 function viewData(){
   var m=S.meta, st=S.state;
-  var h='<div class="card"><div class="card-h"><b>配置文件</b></div><div class="card-b">'+
+  var h='<div class="card" data-oc="配置文件"><div class="card-h"><b>配置文件</b></div><div class="card-b">'+
     '<div class="field"><label>位置</label>'+
       '<div style="display:flex;gap:8px"><input class="inp mono" readonly value="'+esc(m.path)+'">'+
       '<button class="btn" data-act="copy" data-text="'+esc(m.path)+'">复制</button></div>'+
@@ -1718,7 +1757,7 @@ function viewData(){
     '<div class="note warn" style="margin-top:12px"><span><b>下载的文件里有明文密钥。</b>自己留底可以，别发到群里或传到网盘。</span></div>'+
   '</div></div>';
 
-  h+='<div class="card"><div class="card-h"><b>运行状态</b></div><div class="card-b">'+
+  h+='<div class="card" data-oc="运行状态"><div class="card-h"><b>运行状态</b></div><div class="card-b">'+
     '<table><tr><th>项目</th><th>值</th></tr>'+
     '<tr><td>监听地址</td><td class="mono">127.0.0.1:'+((st&&st.port)||S.cfg.listen_port)+'</td></tr>'+
     '<tr><td>已运行</td><td>'+dur((st&&st.uptime)||0)+'</td></tr>'+
@@ -2351,6 +2390,11 @@ function syncMemIndex(box){
 }
 function initSortable(){
   if(!window.Sortable) return;
+  initMemSortable();
+  initOutlineSortable();
+}
+function initMemSortable(){
+  if(!window.Sortable) return;
   [].forEach.call(document.querySelectorAll("[data-grpcard] .card-b"), function(box){
     if(box.dataset.sortable==="1") return;
     box.dataset.sortable="1";
@@ -2401,6 +2445,86 @@ function initSortable(){
   });
 }
 
+/* ---------------- 右侧浮动目录 ----------------
+   每页的卡片在渲染时标上 data-oc（目录名）。这里按 DOM 顺序生成目录条目、
+   监听滚动把「我现在在哪」亮出来。点条目滚过去并闪一下（复用 .flash）。
+   供应商页的条目带把手能拖：拖完把供应商卡片 DOM 也挪到一致的位置，
+   新顺序写 localStorage。运行日志页是实时大表，不进目录。 */
+function buildOutline(){
+  var nav=document.getElementById("outline");
+  if(!nav) return;
+  var items=[].slice.call(document.querySelectorAll("[data-oc]"));
+  if(!items.length){ nav.classList.remove("show"); nav.innerHTML=""; return; }
+  var canDrag=(S.tab==="providers");
+  var h='<div class="oh">本页目录</div><div class="olist">';
+  items.forEach(function(el,i){
+    el.dataset.oci=i;
+    h+='<a data-oci="'+i+'">'+
+         (canDrag && el.dataset.pvcard?'<span class="ogrip" title="按住拖动，换供应商的显示位置">⋮⋮</span>':'')+
+         '<span>'+esc(el.dataset.oc)+'</span></a>';
+  });
+  h+='</div>';
+  nav.innerHTML=h;
+  nav.classList.add("show");
+  syncOutline();
+  initOutlineSortable();
+}
+function syncOutline(){
+  var nav=document.getElementById("outline");
+  if(!nav || !nav.classList.contains("show")) return;
+  var links=nav.querySelectorAll(".olist a");
+  var best=-1, bestTop=-Infinity;
+  var line=window.innerHeight*0.35;   // 视口上 1/3 处算「正在看」的分界
+  [].forEach.call(document.querySelectorAll("[data-oc]"),function(el){
+    var t=el.getBoundingClientRect().top;
+    if(t<=line && t>bestTop){ bestTop=t; best=+el.dataset.oci; }
+  });
+  if(best<0) best=0;   // 还没滚进内容，就亮第一个
+  [].forEach.call(links,function(a,i2){ a.classList.toggle("on", i2===best); });
+}
+/* 点目录跳过去并闪一下：复用报错定位那套 .flash，不用另写一套高亮 */
+document.addEventListener("click", function(ev){
+  var a=ev.target.closest && ev.target.closest("#outline .olist a");
+  if(!a) return;
+  ev.preventDefault();
+  var el=document.querySelector('[data-oc][data-oci="'+a.dataset.oci+'"]');
+  if(!el) return;
+  el.scrollIntoView({block:"start",behavior:"smooth"});
+  el.classList.add("flash");
+  setTimeout(function(){ el.classList.remove("flash"); }, 1600);
+});
+function initOutlineSortable(){
+  var list=document.querySelector("#outline .olist");
+  if(!list || !window.Sortable || S.tab!=="providers" || list.dataset.sortable==="1") return;
+  list.dataset.sortable="1";
+  new Sortable(list, {
+    handle: ".ogrip",
+    draggable: "a",
+    animation: 150,
+    ghostClass: "sortable-ghost",
+    chosenClass: "sortable-chosen",
+    onStart: function(){ document.body.classList.add("drag-sorting"); },
+    onEnd: function(evt){
+      document.body.classList.remove("drag-sorting");
+      var from=evt.oldIndex, to=evt.newIndex;
+      if(from===to || from==null || to==null) return;
+      // 目录按卡片顺序生成，目录里 index 就是卡片 index
+      var cards=[].slice.call(document.querySelectorAll("[data-pvcard]"));
+      var moved=cards[from];
+      if(!moved) return;
+      var names=cards.slice();
+      names.splice(to,0,names.splice(from,1)[0]);
+      saveProvOrder(names.map(function(c){ return c.dataset.pvcard; }));
+      // 真实卡片跟着挪到同一位置（Sortable 已经把目录里的 <a> 挪好了）
+      var ref=cards[to];
+      if(ref && to<from) moved.parentNode.insertBefore(moved, ref);
+      else if(ref) moved.parentNode.insertBefore(moved, ref.nextSibling);
+      buildOutline();   // 重建目录：卡片顺序变了，data-oci 得重排
+      toast("显示位置已调整（只影响这一页的排列，不影响路由，不用保存）","ok");
+    }
+  });
+}
+window.addEventListener("scroll", function(){ syncOutline(); },{passive:true});
 
 document.addEventListener("mousedown", function(ev){
   // 输入框已经持焦点时再点它不会触发 focusin，得靠 mousedown 把列表拉出来
