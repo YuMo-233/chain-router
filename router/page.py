@@ -1590,7 +1590,8 @@ function viewSettings(){
         return '<span class="chip" style="cursor:default">'+esc(dispName(m))+' → 同时最多 '+esc(ccs[m])+' 个'+
           '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-cc" data-member="'+esc(m)+'" title="删掉这条手填上限，改回不限（自己学到的值不受影响）">删除</button></span>';
       }).join("")+'</div>':'')+
-      (S.state&&S.state.concur&&Object.keys(S.state.concur).length?
+      (S.state&&S.state.concur&&Object.keys(S.state.concur).some(function(m){
+          return (S.state.concur[m]||{}).src==="auto"; })?
         '<div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--line2)">'+
         '<div class="hint" style="margin-bottom:6px">路由自己学到的（观察撞车得来，不进配置文件）：</div>'+
         Object.keys(S.state.concur).map(function(m){
@@ -1981,13 +1982,21 @@ function autoSpdTitle(a){
 }
 function concurTag(m){
   var all=(S.state&&S.state.concur)||{};
-  var v=all[m];
-  if(!v||!v.cap) return "";
-  var inf=v.inflight||0;
-  var label=(v.src==="auto"?"并发 ":"并发 ")+inf+"/"+v.cap+(v.src==="auto"?"（自动）":"（手填）");
-  var cls=(inf>=v.cap)?"tag warn":"tag plain";
-  var tip="同时最多允许 "+v.cap+" 个请求打它，现在 "+inf+" 个在跑。";
-  if(v.src==="auto") tip+="这是路由自己学到的上限（观察撞车得来，不进配置文件）。";
+  var v=all[m]||{};
+  var inf=parseInt(v.inflight,10)||0;
+  var cap=parseInt(v.cap,10)||0;
+  var src=v.src||"none";
+  // 上限还没出来（没手填、路由也还没自学到，cap=0 即「不限」）也别整块藏掉：
+  // 显示成「并发 现在几个在跑 / -」，- 就是上限未知。以前这里 return "" 直接不显示，
+  // 看不出这个模型此刻到底有几个请求正打在它身上。
+  if(!cap){
+    var tip0="还没填/学到并发上限（空着＝不限）。现在 "+inf+" 个请求正打在它身上。";
+    return '<span class="tag plain" title="'+esc(tip0)+'">'+esc("并发 "+inf+"/-")+'</span>';
+  }
+  var label="并发 "+inf+"/"+cap+(src==="auto"?"（自动）":"（手填）");
+  var cls=(inf>=cap)?"tag warn":"tag plain";
+  var tip="同时最多允许 "+cap+" 个请求打它，现在 "+inf+" 个在跑。";
+  if(src==="auto") tip+="这是路由自己学到的上限（观察撞车得来，不进配置文件）。";
   if(v.why) tip+="\n学到它的原因："+v.why;
   return '<span class="'+cls+'" title="'+esc(tip)+'">'+esc(label)+'</span>';
 }
