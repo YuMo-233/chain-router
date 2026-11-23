@@ -1726,7 +1726,12 @@ class Handler(BaseHTTPRequestHandler):
                         # ---- 最终失败：记账 + 降权/冷却 ----
                         if exc is not None:
                             ra = retry_after_of(exc)
-                            if ra is not None and ra >= 0:
+                            # 风控不吃上游的 Retry-After：封禁类文案带什么秒数都
+                            # 是拍脑袋的，统一走 settle() 吃风控自己的 10 分钟→6 小时曲线
+                            if kind == "risk":
+                                HEALTH.settle(member, False, kind, reason, tok,
+                                              cfg=self.cfg, inflight=inf0)
+                            elif ra is not None and ra >= 0:
                                 # Retry-After: 0 的意思是"马上可以再试"，按 1 秒放行；
                                 # 以前 if ra: 会把 0 当成"没给"，回退去走指数表。
                                 HEALTH.hold(member, max(1, ra), kind, reason, tok=tok)
@@ -2302,6 +2307,9 @@ class Handler(BaseHTTPRequestHandler):
                     # 认出来才能走裁剪重试，别跟 HTTPError 头部路径行为分裂
                     if (not sk or sk == "request") and is_context_exceeded(msg):
                         sk = "context"
+                    # 风控最优先：枚举说 transient、正文却在说封禁/违规时按风控走
+                    if sk != "context" and (sk == "risk" or is_risk_text(msg)):
+                        sk = "risk"
                     if not started:
                         return False, msg, sk or classify_text(msg)
                     # 已经发过 200、字也吐出去了，换不了人。但能把上游的原话

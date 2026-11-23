@@ -92,6 +92,75 @@ check("全在冷却但两种硬原因混着 → 降级（strict）",
       worst_kind(["quota", "missing"], "", strict=True) == "transient")
 check("超长信号不被压掉", worst_kind(["request"], "context") == "context")
 
+print("---- 风控：识别与优先级 ----")
+# 用户实测那句（付费中转回 502）：老代码当 transient，只降权不记故障，5 秒后又撞
+RISK_SAMPLE = ("HTTP 502 raccoon: 系统检测到当前账号存在异常调用，模型调用功能已暂时受限。"
+               "请稍后重试；如仍未恢复，或你认为是误判，请点击左下角头像，选择「问题反馈」提交说明。")
+check("真实样本：502 + 账号异常/受限 → risk",
+      kind_of(502, json.dumps({"error": {"message": RISK_SAMPLE}}, ensure_ascii=False)) == "risk",
+      kind_of(502, json.dumps({"error": {"message": RISK_SAMPLE}}, ensure_ascii=False)))
+check("裸词：账号被封禁", kind_of(500, '{"error":{"message":"该账号已被封禁"}}') == "risk")
+check("裸词：内容违规", kind_of(400, '{"error":{"message":"内容违规，已拦截"}}') == "risk")
+check("裸词：敏感词", kind_of(400, '{"error":{"message":"提示词含敏感词"}}') == "risk")
+check("英文：policy violation", kind_of(400, '{"error":{"message":"Content policy violation detected"}}') == "risk")
+check("英文：banned", kind_of(403, '{"error":{"message":"This account has been banned"}}') == "risk")
+check("正则夹字：账号存在风险", kind_of(502, '{"error":{"message":"你的账号存在风险，已暂停服务"}}') == "risk")
+check("正则夹字：检测到异常登录", kind_of(502, '{"error":{"message":"检测到异常登录行为"}}') == "risk")
+check("风控优先于 auth：401 里也写着封禁 → risk",
+      kind_of(401, '{"error":{"message":"账号被封禁，无法使用"}}') == "risk")
+check("风控优先于 quota：429 里写着违规 → risk",
+      kind_of(429, '{"error":{"message":"因内容违规，额度已被冻结"}}') == "risk")
+check("风控优先于 transient：503 里写着停用 → risk",
+      kind_of(503, '{"error":{"message":"账号已停用"}}') == "risk")
+check("枚举 account_deactivated → risk",
+      kind_of(401, '{"error":{"type":"account_deactivated"}}') == "risk")
+check("枚举 content_policy_violation → risk",
+      kind_of(400, '{"error":{"type":"content_policy_violation"}}') == "risk")
+check("ERROR_TYPE_MAP account_deactivated 归 risk",
+      ERROR_TYPE_MAP.get("account_deactivated") == "risk")
+check("ERROR_TYPE_MAP content_policy_violation 归 risk",
+      ERROR_TYPE_MAP.get("content_policy_violation") == "risk")
+# 反面：别误伤
+check("反面：余额不足仍是 quota", kind_of(402, '{"error":{"message":"余额不足，请充值"}}') == "quota")
+check("反面：密钥无效仍是 auth", kind_of(401, '{"error":{"message":"invalid api key"}}') == "auth")
+check("反面：上下文超长仍是 context",
+      kind_of(400, '{"error":{"message":"maximum context length exceeded"}}') == "context")
+check("反面：普通 500 仍是 transient", kind_of(500, '{"error":{"message":"internal error"}}') == "transient")
+# 投票与排序
+check("风控投票排第一（其余按原顺序）",
+      worst_kind(["quota", "risk"]) == "risk")
+check("全在冷却、全是风控 → 照实说（strict）",
+      worst_kind(["risk", "risk"], "", strict=True) == "risk")
+check("风控混别的硬原因 → 降级（strict，503）",
+      worst_kind(["risk", "quota"], "", strict=True) == "transient")
+
+print("---- 风控：冷却曲线与阈值绕过 ----")
+from router.health import cooldown_wait, fail_threshold  # noqa: E402
+
+check("风控起始 600 秒", cooldown_wait({}, "x/m", "risk", 1) == 600)
+check("风控第二次 1200 秒", cooldown_wait({}, "x/m", "risk", 2) == 1200)
+check("风控封顶 21600 秒", cooldown_wait({}, "x/m", "risk", 20) == 21600)
+check("普通类别仍从阈值算起：quota 挂 1 次还没到阈值",
+      cooldown_wait({}, "x/m", "quota", 1) == 15)
+
+
+def _risk_freeze_once():
+    """一次风控就要冻结，不能等第 2 次。"""
+    state.CONFIG.clear()
+    state.CONFIG.update({"chains": {"g": ["fake/m1"]}, "providers": {},
+                         "fail_threshold": 2})
+    hh = Health()
+    hh.settle("fake/m1", False, "risk", "账号被封禁", None, cfg=state.CONFIG, inflight=1)
+    snap = hh.snapshot()["fake/m1"]
+    return snap
+
+
+_snap = _risk_freeze_once()
+check("风控一次命中就冻结（不等 fail_threshold=2）",
+      _snap["left"] >= 590, _snap)
+check("风控冻结期间 cooling=True（页面红灯）", _snap.get("cooling") is True, _snap)
+check("风控冻结期间 avoid=False（不是黄灯避让）", _snap.get("avoid") is False, _snap)
+
 print("---- 避让徽标 ----")
 state.CONFIG.clear()
 state.CONFIG.update({"chains": {"g": ["fake/m1"]}, "providers": {}})
@@ -140,6 +209,12 @@ class Up(BaseHTTPRequestHandler):
                                        "type": "insufficient_quota"}})
         elif model == "mis":
             self._send(404, {"error": {"message": "model not found"}})
+        elif model in ("risk", "risk2"):
+            # 用户实测原话：502 + 风控文案，老代码当 transient，5 秒后又去撞
+            self._send(502, {"error": {"message":
+                "系统检测到当前账号存在异常调用，模型调用功能已暂时受限。"
+                "请稍后重试；如仍未恢复，或你认为是误判，请点击左下角头像，"
+                "选择「问题反馈」提交说明。"}})
         else:
             self._send(200, {"id": "x", "object": "chat.completion",
                              "choices": [{"index": 0, "message": {"role": "assistant",
@@ -177,6 +252,8 @@ cfg = {
     "providers": {"fake": {"base": "http://127.0.0.1:%d/v1" % UP_PORT, "key": "k"}},
     "chains": {"mix": ["fake/throttle", "fake/pay", "fake/noquota"],
                "allq": ["fake/noquota", "fake/pay"],
+               "risk": ["fake/risk"],
+               "riskq": ["fake/risk2", "fake/pay"],
                "one": ["fake/mis"]},
     "default_chain": "mix",
 }
@@ -273,6 +350,23 @@ try:
           (body2.get("error") or {}).get("type") == "insufficient_quota",
           (body2.get("error") or {}).get("type"))
     check("没钱也带 Retry-After", bool(hdr2.get("Retry-After")), hdr2.get("Retry-After"))
+
+    print("---- 端到端：整组风控 → 403 ----")
+    code4, body4, hdr4 = ask("risk")
+    err4 = body4.get("error") or {}
+    check("风控回 403（让 SDK 停下，人来处理账号）", code4 == 403, code4)
+    check("枚举是 risk_control", err4.get("type") == "risk_control", err4.get("type"))
+    check("x-router-error-kind 是 risk", hdr4.get("x-router-error-kind") == "risk",
+          hdr4.get("x-router-error-kind"))
+    check("风控不带 Retry-After（等再久也没用）",
+          not hdr4.get("Retry-After"), hdr4.get("Retry-After"))
+
+    print("---- 端到端：风控混余额（真打出去的那条路）----")
+    code5, body5, hdr5 = ask("riskq")
+    check("风控排第一 → 403（KIND_RANK 定风控最优先）", code5 == 403, code5)
+    check("枚举是 risk_control",
+          (body5.get("error") or {}).get("type") == "risk_control",
+          (body5.get("error") or {}).get("type"))
 
     print("---- 端到端：模型下架 ----")
     code3, body3, hdr3 = ask("one")

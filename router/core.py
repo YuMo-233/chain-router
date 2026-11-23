@@ -406,8 +406,23 @@ def client_wants_stream(body):
 
 # ------------------------------------------------------------ 错误文案识别
 
-# 顺序有意义：先鉴权，再额度，再模型缺失，再请求问题，最后才是临时故障
+# 顺序有意义：风控最先（它和别的词撞车时永远优先），再鉴权，再额度，
+# 再模型缺失，再请求问题，最后才是临时故障。
 ERROR_WORDS = [
+    # 风控：平台/账号不让你过了。跟 quota 的区别是「等多久都白搭，要么换家、
+    # 要么去申诉」；跟 request 的区别是「不是你参数写错了」。
+    ("risk", ("封禁", "封号", "被封", "封停", "冻结", "拉黑", "黑名单",
+              "风控", "风险控制", "账号存在风险", "账号异常", "账号存在异常",
+              "停用", "禁用", "被限制", "限制使用", "限制访问", "受限",
+              "违规", "涉嫌违规", "违规内容", "违规词", "敏感词", "敏感内容",
+              "内容审查", "安全审核", "审核不通过", "未通过审核", "内容安全",
+              "拦截", "被拦截", "拒绝访问",
+              # 从 request 搬来的：平台审核不给你过，换家还有救，按风控冷却
+              "审核", "content policy", "content filter", "safety system",
+              "banned", "suspended", "account disabled", "deactivated",
+              "risk control", "blacklisted", "blacklist", "blocked",
+              "policy violation", "prohibited", "moderation", "unsafe content",
+              "harmful content", "account flagged", "account restricted")),
     ("auth", ("invalid api key", "unauthorized", "authentication failed", "no permission",
               "token expired", "token invalid", "invalid token", "expired",
               "密钥", "未授权", "无权访问", "过期")),
@@ -416,8 +431,7 @@ ERROR_WORDS = [
                "余额", "额度", "积分", "欠费", "已用完")),
     ("missing", ("model not found", "does not exist", "no available", "not supported",
                  "unsupported model", "模型不存在", "无可用", "不支持该模型")),
-    ("request", ("context length", "maximum context", "too long", "content policy",
-                 "content filter", "safety system", "审核", "上下文长度")),
+    ("request", ("context length", "maximum context", "too long", "上下文长度")),
     ("transient", ("rate limit", "too many requests", "overloaded", "temporarily",
                    "bad gateway", "service unavailable", "timeout",
                    "限流", "繁忙", "不可用", "频繁", "饱和", "过载", "访问量过大")),
@@ -469,6 +483,10 @@ SOFT_END = "了的吗呢吧啊"
 #   Anthropic {"type": "error", "error": {"type": "overloaded_error"}}
 # 客户端把错误染成红字，认的也是这套枚举，不是正文里写了什么。
 ERROR_TYPE_MAP = {
+    # 风控（平台/账号不给你过：换家或申诉。一次就冻，不占 fail_threshold）
+    "account_deactivated": "risk", "account_suspended": "risk",
+    "account_banned": "risk", "content_policy_violation": "risk",
+    "risk_control": "risk", "policy_violation": "risk",
     # 额度（真没钱：改 key / 充值才能解决，客户端停下来才是对的）
     "insufficient_quota": "quota", "quota_exceeded": "quota", "billing_hard_limit_reached": "quota",
     "free_usage_limit": "quota", "payment_required": "quota",
@@ -477,14 +495,14 @@ ERROR_TYPE_MAP = {
     "rate_limit_exceeded": "transient", "rate_limit_error": "transient", "rate_limit": "transient",
     # 鉴权
     "authentication_error": "auth", "invalid_api_key": "auth", "permission_error": "auth",
-    "insufficient_permissions": "auth", "account_deactivated": "auth",
+    "insufficient_permissions": "auth",
     "invalid_authentication": "auth", "unauthorized": "auth", "forbidden": "auth",
     # 模型不存在
     "model_not_found": "missing", "not_found_error": "missing", "does_not_exist": "missing",
     # 请求本身的问题
     "invalid_request_error": "request", "invalid_request": "request",
     "context_length_exceeded": "request", "request_too_large": "request",
-    "content_policy_violation": "request", "validation_error": "request",
+    "validation_error": "request",
     # 临时故障
     "server_error": "transient", "api_error": "transient", "internal_server_error": "transient",
     "overloaded_error": "transient", "service_unavailable": "transient",
@@ -551,11 +569,59 @@ def hard_quota_text(text):
     return any(w in low for w in HARD_QUOTA_MARKS)
 
 
-def classify_text(text):
+# 风控文案常把关键词拆开写：「账号存在异常」「检测到当前账号…受限」
+# 「内容涉嫌违规」。纯子串匹配在中间夹字时会漏，所以补几条宽松正则。
+# 只认这几种固定句式，其余仍靠上面的裸词——正则写太宽会把正常回答吞掉。
+RISK_RE = (
+    re.compile(r"账号.{0,8}(异常|受限|限制|风险|封禁|封停|停用|禁用|锁定)"),
+    re.compile(r"账户.{0,8}(异常|受限|限制|风险|封禁|封停|停用|禁用|锁定)"),
+    re.compile(r"检测到.{0,12}(异常|违规|风险|恶意)"),
+    re.compile(r"内容.{0,6}(违规|敏感|不安全)"),
+    re.compile(r"功能.{0,6}(受限|被限制|已停用|已关闭)"),
+    re.compile(r"account.{0,20}(restricted|suspended|banned|disabled)"),
+    re.compile(r"(request|api|key|account).{0,20}(blocked|flagged|rejected)"),
+)
+
+# 用户自定义风控词：config.json 的 risk_marks_extra 是一个字符串数组，
+# 以后遇到新写法直接往里加，不用改代码。读的时候现拼，配置热加载后立即生效。
+RISK_EXTRA_KEY = "risk_marks_extra"
+
+
+def risk_marks_extra(cfg):
+    """配置里追加的风控词。写错（不是数组/混进非字符串）就当没写。"""
+    v = ((cfg if cfg is not None else CONFIG) or {}).get(RISK_EXTRA_KEY)
+    if not isinstance(v, (list, tuple)):
+        return ()
+    return tuple(x.strip().lower() for x in v if isinstance(x, str) and x.strip())
+
+
+def is_risk_text(text, cfg=None):
+    """这段「上游已经明确报错」的文案，是不是风控/封禁。
+
+    规矩：只在报错口子（HTTP 非 2xx、流内 error、200 包 error 体）里调它，
+    模型的正常正文（包括礼貌拒答）永不经过这里，从根上避免误伤。
+    """
+    low = (text or "").lower()
+    if not low:
+        return False
+    if any(w in low for w in risk_marks_extra(cfg)):
+        return True
+    for k, words in ERROR_WORDS:
+        if k == "risk" and any(w in low for w in words):
+            return True
+    return any(r.search(low) for r in RISK_RE)
+
+
+def classify_text(text, cfg=None):
     low = (text or "").lower()
     for kind, words in ERROR_WORDS:
         if any(w in low for w in words):
             return kind
+    # 裸词没命中，再给风控的夹字正则一次机会（其余类别没有正则兜底）
+    if any(r.search(low) for r in RISK_RE):
+        return "risk"
+    if any(w in low for w in risk_marks_extra(cfg)):
+        return "risk"
     return "other"
 
 
@@ -660,6 +726,9 @@ def judge(data):
             return False, "context", msg
         # 上游自己说了 type/code，就不用猜文本了
         kind = kind_from_error_obj(err) or classify_text(msg)
+        # 风控最优先：结构体 type 说是 risk、或正文含风控词
+        if kind == "risk" or is_risk_text(msg):
+            return False, "risk", msg
         return False, kind, msg
     choices = data.get("choices")
     if not choices:
@@ -748,6 +817,13 @@ def classify_exc(err):
                           or kind_from_error_obj(obj))
         except Exception:
             pass
+
+        # 风控最优先：跟 auth/quota/transient 撞车时永远归风控。
+        # 用户实测：付费中转回 502 +「系统检测到当前账号存在异常调用」，
+        # 老代码当 transient 只降权不记故障，5 秒后又去撞，等于没识别。
+        # 只在这个「上游已明确报错」的口子里认，正常正文永不经过这里。
+        if struct == "risk" or is_risk_text(body):
+            return "risk", "HTTP %d 风控/账号受限" % err.code
 
         if err.code in (401, 403):
             return "auth", "HTTP %d" % err.code
@@ -1020,25 +1096,26 @@ class ClientGone(Exception):
 
 # 错误类别 → 客户端认识的形状。状态码别乱给：429 让 SDK 退避，401 让人去改
 # key，404 让人知道模型下架了。一律 502 的话，用户只能看到"服务器错误"。
-KIND_TO_TYPE = {"quota": "insufficient_quota", "auth": "authentication_error",
+KIND_TO_TYPE = {"risk": "risk_control", "quota": "insufficient_quota", "auth": "authentication_error",
                 "missing": "model_not_found", "request": "invalid_request_error",
                 "transient": "server_error", "other": "upstream_error",
                 "context": "context_length_exceeded"}
-KIND_TO_CODE = {"quota": 429, "auth": 401, "missing": 404, "request": 400,
+KIND_TO_CODE = {"risk": 403, "quota": 429, "auth": 401, "missing": 404, "request": 400,
                 "transient": 503, "other": 502, "context": 400}
 
 
 # 一个组里几个成员同时坏，回给客户端哪个原因？
-# 原则：挑最能指导下一步动作的那个。额度用尽要退避，key 错了要去改，
-# 模型没了要改配置——这三种都比"服务器打了个嗝"更该被看见。
+# 原则：挑最能指导下一步动作的那个。风控要人去申诉/换号，额度用尽要退避，
+# key 错了要去改，模型没了要改配置——这些都比"服务器打了个嗝"更该被看见。
+# risk 排第一：它最需要人动手（申诉/换号），不应被 503 掩盖。
 # context 排在 request 旁边：超长也是请求属性，但换人可能有救（窗口更大的成员）。
-KIND_RANK = ["auth", "quota", "missing", "request", "context", "transient", "other"]
+KIND_RANK = ["risk", "auth", "quota", "missing", "request", "context", "transient", "other"]
 
 # 这几种失败一旦出现，同一个成员在本次请求里就不该再敲第二遍：不是它这一下
 # 状态不好，而是「换 key / 换配置 / 换请求」才能解决。回头重扫时跳过它们，
 # 既不浪费额度，也不会把 429 越撞越高。context 故意不在里面——超长是裁剪后
 # 还能重试的，跳过了裁剪重试就永远轮不到。
-NO_RETRY_KINDS = ("auth", "quota", "missing", "request")
+NO_RETRY_KINDS = ("risk", "auth", "quota", "missing", "request")
 
 
 # 超长（上下文窗口超限）的跨厂商识别字符串表——LiteLLM exception_mapping 同款思路。

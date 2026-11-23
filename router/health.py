@@ -27,6 +27,7 @@ from .core import *
 COOLDOWN_DEFAULT = {
     "quota":     {"base": 15,  "max": 180,  "mult": 2},   # 额度/429：免费池的限流窗口通常很短
     "auth":      {"base": 300, "max": 360,  "mult": 2},   # 401/403：换 key 之前怎么试都没用
+    "risk":      {"base": 600, "max": 21600, "mult": 2},  # 风控/封禁：等再久也白搭，要么换家、要么去申诉
     "transient": {"base": 15,  "max": 180,  "mult": 2},   # 网络、5xx
     "missing":   {"base": 60,  "max": 360,  "mult": 2},   # 404：模型下架了或地址多写了一层
     "request":   {"base": 10,  "max": 180,  "mult": 2},   # 400/422：请求本身上游不吃
@@ -75,7 +76,12 @@ def cooldown_wait(cfg, member, kind, fails):
         if isinstance(mu, (int, float)) and not isinstance(mu, bool) and mu > 0:
             mult = mu
     thr = fail_threshold(cfg)
-    n = min(max(0, int(fails) - thr), 6)    # 最多翻 6 次，再多就没意义了
+    # 风控特殊规则：一次命中就冻，绕过 fail_threshold。
+    # 风控是平台/账号级别的问题，等再久也不会自己好，必须换家或申诉。
+    if kind == "risk":
+        n = min(max(0, int(fails) - 1), 6)   # 从 1 开始计
+    else:
+        n = min(max(0, int(fails) - thr), 6)    # 最多翻 6 次，再多就没意义了
     try:
         wait = base * (mult ** n)
     except OverflowError:
@@ -115,7 +121,7 @@ CAP_MAX = 8              # 自学上限的天花板：再往上加没有意义�
 CAP_HEAL_EVERY = 5       # 连续成功几次把上限放宽一格
 CAP_MIN = 1
 
-# 这些类别在「多个请求同时在跑」时才可能是拥挤造成的。auth/missing/request
+# 这些类别在「多个请求同时在跑」时才可能是拥挤造成的。auth/missing/risk/request
 # 跟拥挤没关系，任何时候都是真故障。
 BUSY_KINDS = ("transient", "other")
 
@@ -125,7 +131,7 @@ BUSY_KINDS = ("transient", "other")
 #   demote  —— 降权到期时间。到期前排序靠后，但仍然可以被敲（队尾也是队里）
 #   until   —— 顺便歇几秒，让本次请求先去试别人，别原地再撞一次
 DEMOTE_AVOID = 5
-SOFT_KINDS = ("transient",)   # 只降权的类别；quota/auth/missing 是硬故障，照常冷却
+SOFT_KINDS = ("transient",)   # 只降权的类别；quota/auth/risk/missing 是硬故障，照常冷却
 
 
 def demote_seconds(cfg):
@@ -689,7 +695,9 @@ class Health(object):
                     return
                 st["fails"] += 1
                 thr = fail_threshold(cfg)
-                if st["fails"] < thr:
+                # 风控不占阈值：一次命中就冻。平台/账号级别的问题不会因为
+                # "再试一次"自己变好，多试只会多撞一次风控、把号越搞越黑。
+                if kind != "risk" and st["fails"] < thr:
                     # 还没到阈值：只记账、不冷却，下一个请求照常可以试它。
                     # 以前这里是"失败一次立刻冷却"，对偶发抖动的线路太狠了。
                     st["last"] = ("第 %d 次失败（连续 %d 次才冷却）：%s"
@@ -852,7 +860,7 @@ HEALTH = Health()
 
 # 「要人动手修」的硬故障。剩下的（transient/request/context/other）都属于
 # 「换个成员、或者过一会儿就好」的软故障。
-HARD_KINDS = ("auth", "quota", "missing")
+HARD_KINDS = ("auth", "quota", "risk", "missing")
 
 
 def worst_kind(kinds, last_kind="", strict=False):

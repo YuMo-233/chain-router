@@ -350,6 +350,11 @@ def normalize(cfg):
     if cd is not None and not isinstance(cd, dict):
         log("cooldown 要写成 {错误类型: {base,max,mult}} 的对象，已忽略")
         cfg.pop("cooldown", None)
+    # 追加风控词：硬编码词表之外的自定义触发词。写错就当没写，别让服务起不来
+    rme = cfg.get("risk_marks_extra")
+    if rme is not None and not isinstance(rme, (list, tuple)):
+        log("risk_marks_extra 要写成字符串数组，已忽略")
+        cfg.pop("risk_marks_extra", None)
     ob = cfg.get("cooldown_by_member")
     if ob is not None:
         if not isinstance(ob, dict):
@@ -594,6 +599,8 @@ UI_KEYS = ("listen_port", "listen_key", "providers", "chains", "aliases",
            "retry_rounds", "retry_wait", "retry_wait_mode", "demote_seconds",
            # 抖动时同一成员原地重试（2026-11-20 批四）
            "inline_retry", "inline_retry_wait",
+           # 风控词追加表（2026-11-23）
+           "risk_marks_extra",
            # 每个成员的耐心值 + 整组保险丝（2026-11-20 批三）
            "timeout_by_member", "chain_fuse")
 
@@ -741,6 +748,7 @@ def public_config():
         "concurrency_by_member": dict(CONFIG.get("concurrency_by_member") or {}),
         "fail_threshold": fail_threshold(CONFIG),
         "heal_on_success": CONFIG.get("heal_on_success") or "reset",
+        "risk_marks_extra": list(CONFIG.get("risk_marks_extra") or ()),
         "speed_max_tokens": speed_max_tokens(CONFIG),
         "speed_think_headroom": bool(CONFIG.get("speed_think_headroom")),
         # 下发实际生效值（clamp 过的），页面上看到的和真在跑的一致
@@ -1074,7 +1082,7 @@ def config_from_ui(raw, old):
         # 没带就沿用磁盘上的（脚本/旧页面提交不该把冷却表清回默认值）
         cd_in = old.get("cooldown") or {}
     cd_in = cd_in if isinstance(cd_in, dict) else {}
-    for k in ("quota", "auth", "transient", "missing", "request", "other"):
+    for k in ("risk", "quota", "auth", "transient", "missing", "request", "other"):
         v = cd_in.get(k)
         if not isinstance(v, dict):
             continue
@@ -1266,6 +1274,19 @@ def config_from_ui(raw, old):
     elif raw.get("timeout_by_member") is not None:
         # 页面主动清空了：别让磁盘上的旧值复活
         cfg.pop("timeout_by_member", None)
+
+    # 风控词追加表：页面没有输入框，元数据里下发的就是磁盘上的值，
+    # 页面保存时原样带回来，所以这两条路结果一致。别的脚本提交时如果
+    # 整个字段都没带（None），沿用旧值——UI_KEYS 收窄不能把用户手写的词抹掉。
+    rme = raw.get("risk_marks_extra")
+    if rme is None:
+        rme = old.get("risk_marks_extra")
+    if isinstance(rme, (list, tuple)):
+        words = [x.strip() for x in rme if isinstance(x, str) and x.strip()]
+        # 空数组也写回去：用户清空是有效意图，别让它变成"继承默认"。
+        # 但为了不把 config.json 撑脏，空表就不落盘了，读的时候当成没有。
+        if words:
+            cfg["risk_marks_extra"] = words
 
     return cfg, errs, warns
 

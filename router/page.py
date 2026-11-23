@@ -1105,7 +1105,7 @@ function tokCell(v, cls, x, label, est, missWhy){
   var why=(est?"上游没报输出 token，这是按字数估的，只当参考：":"")+label+" "+v+" token";
   return '<td class="'+k+'" title="'+esc(why)+'">'+(est?"≈":"")+s+'</td>';
 }
-var KIND_CN={quota:"额度用尽",auth:"密钥不对",transient:"网络/服务抖动",
+var KIND_CN={risk:"风控限制",quota:"额度用尽",auth:"密钥不对",transient:"网络/服务抖动",
              missing:"模型不存在",request:"请求被拒",context:"上下文超长",other:"其他"};
 /* 点开一行后长出来的灰底小表：这一轮内部到底试了谁、谁先倒、为什么换人。
    收起时一个字都不多占，表格宽度不变。 */
@@ -1679,7 +1679,8 @@ function viewSettings(){
         // 失败冷却：按类型三格 × 6 类，一屏塞不下，再折一层
         '<details style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">各种失败分别歇多久</summary>'+
           '<div class="hint" style="margin:10px 0 2px">按失败类型分别设置。起始＝第一次冷却多久，之后每多失败一次乘一次倍数，封顶是不管多少次都不超过这个值。</div>'+
-          '<div style="margin:0 0 8px"><button class="btn sm op" data-act="reset-cooldown" title="把上面 6 类×3 格全部填回出厂推荐值（不影响「单独给某个模型设冷却」那几条）">全部恢复默认</button></div>'+
+          '<div style="margin:0 0 8px"><button class="btn sm op" data-act="reset-cooldown" title="把上面 7 类×3 格全部填回出厂推荐值（不影响「单独给某个模型设冷却」那几条）">全部恢复默认</button></div>'+
+          cdRow("risk","风控 / 账号被限","上游说账号违规、被封、被限制。等再久也不会自己好，要么换家、要么去申诉")+
           cdRow("quota","额度用完 / 429","上游说你没额度了")+
           cdRow("auth","密钥不对 / 401、403","换 key 之前怎么试都没用")+
           cdRow("transient","网络 / 5xx","连不上、超时、上游 500")+
@@ -2305,7 +2306,7 @@ function localCheck(){
   if(!(Number(c.chain_timeout)>=0))
     e.push({msg:"「整组总时限」填 0 表示不限，填 0 或正数都行",tab:"settings",path:["chain_timeout"]});
   var cd=c.cooldown||{};
-  ["quota","auth","transient","other"].forEach(function(k){
+  ["risk","quota","auth","transient","missing","request","other"].forEach(function(k){
     var v=cd[k]; if(!v) return;
     [["base","起始秒数"],["max","封顶秒数"],["mult","倍数"]].forEach(function(f){
       var x=Number(v[f[0]]);
@@ -3056,7 +3057,7 @@ document.addEventListener("click", async function(ev){
   if(act==="reset-cooldown"){
     var cdd=S.meta.cooldown_defaults;
     if(!cdd){ toast("这版服务端没带冷却出厂值，重启一下服务再来","bad"); return; }
-    // 只填回 6 类 × 3 格；「单独给某个模型设冷却」那几条原样留着
+    // 只填回 7 类 × 3 格；「单独给某个模型设冷却」那几条原样留着
     var nb={};
     Object.keys(cdd).forEach(function(k){ nb[k]={base:cdd[k].base,max:cdd[k].max,mult:cdd[k].mult}; });
     c.cooldown=nb;
