@@ -1,0 +1,277 @@
+"""anthropic_compat：Anthropic Messages 协议与 OpenAI Chat 协议互转。
+
+协议细节全部交给 any-llm 的纯转换函数（它没有网络 IO），本模块只补它
+不管的三件事，避免自己手搓协议：
+
+  1. 字段名对齐：any-llm 认 reasoning 对象（{"reasoning":{"content":...}}），
+     本项目 think_delta 产出的是平铺字符串 reasoning_content / reasoning。
+  2. 流末收尾：any-llm 不生成 message_delta（stop_reason/usage）与 message_stop。
+  3. 错误格式：OpenAI 的 {"error":{...}} → Anthropic 的
+     {"type":"error","error":{...}}。
+
+any-llm 没装时 available() 返回 False，OpenAI 路径完全不受影响。
+"""
+
+import json
+
+_CACHE = {}
+
+
+def _load():
+    """惰性加载 any-llm 的转换函数。返回 dict，未安装返回 None。"""
+    if "m" in _CACHE:
+        return _CACHE["m"]
+    try:
+        from any_llm.utils.messages_compat import (
+            messages_params_to_completion_params as _req,
+            chat_completion_to_message_response as _resp,
+            chat_completion_chunk_to_message_stream_events as _chunk,
+            close_open_blocks as _close,
+            StreamingState as _state,
+        )
+        from any_llm.types.messages import MessagesParams as _mparams
+        from any_llm.types.completion import ChatCompletion as _comp
+        from any_llm.types.completion import ChatCompletionChunk as _chunkcls
+        _CACHE["m"] = {
+            "req": _req, "resp": _resp, "chunk": _chunk, "close": _close,
+            "state": _state, "mparams": _mparams, "comp": _comp,
+            "chunkcls": _chunkcls,
+        }
+    except Exception:
+        _CACHE["m"] = None
+    return _CACHE["m"]
+
+
+def available():
+    return _load() is not None
+
+
+# OpenAI finish_reason → Anthropic stop_reason
+_STOP_MAP = {
+    "stop": "end_turn",
+    "tool_calls": "tool_use",
+    "function_call": "tool_use",
+    "length": "max_tokens",
+    "content_filter": "refusal",
+}
+
+# OpenAI error.type → Anthropic error.type（Anthropic 只认这几类）
+_ERR_MAP = {
+    "invalid_request_error": "invalid_request_error",
+    "authentication_error": "authentication_error",
+    "permission_error": "permission_error",
+    "not_found_error": "not_found_error",
+    "rate_limit_error": "rate_limit_error",
+    "overloaded_error": "overloaded_error",
+    "api_error": "api_error",
+}
+
+
+def _fix_msg(msg):
+    """把 message/delta 里的平铺 reasoning 字符串包成 any-llm 认的 reasoning 对象。"""
+    if not isinstance(msg, dict):
+        return
+    rc = msg.get("reasoning_content")
+    if rc is not None and msg.get("reasoning") is None:
+        if isinstance(rc, str) and rc:
+            msg["reasoning"] = {"content": rc}
+    if isinstance(msg.get("reasoning"), str):
+        msg["reasoning"] = {"content": msg["reasoning"]}
+
+
+def _wrap_reasoning(obj):
+    """把平铺的 reasoning_content/reasoning 字符串包成 any-llm 认的 reasoning 对象。
+
+    就地修改，返回同一个对象。支持三种位置：顶层 message（少数上游）、
+    顶层 delta（SSE 帧）、choices[i].message（标准非流式响应）。
+    """
+    if not isinstance(obj, dict):
+        return obj
+    _fix_msg(obj.get("delta"))     # SSE：reasoning 在顶层 delta 里
+    _fix_msg(obj.get("message"))   # 顶层 message（非标准形状）
+    for ch in obj.get("choices") or []:
+        if isinstance(ch, dict):
+            _fix_msg(ch.get("message"))   # 标准 ChatCompletion 形状
+            _fix_msg(ch.get("delta"))     # 有些上游把 choices[i].delta 也这么给
+    return obj
+
+
+def _fill_defaults(data):
+    """补 any-llm 校验里必填、但上游有时不发的字段。
+
+    实测必填：id / created / model；非流式还要 usage.total_tokens。
+    缺了这些 pydantic 直接抛 ValidationError，整条响应会被静默退化回 OpenAI
+    格式——真实上游一般都给，但代理/自建上游常省略，容错比报错省事。
+    """
+    if not isinstance(data, dict):
+        return data
+    data.setdefault("id", "chatcmpl-anthropic-bridge")
+    data.setdefault("object", "chat.completion")
+    if not isinstance(data.get("created"), int):
+        data["created"] = 0
+    if not isinstance(data.get("model"), str) or not data.get("model"):
+        data["model"] = "unknown"
+    usage = data.get("usage")
+    if isinstance(usage, dict) and usage.get("total_tokens") is None:
+        p = usage.get("prompt_tokens") or usage.get("input_tokens") or 0
+        c = usage.get("completion_tokens") or usage.get("output_tokens") or 0
+        if isinstance(p, int) and isinstance(c, int):
+            usage["total_tokens"] = p + c
+    for ch in data.get("choices") or []:
+        if isinstance(ch, dict):
+            ch.setdefault("index", 0)
+    return data
+
+
+def anthropic_to_openai_request(body):
+    """Anthropic /v1/messages 请求体 → OpenAI ChatCompletions 请求体。
+
+    any-llm 返回的键名是 model_id，上游只认 model，这里改回来；
+    stream 字段 any-llm 不输出，按客户端原意补上。
+    """
+    m = _load()
+    if not m:
+        raise RuntimeError("any-llm 未安装，Anthropic 入口不可用")
+    params = m["mparams"].model_validate(body)
+    out = m["req"](params)
+    model = out.pop("model_id", None) or body.get("model") or ""
+    out["model"] = model
+    out["stream"] = bool(body.get("stream"))
+    return out
+
+
+def openai_to_anthropic_response(data):
+    """OpenAI ChatCompletion dict → Anthropic Message dict。"""
+    m = _load()
+    if not m:
+        raise RuntimeError("any-llm 未安装，Anthropic 入口不可用")
+    _wrap_reasoning(data)
+    _fill_defaults(data)
+    comp = m["comp"].model_validate(data)
+    msg = m["resp"](comp)
+    return msg.model_dump(exclude_none=True)
+
+
+def openai_error_type(kind):
+    """把本项目的错误类型（KIND_TO_TYPE 那套）映射成 Anthropic 的错误枚举。"""
+    return _ERR_MAP.get(str(kind or ""), "api_error")
+
+
+def error_to_anthropic(obj):
+    """OpenAI 风格错误体 → Anthropic 风格错误体。已经是 Anthropic 就原样返回。"""
+    if not isinstance(obj, dict) or "error" not in obj:
+        return obj
+    if obj.get("type") == "error":
+        return obj
+    err = obj.get("error") or {}
+    if not isinstance(err, dict):        # 有些错误是纯字符串
+        err = {"message": str(err)}
+    etype = err.get("type") or err.get("code") or ""
+    return {
+        "type": "error",
+        "error": {
+            "type": _ERR_MAP.get(str(etype), "api_error"),
+            "message": err.get("message") or "上游返回了错误，但没有说明原因",
+        },
+    }
+
+
+def _sse(ev_type, payload):
+    return ("event: %s\ndata: %s\n\n" % (
+        ev_type, json.dumps(payload, ensure_ascii=False))).encode("utf-8")
+
+
+class SSETranslator:
+    """OpenAI SSE 帧 → Anthropic SSE 事件的流式翻译器。
+
+    逐帧喂入 feed()，逐帧产出 Anthropic 事件字节。看到 [DONE] 时自动补
+    content_block_stop（未闭合块）+ message_delta + message_stop。
+    """
+
+    def __init__(self, model=""):
+        m = _load()
+        self.m = m
+        self.state = m["state"]() if m else None
+        if self.state is not None:
+            self.state.model = model or "unknown"
+        self._buf = b""          # 跨 feed 的残留字节（SSE 帧可能被切断）
+        self._stop = None        # 最后见到的 finish_reason 对应的 stop_reason
+        self._finished = False
+        self._model = model
+
+    def set_model(self, model):
+        self._model = model or self._model
+        if self.state is not None and model:
+            self.state.model = model
+
+    # ---- 单帧翻译 ----
+    def _frame(self, raw):
+        text = raw.decode("utf-8", "ignore").strip()
+        if not text.startswith("data:"):
+            return b""                      # 注释行 / event: 行，丢掉
+        payload = text[5:].strip()
+        if not payload:
+            return b""
+        if payload == "[DONE]":
+            return self.finish()
+        try:
+            d = json.loads(payload)
+        except Exception:
+            return b""
+        if not isinstance(d, dict):
+            return b""
+        if d.get("error"):
+            return _sse("error", error_to_anthropic(d))
+        _wrap_reasoning(d)
+        _fill_defaults(d)
+        for ch in d.get("choices") or []:
+            fr = ch.get("finish_reason")
+            if fr:
+                self._stop = _STOP_MAP.get(fr, "end_turn")
+        try:
+            chunk = self.m["chunkcls"].model_validate(d)
+            events = self.m["chunk"](chunk, self.state)
+        except Exception:
+            return b""                      # 单帧翻不动就算了，别把整条流搞断
+        out = b""
+        for ev in events:
+            out += _sse(ev.type, ev.model_dump(exclude_none=True))
+        return out
+
+    # ---- 对外接口 ----
+    def feed(self, data):
+        if not self.m or self._finished or not data:
+            return b""
+        self._buf += data
+        out = b""
+        while True:
+            i = self._buf.find(b"\n\n")
+            if i < 0:
+                break
+            raw, self._buf = self._buf[:i], self._buf[i + 2:]
+            out += self._frame(raw)
+            if self._finished:              # [DONE] 已处理，后面不用再翻
+                self._buf = b""
+                break
+        return out
+
+    def finish(self):
+        """补齐流末事件。幂等：已收尾返回空字节。"""
+        if not self.m or self._finished:
+            self._buf = b""
+            return b""
+        self._finished = True
+        out = b""
+        try:
+            for ev in self.m["close"](self.state):
+                out += _sse(ev.type, ev.model_dump(exclude_none=True))
+            out += _sse("message_delta", {
+                "type": "message_delta",
+                "delta": {"stop_reason": self._stop or "end_turn",
+                          "stop_sequence": None},
+                "usage": {"output_tokens": int(self.state.output_tokens or 0)},
+            })
+        except Exception:
+            pass
+        out += _sse("message_stop", {"type": "message_stop"})
+        return out

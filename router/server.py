@@ -23,6 +23,7 @@ from . import state
 from .core import *
 from .thinking import *
 from .thinking import _tag_prefix_len, _tag_prefix_len_any
+from . import anthropic_compat
 from .health import *
 from . import health        # 存并发自学值那个函数是下划线开头的，import * 带不出来
 from .speed import *
@@ -163,6 +164,11 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def write(self, data):
+        # Anthropic 客户端的流式响应：先把 OpenAI SSE 帧翻成 Anthropic 事件，
+        # 再写出去。translater 收到 [DONE] 时会自己补 message_delta + message_stop。
+        tr = getattr(self, "_anthropic_translator", None)
+        if tr is not None and data:
+            data = tr.feed(data)
         try:
             self.wfile.write(data)
             self.wfile.flush()
@@ -220,6 +226,18 @@ class Handler(BaseHTTPRequestHandler):
             raise ClientGone()
 
     def send_json(self, code, obj, headers=None):
+        if getattr(self, "_anthropic_mode", False):
+            try:
+                obj = anthropic_compat.openai_to_anthropic_response(obj)
+            except Exception:
+                # 转换失败时退化处理：至少把错误结构改成 Anthropic 的样子，
+                # 别让客户端解析炸掉
+                if isinstance(obj, dict) and "error" in obj:
+                    obj = anthropic_compat.error_to_anthropic(obj)
+            self.send_bytes(code, "application/json; charset=utf-8",
+                            json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+                            headers=headers)
+            return
         self.send_bytes(code, "application/json; charset=utf-8",
                         json.dumps(obj, ensure_ascii=False).encode("utf-8"), headers=headers)
 
@@ -269,6 +287,20 @@ class Handler(BaseHTTPRequestHandler):
             if extra.get("retry_after"):
                 headers["Retry-After"] = str(int(extra["retry_after"]))
         self.send_json(code, body, headers=headers)
+
+    def _anthropic_error(self, code, msg, kind=""):
+        """Anthropic 客户端专用的错误响应。
+
+        OpenAI 客户端认 {"error":{"message","type","code"}}，Anthropic 客户端认
+        {"type":"error","error":{"type","message"}}。类型枚举也不一样，
+        直接发 OpenAI 形状，Claude Code 之类的客户端只会报"未知错误"。
+        """
+        etype = anthropic_compat.openai_error_type(kind or "api_error")
+        self.send_bytes(code, "application/json; charset=utf-8",
+                        json.dumps({"type": "error",
+                                    "error": {"type": etype, "message": msg}},
+                                   ensure_ascii=False).encode("utf-8"),
+                        headers={"x-router-error-kind": kind or "upstream"})
 
     def authed(self):
         want = (CONFIG.get("listen_key") or "").strip()
@@ -979,16 +1011,14 @@ class Handler(BaseHTTPRequestHandler):
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
             return self.timeout_suggest()
-        if path != "/v1/chat/completions":
-            if path == "/v1/messages" or path == "/v1/responses":
-                # 别让人对着 404 猜是不是地址写错了。/v1/messages 是 Anthropic 的
-                # messages 协议（system 独立字段、content_block_delta 这些事件）；
-                # /v1/responses 是 OpenAI 官方主推的新接口（reasoning item、
-                # previous_response_id）——两个都没实现，只做 OpenAI Chat 那套。
-                return self.fail(501, "这里只实现了 OpenAI 接口（/v1/chat/completions），"
-                                      + ("Anthropic 的 /v1/messages" if path == "/v1/messages"
-                                         else "OpenAI 的 /v1/responses")
-                                      + " 没做。把客户端的接口格式切成 OpenAI Chat Completions 兼容就能用")
+        # /v1/messages 是 Anthropic Messages 协议，下面会翻译成 OpenAI 再进 chat()；
+        # /v1/responses 是 OpenAI 官方新接口，仍没做。
+        if path not in ("/v1/chat/completions", "/v1/messages"):
+            if path == "/v1/responses":
+                return self.fail(501, "这里只实现了 OpenAI 接口（/v1/chat/completions）"
+                                      "和 Anthropic 接口（/v1/messages），OpenAI 的 "
+                                      "/v1/responses 没做。把客户端的接口格式切成 "
+                                      "OpenAI Chat Completions 或 Anthropic Messages 兼容就能用")
             return self.fail(404, "no route for POST " + self.path, None, None, "missing")
         if not self.authed():
             return self.fail(401, "密钥不对（config.json 里的 listen_key）", None, None, "auth")
@@ -999,6 +1029,26 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             return self.fail(400, "请求体要是一个 JSON 对象，现在收到的是 %s"
                              % type(body).__name__, None, None, "request")
+        # Anthropic 客户端走的是 Messages 协议：翻译成 OpenAI 请求，进同一条 chat()。
+        # 翻译失败（比如 any-llm 没装）就用 Anthropic 格式报错。
+        # 注意 Handler 实例在 keep-alive 下跨请求复用，这两个字段每请求都要重置，
+        # 否则上一个 Anthropic 请求会把状态漏给下一个 OpenAI 请求（响应被误翻译）。
+        self._anthropic_mode = False
+        self._anthropic_translator = None
+        if path == "/v1/messages":
+            if not anthropic_compat.available():
+                return self._anthropic_error(501, "any-llm 没装，Anthropic 入口不可用。"
+                                             "装一下：pip install --target C:\\pylibs "
+                                             "\"any-llm-sdk[anthropic,openai]\"")
+            try:
+                body = anthropic_compat.anthropic_to_openai_request(body)
+            except Exception as e:
+                return self._anthropic_error(400, "Anthropic 请求格式不对：%s" % e)
+            self._anthropic_mode = True
+            if body.get("stream"):
+                # 流式：OpenAI SSE 帧进 write() 前逐帧翻成 Anthropic 事件
+                self._anthropic_translator = anthropic_compat.SSETranslator(
+                    body.get("model") or "")
         # 并发满了先排队等，而不是当场拒绝——外面的客户端看到莫名其妙的 503 最难受。
         # 等太久（默认 30 秒）才认输。
         if not SLOTS.acquire(timeout=float(CONFIG.get("queue_timeout") or 30)):
@@ -2002,7 +2052,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.try_plain(member, dsml_wake_body(body, ""), deliver=deliver)
         except Exception:
             pass
-        if merge_reasoning_on():
+        # Anthropic 客户端同理：思考必须是独立 thinking block，不能包进 content
+        if merge_reasoning_on() and not getattr(self, "_anthropic_mode", False):
             merge_thinking_into_content(data)   # 反向合并：思考包进 content（替代 fill）
         else:
             fill_thinking(data)
@@ -2095,7 +2146,11 @@ class Handler(BaseHTTPRequestHandler):
         woke = 0                # 已经自动唤醒过几次（最多 1 次，防死循环）
         # 反向合并（LiteLLM 同款）：思考包进 content——首帧前缀 <think>，
         # 首个正文帧前补 </think>，全程没正文就流末补闭合。状态只有两个
-        merge_mode = merge_reasoning_on()
+        # Anthropic 客户端走的是 Messages 协议，思考必须作为独立的
+        # thinking block 走 content_block_delta，不能塞进正文 content 里，
+        # 所以 Anthropic 模式强制 merge_mode 为 False（否则 merge 逻辑会把
+        # 思考包进 <think> 标签再拼进 content，客户端看到的就是纯文本了）
+        merge_mode = merge_reasoning_on() and not getattr(self, "_anthropic_mode", False)
         mst = {"open": False, "body": False}   # <think> 已开 / </think> 已补
         model_name = getattr(self, "requested_model", "")
 
