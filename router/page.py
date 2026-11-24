@@ -1293,6 +1293,10 @@ function connectHtml(){
        '<div style="display:flex;gap:8px"><input class="inp mono" readonly value="http://127.0.0.1:'+st.port+'/v1">'+
        '<button class="btn" data-act="copy" data-text="http://127.0.0.1:'+st.port+'/v1">复制</button></div>'+
        '<div class="hint">模型名填 <code>'+esc(S.cfg.default_chain||(S.cfg.chains&&Object.keys(S.cfg.chains)[0])||"组名")+'</code>，就是组名本身，不加前缀；也可以用你在「别名」里起的名字。</div></div>'+
+     '<div class="field"><label>接口地址（Anthropic 兼容）</label>'+
+       '<div style="display:flex;gap:8px"><input class="inp mono" readonly value="http://127.0.0.1:'+st.port+'/v1/messages">'+
+       '<button class="btn" data-act="copy" data-text="http://127.0.0.1:'+st.port+'/v1/messages">复制</button></div>'+
+       '<div class="hint">用 Anthropic Messages 协议接的客户端（Claude Code、cch 之类）填这个。两种协议模型名完全一样，换协议只是换说话方式，不影响路由和冷却。</div></div>'+
      '<div class="field"><label>接口口令（api_key）</label>'+
        '<div style="display:flex;gap:8px">'+
        '<input class="inp mono" id="lkshow" readonly type="text" value="'+esc(S.cfg.listen_key_mask||"")+'" data-mask="'+(S.cfg.listen_key_set?"1":"")+'" data-maskv="'+esc(S.cfg.listen_key_mask||"")+'" '+
@@ -1438,9 +1442,15 @@ function viewProviders(){
             '<input class="inp" data-provname="'+esc(n)+'" value="'+esc(n)+'" title="名字直接在这里改。改完保存，所有路由组里这个供应商的成员会一起换成新名字">'+
             '<div class="hint">也是组里成员的前缀（比如 <code>'+esc(n)+'/模型名</code>）</div></div>'+
           '<div class="field"><label>接口地址</label>'+
-            '<input class="inp mono" '+P("providers",n,"base")+' value="'+esc(p.base||"")+'" placeholder="https://api.example.com/v1">'+
+            '<input class="inp mono" '+P("providers",n,"base")+'" value="'+esc(p.base||"")+'" placeholder="https://api.example.com/v1">'+
             '<div class="hint">带不带 <code>/v1</code> 都行，程序会自己补。</div></div>'+
         '</div>'+
+        '<div class="field" style="max-width:420px"><label>协议</label>'+
+          '<select class="inp" '+P("providers",n,"protocol")+'>'+
+            '<option value=""'+((p.protocol||"")!=="anthropic"?" selected":"")+'>OpenAI 兼容（大多数供应商）</option>'+
+            '<option value="anthropic"'+(p.protocol==="anthropic"?" selected":"")+'>Anthropic 原生（/v1/messages）</option>'+
+          '</select>'+
+          '<div class="hint">这家上游说的是哪种话。选 Anthropic 后请求按 <code>/v1/messages</code> 发，密钥填官方那个 <code>x-api-key</code>。</div></div>'+
         '<div class="field"><label>密钥</label>'+
           '<div class="flexrow">'+
             '<input class="inp mono'+(p.key?" dirty-key":"")+'" '+P("providers",n,"key")+' '+

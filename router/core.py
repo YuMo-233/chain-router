@@ -1071,12 +1071,22 @@ def upstream(member, body, stream, budget=None, cfg=None):
         path = "/v1/messages"
     else:
         path = "/v1/chat/completions"
+    headers = {"Authorization": "Bearer " + (conf.get("key") or ""),
+               "x-api-key": conf.get("key") or "",
+               "Content-Type": "application/json"}
+    if is_anthropic:
+        # 官方 /v1/messages 强制要 anthropic-version，缺了直接 400；
+        # 顺手把 Authorization 去掉，只留 Anthropic 认的 x-api-key。
+        try:
+            from anthropic._constants import ANTHROPIC_API_VERSION as _av
+        except Exception:
+            _av = "2023-06-01"
+        headers.pop("Authorization", None)
+        headers["anthropic-version"] = _av
     req = urllib.request.Request(
         join_url(conf.get("base"), path),
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Authorization": "Bearer " + (conf.get("key") or ""),
-                 "x-api-key": conf.get("key") or "",
-                 "Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     # 流式：等响应头的时间也算"首字静默"，所以这里就用 silent_timeout。
