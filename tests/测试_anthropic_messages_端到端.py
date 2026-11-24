@@ -40,6 +40,7 @@ def sse(o):
 
 class Up(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    seen = []          # 上游收到的请求体，给断言用
 
     def log_message(self, *a):
         pass
@@ -50,6 +51,7 @@ class Up(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self._read_body()
+        Up.seen.append(body)
         user_msg = ""
         for m in body.get("messages") or []:
             if m.get("role") == "user":
@@ -203,6 +205,20 @@ def main():
         check("错误 error.type 是 Anthropic 枚举",
               d.get("error", {}).get("type") in
               ("rate_limit_error", "invalid_request_error", "api_error"))
+
+        # ---- 3.5 官方参数字段对齐 ----
+        # 客户端按官方文档发 output_config.effort，any-llm 的字段叫
+        # output_format（extra=forbid），不先对齐会被 pydantic 直接拒掉。
+        Up.seen.clear()
+        code, body, _ = post("/v1/messages", {
+            "model": "test", "max_tokens": 64, "stream": False,
+            "output_config": {"effort": "max"},
+            "messages": [{"role": "user", "content": "你好"}]}, RT_PORT)
+        check("output_config 不再被拒", code == 200, body[:200])
+        sent = Up.seen[-1] if Up.seen else {}
+        check("上游收到 reasoning_effort", sent.get("reasoning_effort") == "max",
+              json.dumps({k: sent.get(k) for k in ("reasoning_effort", "output_config",
+                                                   "output_format")}, ensure_ascii=False))
 
         # ---- 4. OpenAI 路径不受影响 ----
         code, body, _ = post("/v1/chat/completions", {

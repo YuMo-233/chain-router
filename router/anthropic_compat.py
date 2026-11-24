@@ -128,15 +128,45 @@ def _fill_defaults(data):
     return data
 
 
+# 官方 Anthropic 有、这个版本 any-llm 的 MessagesParams 还没有的字段。
+# 它们翻不成 OpenAI 参数，丢掉是唯一合理处理；真正的拼写错误仍交给 pydantic 报错。
+_OFFICIAL_ONLY = ("diagnostics", "speed", "user_profile_id", "workspace_id")
+
+
+def _align_fields(body):
+    """把官方 Anthropic 参数名对齐到 any-llm 的 MessagesParams 字段名。
+
+    两处已知差异：
+      - output_config（官方）== output_format（any-llm），结构化输出 format 与
+        effort 都收在这一个字段里；
+      - _OFFICIAL_ONLY 里那几个是官方新加的，any-llm 版本还没跟上。
+    """
+    if not isinstance(body, dict):
+        return body
+    d = dict(body)
+    if "output_config" in d:
+        oc = d.pop("output_config")
+        d.setdefault("output_format", oc)
+    for k in _OFFICIAL_ONLY:
+        d.pop(k, None)
+    return d
+
+
 def anthropic_to_openai_request(body):
     """Anthropic /v1/messages 请求体 → OpenAI ChatCompletions 请求体。
 
     any-llm 返回的键名是 model_id，上游只认 model，这里改回来；
     stream 字段 any-llm 不输出，按客户端原意补上。
+
+    any-llm 的 MessagesParams 是 extra=forbid，它和官方 Anthropic 的参数名
+    有两处对不上：官方叫 output_config，any-llm 叫 output_format（语义相同，
+    结构化输出 format 和 effort 都收在这一个字段里）。客户端按官方文档发就
+    会被 pydantic 直接拒掉。这里先对齐再校验，代理不该因为库落后就不可用。
     """
     m = _load()
     if not m:
         raise RuntimeError("any-llm 未安装，Anthropic 入口不可用")
+    body = _align_fields(body)
     params = m["mparams"].model_validate(body)
     out = m["req"](params)
     model = out.pop("model_id", None) or body.get("model") or ""
