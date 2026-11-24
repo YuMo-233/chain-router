@@ -49,6 +49,17 @@ chain_router.py —— 路由组服务（单文件，纯 Python 标准库，无�
 # 单文件已按功能拆分为 router/ 包：state/core/thinking/health/speed/
 # config/page/server。本文件只保留启动入口，用法不变：
 #   python chain_router.py [--models [关键词]]
+#
+# 可选依赖装在独立目录（Windows 下 C:\pylibs，避免第三方包的长路径与污染），
+# 这里补进 sys.path；没装就当没这个目录，OpenAI 路径照样能用。
+import os as _os
+import sys as _sys
+
+_EXTRA_LIBS = (r"C:\pylibs" if _os.name == "nt"
+               else _os.path.expanduser("~/.pylibs"))
+if _os.path.isdir(_EXTRA_LIBS) and _EXTRA_LIBS not in _sys.path:
+    _sys.path.insert(0, _EXTRA_LIBS)
+
 from router.server import main
 
 if __name__ == "__main__":
