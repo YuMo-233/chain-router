@@ -443,6 +443,64 @@ def dsml_wake_body(body, said=""):
     return nb
 
 
+# ------------------------------------------------------------ 系统提示词注入（嘱咐）
+# 路由器把请求转给上游之前，往 system 段末尾悄悄追加一段嘱咐（词表
+# 「系统提示词注入」）。客户端看不到、不写进历史、不落盘；会话指纹的
+# 锚点本来就跳过 system，短号不受影响。
+
+INJECT_MAX = 2000
+"""注入文案的字数上限。system 在超长裁剪时是「一条不丢」的（保 system
+优先于保历史），手滑贴几万字进去会把对话历史挤掉，保存时就得拦。"""
+
+INJECT_DEFAULT_TEXT = ("思考保持简短。不复述已知信息，不自我检查式罗嗦。"
+                       "只在关键分叉处展开推理，其余直接从简到结论。")
+
+
+def _inject_text(cfg, group):
+    """这个组这一轮该注入的话。返回空串 = 不注入。
+
+    组开关关 = 一个字不发；组框有字 = 完全顶替预设；组框空 + 全局开关开
+    = 用预设。全局开关只管预设本身，组框写了字照发。"""
+    inj = cfg.get("system_inject") if isinstance(cfg.get("system_inject"), dict) else {}
+    by_chain = cfg.get("system_inject_by_chain") \
+        if isinstance(cfg.get("system_inject_by_chain"), dict) else {}
+    gi = by_chain.get(group)
+    if isinstance(gi, dict):
+        if not gi.get("on"):
+            return ""
+        t = gi.get("text") or ""
+        if t.strip():
+            return t.strip()
+        return inj.get("text", "").strip() if inj.get("on") else ""
+    return inj.get("text", "").strip() if inj.get("on") else ""
+
+
+def apply_system_inject(body, cfg, group):
+    """把嘱咐拼进第一条 system 消息末尾（换行隔开）；没带 system 就新建一条
+    插在最前。只改发往上游的请求体，返回 None（调用方直接继续用原 body）。"""
+    try:
+        t = _inject_text(cfg, group)
+        if not t:
+            return
+        msgs = body.get("messages")
+        if not isinstance(msgs, list) or not msgs:
+            return
+        head = 0
+        while head < len(msgs) and isinstance(msgs[head], dict) \
+                and (msgs[head].get("role") or "") in ("system", "developer"):
+            head += 1
+        if head:
+            c = msgs[0].get("content")
+            c = c if isinstance(c, str) else ""
+            msgs[0]["content"] = (c + "\n" + t) if c.strip() else t
+        else:
+            msgs.insert(0, {"role": "system", "content": t})
+        body["messages"] = msgs
+        log("已注入系统提示词（%s，%d 字）" % (group or "默认组", len(t)))
+    except Exception:
+        pass
+
+
 def fill_thinking(data):
     """
     思考型模型可能只给思考内容、正文是空的。

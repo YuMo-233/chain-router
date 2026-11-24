@@ -1676,6 +1676,36 @@ function viewSettings(){
         row("抖动时原地重试次数","抖一下（限流 / 超时 / 5xx / 连不上）时，同一个模型先原地重试几次再换下一个。0 = 关掉（一抖就换人）。适合「额度多但不稳」的上游模型，少浪费它的额度、也少把提示缓存炸掉","inline_retry","次")+
         row("原地重试间隔","每次原地重试前先歇几秒。0 = 不等待、立刻连打（上游可能更反感这个刚被限流的模型）","inline_retry_wait","秒")+
         row("保险丝","整组总时限填 0（不限）时才生效：只为防一个卡死的连接永远占着并发槽。到点停止重试，不记任何成员失败","chain_fuse","秒")+
+        // 系统提示词注入（嘱咐）
+        '<details style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">系统提示词注入（嘱咐）</summary>'+
+          '<div class="hint" style="margin:10px 0 2px">把一段固定的话拼进上游请求的 system 消息末尾（没 system 就新建一条插最前）。客户端看不到、不写历史、不落盘。'+
+            '全局预设：打开开关、写了字才生效；下面每个组可单独开关、单独写话（写了就完全顶替预设，留空则回落预设）。'+
+            '组开关关＝一个字不发。全局预设开关关掉只影响预设本身，组框里写了字的组照发。'+
+            '单次最多 2000 字（system 在超长裁剪时一条不丢，太长会把对话历史挤掉）。测速 / 页面测试不注入；DSML 唤醒沿用同一对话里的注入。'+
+            '组名变了该组的行自动消失，保存时自动清理。'+
+          '</div>'+
+          '<div class="swrow"><div class="txt"><b>全局预设开关</b><span>总闸。关掉后预设不发，但组里自己写了字的组照发</span></div>'+
+            '<label class="sw"><input type="checkbox" '+P("system_inject","on")+'" '+(c.system_inject&&c.system_inject.on?"checked":"")+'><i></i></label></div>'+
+          '<div class="prow"><div class="t"><b>预设文案</b><span>组没自己写话时用这个。可改，改完保存即时生效</span></div>'+
+            '<div class="flexrow">'+
+              '<textarea class="inp" '+P("system_inject","text")+' rows="3" placeholder="'+esc(INJECT_DEFAULT_TEXT)+'" maxlength="2000" style="min-height:56px;resize:vertical">'+
+                esc(c.system_inject&&c.system_inject.text?c.system_inject.text:"")+'</textarea>'+
+              '<button class="btn op" data-act="reset-sys-inject" title="把预设文案填回出厂推荐值">恢复默认</button>'+
+            '</div></div>'+
+          '<div style="margin-top:10px"><b>各组嘱咐（每组一行）</b></div>'+
+          (Object.keys(c.chains).length?
+          (function(){ var out=""; Object.keys(c.chains).sort().forEach(function(g){
+            var gi=(c.system_inject_by_chain||{})[g]||{};
+            out+='<div class="prow" style="align-items:center"><div class="t" style="min-width:160px">'+esc(g)+
+              '<div class="swrow" style="margin:0"><div class="txt" style="font-size:11px">组开关</div>'+
+                '<label class="sw"><input type="checkbox" '+P("system_inject_by_chain",g,"on")+'" '+(gi.on?"checked":"")+'><i></i></label></div></div>'+
+              '<div class="flexrow" style="flex:1">'+
+                '<textarea class="inp" '+P("system_inject_by_chain",g,"text")+' rows="2" placeholder="留空则用预设文案" maxlength="2000" style="min-height:44px;resize:vertical">'+
+                  esc(gi.text||"")+'</textarea>'+
+                '<button class="btn op sm" data-act="clear-sys-inject" data-group="'+esc(g)+'" title="清空这组的文案（回落预设）">清空</button>'+
+              '</div></div>';
+          }); return out; })() : '<div class="hint">还没有路由组（先建个组，这行才会出现）</div>')+
+        '</details>'+
         // 失败冷却：按类型三格 × 6 类，一屏塞不下，再折一层
         '<details style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">各种失败分别歇多久</summary>'+
           '<div class="hint" style="margin:10px 0 2px">按失败类型分别设置。起始＝第一次冷却多久，之后每多失败一次乘一次倍数，封顶是不管多少次都不超过这个值。</div>'+
@@ -3063,6 +3093,28 @@ document.addEventListener("click", async function(ev){
     c.cooldown=nb;
     touch(); render();
     toast("冷却时长已全部填回推荐值 · 保存后生效","ok");
+    return;
+  }
+  if(act==="reset-sys-inject"){
+    var defText=S.meta.system_inject_default_text||"";
+    if(!defText){ toast("这版服务端没带预设默认文案，重启一下服务再来","bad"); return; }
+    if(!c.system_inject) c.system_inject={};
+    c.system_inject.text=defText;
+    touch(); render();
+    toast("预设文案已恢复默认值 · 保存后生效","ok");
+    return;
+  }
+  if(act==="clear-sys-inject"){
+    var g=b.dataset.group;
+    if(!g) return;
+    var sib=c.system_inject_by_chain||{};
+    if(sib[g]){
+      // 只清空文案，保留开关状态
+      sib[g].text="";
+      c.system_inject_by_chain=sib;
+      touch(); render();
+      toast("已清空「"+g+"」的文案（回落预设） · 保存后生效","ok");
+    }
     return;
   }
   if(act==="add-cd"){

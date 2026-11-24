@@ -713,6 +713,7 @@ class Handler(BaseHTTPRequestHandler):
             "defaults": DEFAULTS,
             # 冷却矩阵的出厂值：页面「恢复默认」要拿它把 18 个格子填回去
             "cooldown_defaults": COOLDOWN_DEFAULT,
+            "system_inject_default_text": INJECT_DEFAULT_TEXT,
             "path": CONFIG_PATH,
             "has_backup": os.path.exists(CONFIG_PATH + ".bak"),
             "backups": self._backup_list()[:10],
@@ -1420,6 +1421,10 @@ class Handler(BaseHTTPRequestHandler):
         # 返回给客户端的 model 字段要还原成它请求的那个名字。
         # 否则客户端会显示成上游的真实模型名（比如 ok-2），让人以为请求串了。
         self.requested_model = wanted or group
+        # 系统提示词注入（词表「嘱咐」）：组定下来之后、发上游之前拼进 system。
+        # 先于下面的会话指纹计算也没关系——指纹锚点本来就跳过 system 段，
+        # 注入不改变这个会话的短号。测速/页面测试不经过 chat()，天然不注入。
+        apply_system_inject(body, cfg, group)
         self.tries = 0
         # 真正被派上场的「成员个数」。原地重试会在同一成员上连打几次，tries 记的是
         # 打出去的次数（明细/测速要它），但 x-router-tries 说好的是"试了几个成员"，

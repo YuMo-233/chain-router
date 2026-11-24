@@ -25,6 +25,8 @@ from .core import _fold
 from .health import *
 # public_config 只用这一个测速小工具，整包 import 会绕圈，点名导入。
 from .speed import speed_max_tokens
+# 注入文案的上限和默认文案归 thinking 域管，这里点名引一下做校验。
+from .thinking import INJECT_MAX, INJECT_DEFAULT_TEXT
 from . import members      # 热重载后成员改名：快照的键也要跟着搬
 
 # 首次启动没有 config.json 时，照着这份生成一份能打开的示例。
@@ -602,7 +604,9 @@ UI_KEYS = ("listen_port", "listen_key", "providers", "chains", "aliases",
            # 风控词追加表（2026-11-23）
            "risk_marks_extra",
            # 每个成员的耐心值 + 整组保险丝（2026-11-20 批三）
-           "timeout_by_member", "chain_fuse")
+           "timeout_by_member", "chain_fuse",
+           # 系统提示词注入（嘱咐）（2026-11-24）
+           "system_inject", "system_inject_by_chain")
 
 DEFAULTS = {
     "listen_port": 18800, "max_concurrency": 64, "queue_timeout": 30,
@@ -620,6 +624,9 @@ DEFAULTS = {
     "inline_retry": 0, "inline_retry_wait": 2,
     # 整组保险丝（chain_timeout=0 时才生效）：只防"卡死的连接永远占着并发槽"
     "chain_fuse": 600,
+    # 系统提示词注入（嘱咐）
+    "system_inject": {},
+    "system_inject_by_chain": {},
 }
 
 NAME_BAD = re.compile(r"[/\\<>\"\']")     # 组名/供应商名里出现这些，拼出来的成员没法解析
@@ -763,6 +770,11 @@ def public_config():
                               (CONFIG.get("timeout_by_member") or {}).items()
                               if isinstance(v, dict)},
         "chain_fuse": int(CONFIG.get("chain_fuse") or 0),
+        # 系统提示词注入（嘱咐）
+        "system_inject": dict(CONFIG.get("system_inject") or {}),
+        "system_inject_by_chain": {k: dict(v) for k, v in
+                                   (CONFIG.get("system_inject_by_chain") or {}).items()
+                                   if isinstance(v, dict)},
     }
 
 
@@ -1287,6 +1299,53 @@ def config_from_ui(raw, old):
         # 但为了不把 config.json 撑脏，空表就不落盘了，读的时候当成没有。
         if words:
             cfg["risk_marks_extra"] = words
+
+    # ---- 系统提示词注入（词表「嘱咐」）----
+    # 组框有字完全顶替预设；组框空 + 预设开关开 = 用预设；组开关关 = 不发。
+    def _inj_item(v, label):
+        if not isinstance(v, dict):
+            errs.append("%s 要写成 {on, text}" % label)
+            return None
+        item = {"on": bool(v.get("on"))}
+        t = v.get("text")
+        t = t.strip() if isinstance(t, str) else ""
+        if t:
+            if len(t) > INJECT_MAX:
+                errs.append("%s 超长了（%d 字，最多 %d 字）。system 在超长裁剪时"
+                            "一条不丢，太长会把对话历史挤掉" % (label, len(t), INJECT_MAX))
+                return None
+            item["text"] = t
+        return item
+
+    si = raw.get("system_inject")
+    if si is None:
+        si = old.get("system_inject")
+    if isinstance(si, dict):
+        item = _inj_item(si, "预设嘱咐")
+        if item and (item["on"] or item.get("text")):
+            cfg["system_inject"] = item
+    elif si is not None:
+        errs.append("system_inject 要写成 {on, text}")
+
+    sib = raw.get("system_inject_by_chain")
+    if sib is None:
+        sib = old.get("system_inject_by_chain")
+    if isinstance(sib, dict):
+        live = cfg.get("chains") or {}
+        sib_out = {}
+        for g, v in sib.items():
+            g = str(g or "").strip()
+            if g not in live:
+                if isinstance(v, dict) and (v.get("on") or (v.get("text") or "").strip()):
+                    warns.append("组嘱咐里的「%s」已经不是路由组了，已忽略" % g)
+                continue
+            item = _inj_item(v, "组「%s」的嘱咐" % g)
+            if item:
+                sib_out[g] = item
+        if sib_out:
+            cfg["system_inject_by_chain"] = sib_out
+    elif sib is not None:
+        errs.append("system_inject_by_chain 要写成 {组名: {on, text}}")
 
     return cfg, errs, warns
 
