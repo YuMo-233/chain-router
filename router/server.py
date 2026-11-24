@@ -328,6 +328,10 @@ class Handler(BaseHTTPRequestHandler):
             path = path.replace("//", "/")
         while path.startswith("/v1/v1"):
             path = path[3:]
+        # /v1/messages/v1/messages：客户端 base 已带 /v1/messages（Anthropic SDK
+        # 自己会补这一层），上游拼完就成了双拼。剥掉重复尾巴，只认一层。
+        while path.endswith("/v1/messages") and path.count("/v1/messages") > 1:
+            path = path[:-len("/v1/messages")]
         return path.rstrip("/") or "/"
 
     def drain_body(self):

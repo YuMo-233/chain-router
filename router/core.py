@@ -1012,8 +1012,16 @@ def provider_of(cfg, pid):
 
 def join_url(base, tail):
     base = (base or "").rstrip("/")
-    if base.endswith("/v1"):
-        base = base[:-3]
+    # 有人把 base 填成 .../v1/messages（Anthropic SDK 会自动补这一层），
+    # 我们这里再拼一次就成了 /v1/messages/v1/messages，上游只会回 404。
+    while True:
+        if base.endswith("/v1/messages"):
+            base = base[:-len("/v1/messages")]
+        elif base.endswith("/v1"):
+            base = base[:-3]
+        else:
+            break
+        base = base.rstrip("/")
     return base + tail
 
 
@@ -1050,6 +1058,10 @@ def member_timeout(member, cfg=None):
     return out
 
 
+# 上游明确不认 stream_options 的 pid：第一次撞 400/422 就记住，以后这家不再带
+NO_STREAM_OPTIONS = set()
+
+
 def upstream(member, body, stream, budget=None, cfg=None):
     # cfg 是这个请求进入时的配置快照：中途在页面上保存新配置，
     # 不能把正在跑的这次请求换成另一套 base/key/超时。
@@ -1057,6 +1069,8 @@ def upstream(member, body, stream, budget=None, cfg=None):
     pid, model = split_member(member, cfg)
     _, conf = provider_of(cfg, pid)
     is_anthropic = conf.get("protocol") == "anthropic"
+    pid_key = conf.get("pid") or ""
+    added_so = False        # 这次请求的 stream_options 是不是我们自己加的
     payload = dict(body)
     if is_anthropic:
         # 方向B：OpenAI 请求体 → Anthropic messages.create 参数
@@ -1067,6 +1081,12 @@ def upstream(member, body, stream, budget=None, cfg=None):
         if conf.get("cache_breakpoints"):
             # provider 级高级开关：给 system+最后一条消息打 Anthropic 提示缓存断点
             payload = with_cache_breakpoints(payload)
+        # 非 anthropic + 流式：请上游在流末补 usage（bili 窗口百分比全靠它）。
+        # 部分自建/小众上游不认 stream_options 会直接 400 —— 撞一次就记住，
+        # 去掉该字段重发一次，以后这家再也不带，不打冷却、不碰别家。
+        if stream and "stream_options" not in payload and pid_key not in NO_STREAM_OPTIONS:
+            payload["stream_options"] = {"include_usage": True}
+            added_so = True
     if is_anthropic:
         path = "/v1/messages"
     else:
@@ -1097,7 +1117,24 @@ def upstream(member, body, stream, budget=None, cfg=None):
     if budget:
         # 整组只剩 20 秒了，就别让这一个成员独占整个请求超时
         wait = max(2, min(wait, budget))
-    resp = urllib.request.urlopen(req, timeout=wait)
+    try:
+        resp = urllib.request.urlopen(req, timeout=wait)
+    except urllib.error.HTTPError as e:
+        body_bytes = _http_body(e)
+        # 只有我们主动加的 stream_options 才会触发自动去掉重发
+        if added_so and e.code in (400, 422) and b"stream_options" in body_bytes:
+            NO_STREAM_OPTIONS.add(pid_key)
+            log("%s 不认 stream_options，去掉重发一次（以后这家不再带）" % member)
+            payload.pop("stream_options", None)
+            req = urllib.request.Request(
+                join_url(conf.get("base"), path),
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            resp = urllib.request.urlopen(req, timeout=wait)
+        else:
+            raise
     if is_anthropic:
         return _AnthropicRespWrapper(resp, stream, model)
     return resp

@@ -1443,7 +1443,7 @@ function viewProviders(){
             '<div class="hint">也是组里成员的前缀（比如 <code>'+esc(n)+'/模型名</code>）</div></div>'+
           '<div class="field"><label>接口地址</label>'+
             '<input class="inp mono" '+P("providers",n,"base")+'" value="'+esc(p.base||"")+'" placeholder="https://api.example.com/v1">'+
-            '<div class="hint">带不带 <code>/v1</code> 都行，程序会自己补。</div></div>'+
+            '<div class="hint">带不带 <code>/v1</code> 都行，程序会自己补。<br>选 Anthropic 协议时<strong>不要</strong>写 <code>/v1/messages</code>——客户端会自己补，写了会变双拼 <code>/v1/messages/v1/messages</code> 导致 404。</div></div>'+
         '</div>'+
         '<div class="field" style="max-width:420px"><label>协议</label>'+
           '<select class="inp" '+P("providers",n,"protocol")+'>'+

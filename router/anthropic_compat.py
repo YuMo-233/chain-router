@@ -233,6 +233,7 @@ class SSETranslator:
         self._stop = None        # 最后见到的 finish_reason 对应的 stop_reason
         self._finished = False
         self._model = model
+        self._usage = {}         # 上游原始帧累积的用量（OpenAI 口径），不依赖 any-llm
 
     def set_model(self, model):
         self._model = model or self._model
@@ -257,6 +258,8 @@ class SSETranslator:
             return b""
         if d.get("error"):
             return _sse("error", error_to_anthropic(d))
+        # 用量先吃掉：无论后面翻译成败，流末那一帧的 input/cache 都要留住
+        self._absorb_usage(d.get("usage"))
         _wrap_reasoning(d)
         _fill_defaults(d)
         for ch in d.get("choices") or []:
@@ -272,6 +275,45 @@ class SSETranslator:
         for ev in events:
             out += _sse(ev.type, ev.model_dump(exclude_none=True))
         return out
+
+    # ---- 用量累积（OpenAI 口径 → 拆成 Anthropic 三段）----
+    def _absorb_usage(self, u):
+        """从上游原始 usage 累积。
+
+        OpenAI：prompt_tokens 是含缓存的整包，cached_tokens / cache_write_tokens
+        是它的子集。Anthropic：input / cache_read / cache_creation 三段互斥、加总
+        等于 prompt。拆法：input = prompt - cached - cache_write。
+        """
+        if not isinstance(u, dict) or not u:
+            return
+        def num(v):
+            try:
+                return int(v)
+            except Exception:
+                return None
+        pt = num(u.get("prompt_tokens"))
+        if pt is not None:
+            self._usage["prompt"] = pt
+        ct = num(u.get("completion_tokens"))
+        if ct is not None:
+            self._usage["completion"] = ct
+        det = u.get("prompt_tokens_details")
+        if isinstance(det, dict):
+            c = num(det.get("cached_tokens"))
+            if c is not None:
+                self._usage["cached"] = c
+            cw = num(det.get("cache_write_tokens"))
+            if cw is not None:
+                self._usage["cache_write"] = cw
+            ccd = det.get("cache_creation_token_details")
+            if isinstance(ccd, dict):
+                a = num(ccd.get("ephemeral_5m_input_tokens"))
+                b = num(ccd.get("ephemeral_1h_input_tokens"))
+                if a is not None or b is not None:
+                    self._usage["cache_write"] = max(self._usage.get("cache_write", 0) or 0,
+                                                     (a or 0) + (b or 0))
+                    self._usage["ccd"] = {"ephemeral_5m_input_tokens": a or 0,
+                                          "ephemeral_1h_input_tokens": b or 0}
 
     # ---- 对外接口 ----
     def feed(self, data):
@@ -300,11 +342,22 @@ class SSETranslator:
         try:
             for ev in self.m["close"](self.state):
                 out += _sse(ev.type, ev.model_dump(exclude_none=True))
+            usage = {"output_tokens": int(self._usage.get("completion")
+                                          or self.state.output_tokens or 0)}
+            prompt = int(self._usage.get("prompt") or self.state.input_tokens or 0)
+            if prompt > 0:
+                cached = min(int(self._usage.get("cached") or 0), prompt)
+                cw = min(int(self._usage.get("cache_write") or 0), prompt - cached)
+                usage["input_tokens"] = max(0, prompt - cached - cw)
+                usage["cache_read_input_tokens"] = cached
+                usage["cache_creation_input_tokens"] = cw
+                if self._usage.get("ccd"):
+                    usage["cache_creation"] = self._usage["ccd"]
             out += _sse("message_delta", {
                 "type": "message_delta",
                 "delta": {"stop_reason": self._stop or "end_turn",
                           "stop_sequence": None},
-                "usage": {"output_tokens": int(self.state.output_tokens or 0)},
+                "usage": usage,
             })
         except Exception:
             pass
