@@ -1688,7 +1688,7 @@ function viewSettings(){
             '<label class="sw"><input type="checkbox" '+P("system_inject","on")+'" '+(c.system_inject&&c.system_inject.on?"checked":"")+'><i></i></label></div>'+
           '<div class="prow"><div class="t"><b>预设文案</b><span>组没自己写话时用这个。可改，改完保存即时生效</span></div>'+
             '<div class="flexrow">'+
-              '<textarea class="inp" '+P("system_inject","text")+' rows="3" placeholder="'+esc(INJECT_DEFAULT_TEXT)+'" maxlength="2000" style="min-height:56px;resize:vertical">'+
+              '<textarea class="inp" '+P("system_inject","text")+' rows="3" placeholder="'+esc((S.meta&&S.meta.system_inject_default_text)||"")+'" maxlength="2000" style="min-height:56px;resize:vertical">'+
                 esc(c.system_inject&&c.system_inject.text?c.system_inject.text:"")+'</textarea>'+
               '<button class="btn op" data-act="reset-sys-inject" title="把预设文案填回出厂推荐值">恢复默认</button>'+
             '</div></div>'+
