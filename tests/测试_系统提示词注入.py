@@ -51,6 +51,14 @@ print("=== _inject_text 纯逻辑测试 ===")
 cfg = {"system_inject": {"on": True, "text": "预设文案"}, "system_inject_by_chain": {}}
 check("预设开关开 无组配置 → 预设", _inject_text(cfg, "默认组") == "预设文案")
 
+# 1b. 预设开关开但 text 从没配过 → 出厂默认文案（跟页面显示口径一致）
+cfg = {"system_inject": {"on": True}, "system_inject_by_chain": {}}
+check("预设开 但没配过text → 默认文案", _inject_text(cfg, "默认组") == INJECT_DEFAULT_TEXT)
+
+# 1c. 预设开但用户把文案删空了 → 一个字不发（删得掉）
+cfg = {"system_inject": {"on": True, "text": ""}, "system_inject_by_chain": {}}
+check("预设开 但用户删空了 → 不发", _inject_text(cfg, "默认组") == "")
+
 # 2. 预设开关关，组无配置 → 空
 cfg = {"system_inject": {"on": False, "text": "预设文案"}, "system_inject_by_chain": {}}
 check("预设开关关 无组配置 → 空", _inject_text(cfg, "默认组") == "")
@@ -149,7 +157,7 @@ check("组嘱咐开关关", cfg.get("system_inject_by_chain", {}).get("默认组
 raw = dict(old)
 raw["system_inject_by_chain"] = {"默认组": {"on": True, "text": ""}}
 cfg, errs, warns = config_from_ui(raw, old)
-check("组嘱咐文案空", cfg.get("system_inject_by_chain", {}).get("默认组") == {"on": True} and not errs)
+check("组嘱咐文案空", cfg.get("system_inject_by_chain", {}).get("默认组") == {"on": True, "text": ""} and not errs)
 
 # 20. 超长（>2000字）报错
 raw = dict(old)

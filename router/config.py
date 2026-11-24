@@ -709,6 +709,24 @@ def to_name_member(m, pid_name):
     return (n + "/" + rest) if n else m
 
 
+def _public_system_inject():
+    """下发给页面的预设注入。文案**从没配过**（键不存在）→ 先摆上默认文案，
+    让页面直接显示成可编辑的实字，用户能改能删；一旦配过（包括被删成空串）
+    就照配置里存的显示。
+
+    关键区别：用「键是否存在」区分"没设过"和"用户删空了"。若按"空串就填默认"
+    处理，用户删光文案保存后一轮询默认文案又冒回来——等于删不掉。
+
+    注入逻辑同样按这个口径判断（thinking._preset_text）：键不存在就用默认
+    文案真的发出去，所以页面上看到什么字，发出去的就是什么字。"""
+    si = CONFIG.get("system_inject") if isinstance(CONFIG.get("system_inject"), dict) else {}
+    on = bool(si.get("on"))
+    text = si.get("text")
+    if text is None:
+        text = INJECT_DEFAULT_TEXT
+    return {"on": on, "text": text}
+
+
 def public_config():
     """给页面看的配置。密钥本身绝不下发，只给掩码和「有没有」。"""
     provs = {}
@@ -771,7 +789,9 @@ def public_config():
                               if isinstance(v, dict)},
         "chain_fuse": int(CONFIG.get("chain_fuse") or 0),
         # 系统提示词注入（嘱咐）
-        "system_inject": dict(CONFIG.get("system_inject") or {}),
+        # 预设文案：从没配过时下发默认文案作为框里的真实内容（可编辑），不是
+        # placeholder——placeholder 是灰的、点不到，用户没法直接改默认。
+        "system_inject": _public_system_inject(),
         "system_inject_by_chain": {k: dict(v) for k, v in
                                    (CONFIG.get("system_inject_by_chain") or {}).items()
                                    if isinstance(v, dict)},
@@ -1306,23 +1326,23 @@ def config_from_ui(raw, old):
         if not isinstance(v, dict):
             errs.append("%s 要写成 {on, text}" % label)
             return None
-        item = {"on": bool(v.get("on"))}
         t = v.get("text")
         t = t.strip() if isinstance(t, str) else ""
-        if t:
-            if len(t) > INJECT_MAX:
-                errs.append("%s 超长了（%d 字，最多 %d 字）。system 在超长裁剪时"
-                            "一条不丢，太长会把对话历史挤掉" % (label, len(t), INJECT_MAX))
-                return None
-            item["text"] = t
-        return item
+        if t and len(t) > INJECT_MAX:
+            errs.append("%s 超长了（%d 字，最多 %d 字）。system 在超长裁剪时"
+                        "一条不丢，太长会把对话历史挤掉" % (label, len(t), INJECT_MAX))
+            return None
+        # text 永远写出来（空串也写）：这样页面能区分"从没配过"（键不存在→显示
+        # 默认文案）和"用户自己删空了"（text=""→显示空框）。不写空串的话，
+        # 用户删光保存后一轮询默认文案又冒回来，等于删不掉。
+        return {"on": bool(v.get("on")), "text": t}
 
     si = raw.get("system_inject")
     if si is None:
         si = old.get("system_inject")
     if isinstance(si, dict):
         item = _inj_item(si, "预设嘱咐")
-        if item and (item["on"] or item.get("text")):
+        if item:
             cfg["system_inject"] = item
     elif si is not None:
         errs.append("system_inject 要写成 {on, text}")

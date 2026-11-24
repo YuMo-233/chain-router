@@ -151,6 +151,10 @@ details[open]>summary.card-h>b::before{transform:rotate(90deg)}
 .inp.bad{border-color:#dc2626;box-shadow:0 0 0 3px rgba(220,38,38,.12)}
 .inp.dirty-key{border-color:#d97706;box-shadow:0 0 0 3px rgba(217,119,6,.12)}
 .inp::placeholder{color:#b6bcc5}
+/* 系统提示词注入：多行大文本框。长段中文，比单行 .inp 高很多，resize 可拖 */
+.inp.ta{height:auto;min-height:96px;padding:9px 11px;line-height:1.55;font-size:13.5px;resize:vertical}
+.inp.ta.sm{min-height:72px}
+.flexrow .inp.ta{flex:1;min-width:0}
 select.inp{appearance:none;background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'><path d='M2.5 4.5L6 8l3.5-3.5' fill='none' stroke='%236b7280' stroke-width='1.4' stroke-linecap='round'/></svg>");
   background-repeat:no-repeat;background-position:right 10px center;padding-right:28px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
@@ -505,6 +509,11 @@ var S = {tab:"chains", cfg:null, state:null, dirty:false, errors:[], models:{}, 
                              DOM 上，而 5 秒轮询会把 #view 整个重建——不托在这里，
                              用户一读就看着它自己收回去 */
          logOpenCard:false,   /* 路由组页「最近调用」整块卡片展开着没有，同理要托管 */
+         /* 设置页「高级」面板里的二级折叠块，各自记展开状态（回弹根因：5 秒轮询重建 DOM，
+            原生 details 的 open 只活在被丢掉的那份 DOM 上，不托管就一展开自己收回） */
+         injOpen:false,   /* 系统提示词注入 */
+         cdOpen:false,    /* 各种失败分别歇多久 */
+         cd2Open:false,   /* 单独给某个模型设冷却 */
          logPage:1, logSize:50, logOpen:{},
          cfgSeq:0,   /* 用户每改一次配置就 +1。用它判断"拉配置的请求发出后、
                         数据回来前，用户有没有动过手"——动过就丢掉这份数据 */
@@ -1489,6 +1498,9 @@ function viewAliases(){
    放内存（和翻页、展开行同一套口径），刷新页面回到默认收起；
    存 localStorage 的话，以后想回到"默认收起"得去清缓存，不值当。 */
 function advOpenAttr(){ return S.advOpen?" open":""; }
+function injOpenAttr(){ return S.injOpen?" open":""; }
+function cdOpenAttr(){ return S.cdOpen?" open":""; }
+function cd2OpenAttr(){ return S.cd2Open?" open":""; }
 function logOpenAttr(){ return S.logOpenCard?" open":""; }
 function viewSettings(){
   var c=S.cfg;
@@ -1677,7 +1689,7 @@ function viewSettings(){
         row("原地重试间隔","每次原地重试前先歇几秒。0 = 不等待、立刻连打（上游可能更反感这个刚被限流的模型）","inline_retry_wait","秒")+
         row("保险丝","整组总时限填 0（不限）时才生效：只为防一个卡死的连接永远占着并发槽。到点停止重试，不记任何成员失败","chain_fuse","秒")+
         // 系统提示词注入（嘱咐）
-        '<details style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">系统提示词注入（嘱咐）</summary>'+
+        '<details id="advbox-inj"'+injOpenAttr()+' style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">系统提示词注入（嘱咐）</summary>'+
           '<div class="hint" style="margin:10px 0 2px">把一段固定的话拼进上游请求的 system 消息末尾（没 system 就新建一条插最前）。客户端看不到、不写历史、不落盘。'+
             '全局预设：打开开关、写了字才生效；下面每个组可单独开关、单独写话（写了就完全顶替预设，留空则回落预设）。'+
             '组开关关＝一个字不发。全局预设开关关掉只影响预设本身，组框里写了字的组照发。'+
@@ -1686,9 +1698,9 @@ function viewSettings(){
           '</div>'+
           '<div class="swrow"><div class="txt"><b>全局预设开关</b><span>总闸。关掉后预设不发，但组里自己写了字的组照发</span></div>'+
             '<label class="sw"><input type="checkbox" '+P("system_inject","on")+'" '+(c.system_inject&&c.system_inject.on?"checked":"")+'><i></i></label></div>'+
-          '<div class="prow"><div class="t"><b>预设文案</b><span>组没自己写话时用这个。可改，改完保存即时生效</span></div>'+
-            '<div class="flexrow">'+
-              '<textarea class="inp" '+P("system_inject","text")+' rows="3" placeholder="'+esc((S.meta&&S.meta.system_inject_default_text)||"")+'" maxlength="2000" style="min-height:56px;resize:vertical">'+
+          '<div style="padding:6px 0 12px"><div class="t"><b>预设文案</b><span>组没自己写话时用这个。可改，改完保存即时生效</span></div>'+
+            '<div class="flexrow" style="margin-top:8px;align-items:flex-start">'+
+              '<textarea class="inp ta" '+P("system_inject","text")+' maxlength="2000">'+
                 esc(c.system_inject&&c.system_inject.text?c.system_inject.text:"")+'</textarea>'+
               '<button class="btn op" data-act="reset-sys-inject" title="把预设文案填回出厂推荐值">恢复默认</button>'+
             '</div></div>'+
@@ -1696,18 +1708,20 @@ function viewSettings(){
           (Object.keys(c.chains).length?
           (function(){ var out=""; Object.keys(c.chains).sort().forEach(function(g){
             var gi=(c.system_inject_by_chain||{})[g]||{};
-            out+='<div class="prow" style="align-items:center"><div class="t" style="min-width:160px">'+esc(g)+
-              '<div class="swrow" style="margin:0"><div class="txt" style="font-size:11px">组开关</div>'+
-                '<label class="sw"><input type="checkbox" '+P("system_inject_by_chain",g,"on")+'" '+(gi.on?"checked":"")+'><i></i></label></div></div>'+
-              '<div class="flexrow" style="flex:1">'+
-                '<textarea class="inp" '+P("system_inject_by_chain",g,"text")+' rows="2" placeholder="留空则用预设文案" maxlength="2000" style="min-height:44px;resize:vertical">'+
+            out+='<div style="margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--line2)">'+
+              '<div class="swrow" style="padding:0 0 6px;border-bottom:0;align-items:center">'+
+                '<div class="txt" style="flex:1"><b style="display:inline">'+esc(g)+'</b>'+
+                  '<span style="margin-left:10px">组开关</span></div>'+
+                '<label class="sw"><input type="checkbox" '+P("system_inject_by_chain",g,"on")+'" '+(gi.on?"checked":"")+'><i></i></label></div>'+
+              '<div class="flexrow" style="align-items:flex-start">'+
+                '<textarea class="inp ta sm" '+P("system_inject_by_chain",g,"text")+' maxlength="2000" placeholder="留空则回落预设文案">'+
                   esc(gi.text||"")+'</textarea>'+
                 '<button class="btn op sm" data-act="clear-sys-inject" data-group="'+esc(g)+'" title="清空这组的文案（回落预设）">清空</button>'+
               '</div></div>';
           }); return out; })() : '<div class="hint">还没有路由组（先建个组，这行才会出现）</div>')+
         '</details>'+
         // 失败冷却：按类型三格 × 6 类，一屏塞不下，再折一层
-        '<details style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">各种失败分别歇多久</summary>'+
+        '<details id="advbox-cd"'+cdOpenAttr()+' style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">各种失败分别歇多久</summary>'+
           '<div class="hint" style="margin:10px 0 2px">按失败类型分别设置。起始＝第一次冷却多久，之后每多失败一次乘一次倍数，封顶是不管多少次都不超过这个值。</div>'+
           '<div style="margin:0 0 8px"><button class="btn sm op" data-act="reset-cooldown" title="把上面 7 类×3 格全部填回出厂推荐值（不影响「单独给某个模型设冷却」那几条）">全部恢复默认</button></div>'+
           cdRow("risk","风控 / 账号被限","上游说账号违规、被封、被限制。等再久也不会自己好，要么换家、要么去申诉")+
@@ -1718,7 +1732,7 @@ function viewSettings(){
           cdRow("request","请求被拒 / 400","上游不收这个请求，比如参数它不认")+
           cdRow("other","其它","返回看不懂的东西、说不清的错误")+
         '</details>'+
-        '<details style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">单独给某个模型设冷却</summary>'+
+        '<details id="advbox-cd2"'+cd2OpenAttr()+' style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">单独给某个模型设冷却</summary>'+
           '<div class="hint" style="margin:10px 0 8px">想给某个模型单独定冷却就加一条，可以比上面的通用设置<b>长</b>（贵的那家挂一次就停半小时），'+
             '也可以比它<b>短</b>（便宜又稳的那家，挂完 10 秒就让它再试，不用跟着一起等）。'+
             '填秒数是固定值，不再按失败次数往上翻；这一条会盖掉上面的类型设置。</div>'+
@@ -3436,6 +3450,9 @@ document.addEventListener("toggle", function(ev){
   var d=ev.target;
   if(d && d.id==="advbox") S.advOpen=!!d.open;
   if(d && d.id==="logbox") S.logOpenCard=!!d.open;
+  if(d && d.id==="advbox-inj") S.injOpen=!!d.open;
+  if(d && d.id==="advbox-cd") S.cdOpen=!!d.open;
+  if(d && d.id==="advbox-cd2") S.cd2Open=!!d.open;
 }, true);
 
 document.addEventListener("keydown", function(ev){

@@ -456,6 +456,16 @@ INJECT_DEFAULT_TEXT = ("思考保持简短。不复述已知信息，不自我�
                        "只在关键分叉处展开推理，其余直接从简到结论。")
 
 
+def _preset_text(inj):
+    """预设文案。键不存在（从没配过）= 用出厂默认；配过就照存的来，
+    包括用户自己删成了空串（那就是真的不发）。跟页面显示口径保持一致：
+    页面上看到什么字，发出去的就是什么字。"""
+    t = inj.get("text") if isinstance(inj, dict) else None
+    if t is None:
+        return INJECT_DEFAULT_TEXT
+    return t.strip() if isinstance(t, str) else ""
+
+
 def _inject_text(cfg, group):
     """这个组这一轮该注入的话。返回空串 = 不注入。
 
@@ -465,14 +475,13 @@ def _inject_text(cfg, group):
     by_chain = cfg.get("system_inject_by_chain") \
         if isinstance(cfg.get("system_inject_by_chain"), dict) else {}
     gi = by_chain.get(group)
+    preset = _preset_text(inj) if inj.get("on") else ""
     if isinstance(gi, dict):
         if not gi.get("on"):
             return ""
         t = gi.get("text") or ""
-        if t.strip():
-            return t.strip()
-        return inj.get("text", "").strip() if inj.get("on") else ""
-    return inj.get("text", "").strip() if inj.get("on") else ""
+        return t.strip() if t.strip() else preset
+    return preset
 
 
 def apply_system_inject(body, cfg, group):
