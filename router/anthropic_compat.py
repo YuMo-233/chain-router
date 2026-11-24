@@ -329,6 +329,13 @@ def openai_to_anthropic_request(body, model="", stream=None):
     d.pop("model", None)
     if stream is not None:
         d["stream"] = bool(stream)
+    # CompletionParams 用 extra='forbid'：OpenAI 客户端常带 any-llm 不认识的字段
+    # （reasoning_effort / metadata / top_k 等），直接喂 ValidationError。
+    # 这里把不在 CompletionParams 白名单里的字段清掉，只保留 any-llm 知道的参数。
+    _valid = set(_cparams.model_fields.keys())
+    for k in list(d.keys()):
+        if k not in _valid:
+            d.pop(k, None)
     params = _cparams.model_validate(d)
     out = m["req"](params, provider_name="anthropic")
     out["model"] = model or body.get("model") or out.get("model") or "claude-3-5-sonnet-latest"
@@ -430,7 +437,9 @@ class AnthropicChunkTranslator:
         return ("data: %s\n\n" % json.dumps(d, ensure_ascii=False)).encode("utf-8")
 
     def finish(self):
+        """流结束时补一帧 [DONE]：Anthropic 上游断连（没有 message_stop）时，
+        上层 saw_finish 逻辑要靠它收场。"""
         if not self.m or self._finished:
             return b""
         self._finished = True
-        return b""
+        return b"data: [DONE]\n\n"

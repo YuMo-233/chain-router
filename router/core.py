@@ -1141,16 +1141,17 @@ class _AnthropicRespWrapper:
         return out
 
     def _translate_full(self, raw):
-        """非流式：Anthropic Message → OpenAI ChatCompletion JSON。"""
-        import anthropic, pydantic
-        try:
-            msg = anthropic.types.Message.model_validate(json.loads(raw.decode("utf-8", "ignore")))
-            self._buf = json.dumps(
-                anthropic_compat.anthropic_to_openai_response(msg),
-                ensure_ascii=False,
-            ).encode("utf-8")
-        except Exception:
-            self._buf = raw  # 翻译失败原样返回，上层按 JSON 失败处理
+        """非流式：Anthropic Message → OpenAI ChatCompletion JSON。
+
+        翻译失败抛异常，让上层 classify_exc 走 transient/retry 分支，
+        而不是把原始字节当 JSON 解析失败误判为 transient 触发换人重试。
+        """
+        import anthropic
+        msg = anthropic.types.Message.model_validate(json.loads(raw.decode("utf-8", "ignore")))
+        self._buf = json.dumps(
+            anthropic_compat.anthropic_to_openai_response(msg),
+            ensure_ascii=False,
+        ).encode("utf-8")
 
     def _readline_stream(self):
         # 一次 feed 可能吐出多帧，必须先排队，保证 readline 一次只给一帧；
@@ -1160,8 +1161,13 @@ class _AnthropicRespWrapper:
                 return b""
             line = self._resp.readline()
             if not line:
+                # 上游断连（没发 message_stop）：补一帧 [DONE] 收尾，
+                # 否则上层 saw_finish 永远不成立，整段流被当成半截失败。
                 self._eof = True
-                return b""
+                tail = self._tr.finish() if self._tr else b""
+                if tail:
+                    self._pending.append(tail)
+                break
             if not line.startswith(b"data:"):
                 continue        # event: 行等非数据行直接跳过
             payload = line[5:].strip()
