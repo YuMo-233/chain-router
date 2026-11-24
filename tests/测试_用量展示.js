@@ -101,7 +101,7 @@ console.log("---- 接线（静态）：状态真的接到那个 details 上了�
 check("面板有 id=advbox 且把状态写回", /id="advbox"'\+advOpenAttr\(\)/.test(body));
 check("点 summary 时先记下预期状态", /S\.advOpen = !s\.parentNode\.open/.test(body));
 check("toggle 监听挂在捕获阶段（toggle 不冒泡）",
-      /addEventListener\("toggle", function\(ev\)\{[\s\S]{0,200}?\}, true\);/.test(body));
+      /addEventListener\("toggle", function\(ev\)\{[\s\S]{0,600}?\}, true\);/.test(body));
 
 console.log("---- 表结构与列数对得上 ----");
 // 表头十列，顺序就是页面上看到的顺序（四列 token 在耗时之后，缓存夹在输出和合计之间）

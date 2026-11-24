@@ -225,7 +225,30 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             raise ClientGone()
 
-    def send_json(self, code, obj, headers=None):
+    def send_json(self, code, obj, headers=None, etag=False):
+        """etag=True 时自动算内容哈希，并在 If-None-Match 匹配时返回 304。
+        etag 用 W/ 弱标签（RFC 7232 §2.3.2），内容哈希前 12 位足够区分。
+        算哈希和发响应体共用同一份字节，不重复序列化。"""
+        if etag and isinstance(obj, dict):
+            content = json.dumps(obj, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            try:
+                # FIPS 环境下 md5 默认被禁，显式声明这是非安全用途的摘要
+                h = 'W/"' + hashlib.md5(content, usedforsecurity=False).hexdigest()[:12] + '"'
+            except TypeError:      # Python <3.9 不认这个关键字
+                h = 'W/"' + hashlib.md5(content).hexdigest()[:12] + '"'
+            inm = self.headers.get("If-None-Match", "")
+            if inm == h:
+                self.send_response(304)
+                self.send_header("ETag", h)
+                # 304 也要带上 200 时会给的缓存头（RFC 7232 §4.1）
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                return
+            headers = dict(headers or {})
+            headers["ETag"] = h
+            headers.setdefault("Cache-Control", "no-cache")
+            self.send_bytes(code, "application/json; charset=utf-8", content, headers=headers)
+            return
         if getattr(self, "_anthropic_mode", False):
             try:
                 obj = anthropic_compat.openai_to_anthropic_response(obj)
@@ -558,6 +581,8 @@ class Handler(BaseHTTPRequestHandler):
             # 请求的起点比内存里最老的还早：中间有日志在页签没开时滚出去了
             elif oldest > since + 1 and oldest > 0:
                 out["truncated"] = True
+            # 不加 ETag：页面是用 since 增量拉的，从不发 If-None-Match，
+            # 304 分支永远走不到，白算一次哈希
             return self.send_json(200, out)
         if path == "/_vendor/sortable.min.js":
             # 拖动排序库（SortableJS 1.15.6，MIT）。内置在仓库里而不是走 CDN：
@@ -695,7 +720,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {
             "ok": True,
             "port": state.ACTUAL_PORT,
-            "uptime": int(time.time() - STARTED),
+            # 只给"从哪一刻开始"，不给"已经跑了多久"：后者每秒都变，会让 ETag
+            # 永不命中（304 白算），也会让客户端在 304 时拿到冻结的秒数。
+            # 现在由页面拿这个时间戳自己减，304 复用旧包也不会停走
+            "started_at": int(STARTED),
             "stats": {"ok": STATS["ok"], "fail": STATS["fail"],
                       "chains": len(chains),
                       "members": sum(len(v) for v in chains.values()),
@@ -713,7 +741,7 @@ class Handler(BaseHTTPRequestHandler):
             "concur": concur_snapshot(),
             # 测速读数：排序时看它，比"感觉这家快"靠谱
             "speed": speed_snapshot(),
-        })
+        }, etag=True)
 
     def _backup_list(self):
         """列备份。保存线程可能正在轮转删除，所以每个文件都单独 try：
@@ -755,7 +783,7 @@ class Handler(BaseHTTPRequestHandler):
             "backups": self._backup_list()[:10],
             "version": file_version(),
             "restart_keys": ["listen_port", "max_concurrency", "open_browser"],
-        })
+        }, etag=True)
 
     def save_config(self):
         """设置页点保存。校验不过就一个字节都不写，把原因原样带回去。"""

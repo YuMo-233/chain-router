@@ -515,8 +515,6 @@ var S = {tab:"chains", cfg:null, state:null, dirty:false, errors:[], models:{}, 
          cdOpen:false,    /* 各种失败分别歇多久 */
          cd2Open:false,   /* 单独给某个模型设冷却 */
          logPage:1, logSize:50, logOpen:{},
-         cfgSeq:0,   /* 用户每改一次配置就 +1。用它判断"拉配置的请求发出后、
-                        数据回来前，用户有没有动过手"——动过就丢掉这份数据 */
          settle:0,   /* 拖动松手后的一小段静默期（时间戳），让落位动画走完再重绘 */
          stateOk:true}; /* 最近一次 /_state 是否成功。决定 livedot 该绿还是红 */
 
@@ -529,12 +527,148 @@ function esc(s){
 function P(){ return 'data-path="' + esc(JSON.stringify([].slice.call(arguments))) + '"'; }
 function clone(o){ return JSON.parse(JSON.stringify(o)); }
 function num(v,d){ var n=Number(v); return isFinite(n)?n:d; }
+
+/* ================= 数据层（借鉴 SWR / React Query 的成熟模式） =================
+   三级分工：
+
+   Store    —— 缓存底座。key → {data, etag, inflight, at}。
+   req      —— 取数。同 key 在途请求合并成一个；带 ETag 走 304 省流量；
+               用「代际号」丢弃过期响应（用户改了配置后，路上那份旧的就不许落地）。
+   Scheduler—— 什么时候取。可见性感知、指数退避、忙时让路（见文件末尾 Sched）。
+   Zones    —— 数据怎么落到页面。按分区增量更新，不再整页 innerHTML。 */
+
+var Store = {
+  cache: {},      // key → {data, etag, inflight, at}
+  gen: 0,         // 全局代际号：用户改配置（touch）时 +1，路上的旧响应作废
+  get: function(k){ var e=this.cache[k]; return e?e.data:null; },
+  put: function(k, data, etag){
+    var e=this.cache[k]||(this.cache[k]={});
+    e.data=data; e.etag=etag||null; e.at=Date.now();
+  }
+};
+
+/* 取数。参数：
+   key     缓存键（一般是 URL 本身）
+   url     请求地址
+   opts    { guard }  guard=true 时请求发出后 Store.gen 变了，响应直接丢弃
+   返回 Promise<data>；304 时用缓存数据 resolve（引用不变，调用方据此判断"没变"） */
+var STALE={};   // 哨兵：这批数据在路上时用户动过手，整批作废，调用方直接跳过这一轮
+function req(key, url, opts){
+  opts=opts||{};
+  var e=Store.cache[key]||(Store.cache[key]={});
+  // guard 语义不同的请求不能共用在途 Promise：轮询的可以被作废，
+  // 但用户点「放弃改动」主动发起的读取不能跟着被当成过期丢掉（反之亦然）
+  var slot=opts.guard?"ginflight":"inflight";
+  if(e[slot]) return e[slot];                     // 在途合并：同 key 同语义并发只发一个
+  var gen=Store.gen;
+  var headers={};
+  if(e.etag) headers["If-None-Match"]=e.etag;
+  // 超时兜底：一次请求如果永远不回来（服务端线程卡住、连接半开），
+  // 不加这道闸的话在途槽永远不清、调度的 running 也永不复位，页面就再也不更新了
+  var ctl=(typeof AbortController!=="undefined")?new AbortController():null;
+  var timer=ctl?setTimeout(function(){ try{ ctl.abort(); }catch(_){} }, 12000):null;
+  var p=fetch(url,{cache:"no-store",headers:headers,signal:ctl?ctl.signal:undefined}).then(function(r){
+    // 代际检查放最前：不论 304 还是 200，请求发出后用户动过手，这批数据就是过期的。
+    // 以前只在 200 的 json 回调里查代际，304 分支直接复用旧对象——等于给过期数据开后门，
+    // 轮询回来会把用户正改的东西顶掉，保存条也跟着消失。
+    if(opts.guard && gen!==Store.gen) return STALE;
+    if(r.status===304) return e.data;             // 没变：省掉整包 JSON，直接复用缓存
+    return r.json().then(function(d){
+      Store.put(key, d, r.headers.get("ETag"));
+      return d;
+    });
+  }).finally(function(){ if(timer) clearTimeout(timer); e[slot]=null; });
+  e[slot]=p;
+  return p;
+}
+
+/* ================= 分区渲染 =================
+   每个 zone 是页面上一块可以独立更新的区域：
+     sel     挂载点选择器
+     render  参数 → HTML 字符串（innerHTML 替换）
+   组卡片这类"一组一块"的区域用工厂现造（前缀:组名）。
+   两条护栏：
+     ① 焦点保护：用户正在这块里打字（INPUT/TEXTAREA/SELECT/contenteditable），
+        这一次先不动它——重建会吞掉未提交的输入；
+     ② 同串去重：生成的 HTML 和上次写进去的一模一样就跳过，DOM 一个字节不碰（不闪）。 */
+var Zones={
+  defs:{},   // id → {sel, render}
+  facs:{},   // 前缀 → function(arg) → {sel, render}（动态区工厂）
+  html:{},   // id → 上次写入的 HTML（去重用）
+  reg:function(id, sel, render){ this.defs[id]={sel:sel, render:render}; },
+  fac:function(prefix, make){ this.facs[prefix]=make; },
+  update:function(id, arg){
+    var d=this.defs[id];
+    if(!d){
+      var i=id.indexOf(":");
+      if(i<0 || !this.facs[id.slice(0,i)]) return false;
+      d=this.defs[id]=this.facs[id.slice(0,i)](id.slice(i+1));
+    }
+    var el=document.querySelector(d.sel);
+    if(!el) return false;                       // 挂载点不在（页签没开）：等整页渲染补上
+    var ae=document.activeElement;
+    if(ae && el.contains(ae) &&
+       (/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) || ae.isContentEditable)) return false;
+    var h;
+    try{ h=d.render(arg); }catch(err){ console.error("zone "+id, err); return false; }
+    if(this.html[id]===h) return false;
+    el.innerHTML=h; this.html[id]=h;
+    return true;
+  }
+};
+
+/* 静态区：页签里的固定块 */
+Zones.reg("stats",  '[data-zone="stats"]',  function(){ return statsHtml(); });
+Zones.reg("pins",   '[data-zone="pins"]',   function(){ return pinsHtml(); });
+Zones.reg("logcard",'[data-zone="logcard"]',function(){ return logCardHtml(); });
+Zones.reg("ccauto", '[data-zone="ccauto"]', function(){ return ccAutoHtml(); });
+Zones.reg("porthint",'[data-zone="porthint"]',function(){ return portHintHtml(); });
+Zones.reg("dstat",  '[data-zone="dstat"]',  function(){ return dataStateTableHtml(); });
+/* 组卡片里的两块：成员行（健康/速度/置顶徽标）与测速结果盒 */
+Zones.fac("gmem", function(g){
+  return {sel:'[data-grpcard="'+CSS.escape(g)+'"] .card-b', render:function(hm){ return chainRowsHtml(g, hm); }};
+});
+Zones.fac("gtest", function(g){
+  return {sel:'[data-tres="'+CSS.escape(g)+'"]', render:function(){ return testBox(g); }};
+});
+
+/* 页面正文里有没有被选中的文字：有的话重写 DOM 会把选区打掉，
+   用户刚要复制的一段就没了。忙分支里也要拿它挡一道 */
+function selInView(){
+  if(!window.getSelection) return false;
+  var s=window.getSelection();
+  if(!String(s)) return false;
+  var a=s.anchorNode, v=document.getElementById("view");
+  return !!(a && v && (a===v || v.contains(a)));
+}
+/* 忙时让路：与旧 busyNow 语义一致。分区渲染后大部分场景输入框不再被重建，
+   但拖拽中、选区中、弹窗开着的重绘仍要避开——只刷数据不碰 DOM。 */
+function busyNow(){
+  if(S.dirty) return true;
+  if(S.busy) return true;   // 测速进行中：别处重建行会把「测中…」冲掉
+  var typing=document.activeElement &&
+    /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+  if(document.querySelector("#mask.on")) return true;
+  if(typing) return true;
+  if(selInView()) return true;
+  if(document.querySelector("input[data-unlock]:not([readonly]), input[data-unlock]:not([data-mask])")) return true;
+  if(dragHold()) return true;
+  return !!S.settle && Date.now()<S.settle;
+}
 function dur(s){
   s=Math.max(0,Math.floor(s||0));
   if(s<60) return s+" 秒";
   if(s<3600) return Math.floor(s/60)+" 分钟";
   var h=Math.floor(s/3600), m=Math.floor((s%3600)/60);
   return h+" 小时"+(m?" "+m+" 分":"");
+}
+/* 服务已经跑了多久：服务端只给「从哪一刻开始」（绝对时间戳），这里现算。
+   不能要"已经跑了多少秒"——那字段每秒都变，会让 ETag 永不命中（304 白算），
+   而且 304 复用旧包时秒数就冻住了，「已运行」看着停走 */
+function uptimeOf(d){
+  if(!d) return 0;
+  if(d.started_at) return Math.max(0, Math.floor(Date.now()/1000 - d.started_at));
+  return Math.max(0, Math.floor(d.uptime||0));   // 旧版服务端只给 uptime，兜底
 }
 function toast(msg, kind, action, ms, full){
   var box=$("#toasts");
@@ -746,16 +880,18 @@ function refreshPins(){
     var p=(pins[g]&&pins[g].member===dispName(m))?pins[g]:null;
     var tag=row.querySelector(".ptag");
     if(tag){
+      var txt="";
       if(p){
-        tag.style.display="";
-        tag.textContent="置顶 · 剩 "+dur(p.left)+(p.active===false?"（未生效）":"");
-        tag.title=p.active===false?(p.why||"已失效"):"只影响新的请求，不动配置里的顺序";
-      }else{
-        tag.style.display="none"; tag.textContent="";
+        txt="置顶 · 剩 "+dur(p.left)+(p.active===false?"（未生效）":"");
       }
+      if(tag.textContent!==txt){
+        tag.textContent=txt;
+        tag.title=p?(p.active===false?(p.why||"已失效"):"只影响新的请求，不动配置里的顺序"):"";
+      }
+      if(tag.style.display!==(p?"":"none")) tag.style.display=p?"":"none";
     }
     var btn=row.querySelector(".pbtn");
-    if(btn && !btn.disabled){
+    if(btn && !btn.disabled && btn.textContent!==(p?"取消置顶":"置顶")){
       btn.textContent=p?"取消置顶":"置顶";
       btn.classList.toggle("pinon", !!p);
       btn.setAttribute("aria-label",(p?"取消置顶 ":"置顶 ")+dispName(m));
@@ -765,7 +901,7 @@ function refreshPins(){
   });
 }
 function touch(){
-  S.cfgSeq++;   // 发出的拉配置请求回来时，看这个数变了没有——变了说明数据已经过期
+  Store.gen++;   // 发出的拉配置请求回来时，看代际号变了没有——变了说明数据已经过期
   if(!S.dirty){ S.dirty=true; $("#savebar").classList.add("on"); }
   syncTestButtons();
 }
@@ -773,35 +909,73 @@ function cleanDirty(){
   S.dirty=false; $("#savebar").classList.remove("on");
 }
 
-function loadState(){
-  return fetch("/_state",{cache:"no-store"}).then(function(r){ return r.json(); })
-    .then(function(d){
-      if(d&&d.ok){
-        S.state=d; S.stateOk=true;
-        $("#sideaddr").textContent="127.0.0.1:"+d.port;
-        // 以前红过一次就红到底：瞬时断一下（服务重启、网络抖动）之后
-        // 明明恢复了，灯也不变回来。成功就该恢复绿色
-        $("#livedot").style.background="#22c55e";
-      }
-    })
-    .catch(function(){ S.stateOk=false; $("#livedot").style.background="#ef4444"; });
+/* 侧栏地址、数据更新时刻、服务启动时间：纯文字，忙时也可以安全更新 */
+function headerPatch(d){
+  $("#sideaddr").textContent="127.0.0.1:"+d.port;
+  var el=$("#livetime"), now=new Date();
+  if(el) el.textContent="数据更新于 "+
+    ("0"+now.getHours()).slice(-2)+":"+("0"+now.getMinutes()).slice(-2)+":"+("0"+now.getSeconds()).slice(-2);
+  // 服务启动时间：一眼看出现在跑的是新程序还是改代码前的旧进程
+  var ut=$("#uptimeTag"), up=uptimeOf(d);
+  if(ut && up>0){
+    var start=new Date(Date.now()-up*1000);
+    var hh=("0"+start.getHours()).slice(-2), mm=("0"+start.getMinutes()).slice(-2);
+    var mins=Math.floor(up/60);
+    ut.style.display="";
+    ut.textContent="服务启动于 "+hh+":"+mm;
+    ut.title="这个服务进程从 "+hh+":"+mm+" 跑到现在（"+dur(up)+"）。"+
+             "改 config.json 会自动生效，但改了 chain_router.py 要重启服务才生效";
+    if(mins<2) ut.style.color="#166534";   // 刚重启不久的标绿，好认
+    else ut.style.color="";
+  }
 }
-/* guard=true 只有轮询用：请求发出后用户改过配置（S.cfgSeq 变了），
+function loadState(){
+  // resolve true/false 表示这轮成功没有：调度器靠它决定失败计数复位还是累加。
+  // 以前这里没 return，调度器永远读到 undefined，退避计数只涨不落，5 秒轮询会退到 30 秒。
+  return req("state","/_state").then(function(d){
+    if(d===STALE || !d || !d.ok) return false;
+    S.state=d; S.stateOk=true;
+    headerPatch(d);
+    // 以前红过一次就红到底：瞬时断一下（服务重启、网络抖动）之后
+    // 明明恢复了，灯也不变回来。成功就该恢复绿色
+    $("#livedot").style.background="#22c55e";
+    return true;
+  }).catch(function(){ S.stateOk=false; $("#livedot").style.background="#ef4444"; return false; });
+}
+/* 把拉回来的配置灌进 S.cfg。返回 true 表示内容确实变了（304/同串则 false），
+   调用方据此决定要不要整页重绘。每次重建 S.cfg 对象——「放弃改动」靠的就是
+   换一份全新数据把编辑中的旧引用整体作废。
+   force=true：用户明确要求「以磁盘为准」（放弃改动/恢复备份/载入磁盘版本）。
+   这时哪怕内容与现在全等也要落一份新对象并清掉保存条——"打一个字又删掉"
+   这种情形内容全等，不 force 的话保存条永远留着，轮询也就永远让路了。 */
+function applyCfg(d, force){
+  if(!d||!d.ok) throw new Error("读不到配置");
+  // 克隆一份再交给页面：缓存里那份要保持和磁盘一致（用户改的是 S.cfg，
+  // 若共享同一个对象，改完又点「放弃改动」时会拿到已改脏的缓存，等于没放弃）
+  var c=clone(d.config);
+  c.listen_key="";
+  if(!c.disabled || typeof c.disabled!=="object" || Array.isArray(c.disabled)) c.disabled={};
+  Object.keys(c.providers).forEach(function(n){ c.providers[n].key=""; c.providers[n].key_clear=false; });
+  var changed = !S.cfg || JSON.stringify(c)!==JSON.stringify(S.cfg);
+  // meta 同理克隆：改名等处会就地改 meta.config.pid_names，共用引用会把缓存改脏，
+  // 之后「放弃改动」拿回的 304 旧包就已经被污染了
+  S.meta=clone(d); S.errors=[];
+  // 内容没变（304 命中，或轮询拿回和现在一模一样的数据）：S.cfg 和保存条一律不动。
+  // 否则用户正在编辑的改动会被这份"没变"的数据顶掉——轮询把人辛苦改的东西吃回去，
+  // 保存条也跟着消失，看起来就是"才改了一半自己弹回去了"。
+  if(!changed && !force) return false;
+  S.cfg=c; cleanDirty();
+  return true;
+}
+/* guard=true 只有轮询用：请求发出后用户改过配置（Store.gen 变了），
    这份数据就是过期的，直接丢掉——不然刚拖好的顺序、刚加的成员
    会被磁盘上的旧版本盖回去，保存条也跟着消失，看起来就是"自己弹回去了"。
    用户主动发起的读取（保存后、放弃改动、恢复备份）不带 guard，照旧覆盖。 */
-function loadCfg(guard){
-  var seq0=S.cfgSeq;
-  return fetch("/_config",{cache:"no-store"}).then(function(r){ return r.json(); })
-    .then(function(d){
-      if(!d||!d.ok) throw new Error("读不到配置");
-      if(guard && seq0!==S.cfgSeq) return;   // 数据在路上时用户动过手：这份不要了
-      var c=d.config;
-      c.listen_key="";
-      if(!c.disabled || typeof c.disabled!=="object" || Array.isArray(c.disabled)) c.disabled={};
-      Object.keys(c.providers).forEach(function(n){ c.providers[n].key=""; c.providers[n].key_clear=false; });
-      S.cfg=c; S.meta=d; cleanDirty(); S.errors=[];
-    });
+function loadCfg(guard, force){
+  return req("cfg","/_config",{guard:!!guard}).then(function(d){
+    if(d===STALE) return false;   // 路上用户动过手：这轮当没看见，一个字都不写回页面
+    return applyCfg(d, force);
+  });
 }
 
 /* ---------------- 渲染入口 ---------------- */
@@ -877,6 +1051,12 @@ function render(){
   }
   else html+=viewData();
   $("#view").innerHTML=html;
+  Zones.html={};   // 整页 DOM 刚换过，分区去重缓存作废（否则第一次轮询会误判"没变"）
+  // 动态分区（组卡片这类前缀:名字）跟着配置走：组删了旧条目就没人再用，
+  // 不清掉的话每加删一次组就留一份选择器在内存里。下次 update 会按需现造
+  Object.keys(Zones.defs).forEach(function(k){
+    if(k.indexOf(":")>=0) delete Zones.defs[k];
+  });
   putTempInputs(keepTemp);
   syncTestButtons();
   initSortable();
@@ -1314,16 +1494,56 @@ function connectHtml(){
 }
 
 /* ---------------- 路由组 ---------------- */
-function viewChains(){
-  var c=S.cfg, names=Object.keys(c.chains);
+/* 成员行（可独立更新的分区）：组卡片里的行列表，健康/速度/置顶徽标都在这 */
+function chainRowsHtml(g, hmap){
+  var c=S.cfg;
+  var off=offOf(g);
+  var pins=(S.state&&S.state.pins)||{};
+  // 一轮刷新里所有组共用同一份成员索引：以前每组进来都重扫一遍全部成员，N 组就是 N 次
+  var hm=hmap||chainHmap();
+  var rows=c.chains[g].map(function(m,i){
+    // m 是 pid 串（内部身份证）；给人看一律翻显示名，"供应商不存在"也按 pid 认
+    var dn=dispName(m);
+    var p=dn.slice(0, dn.indexOf("/")>=0?dn.indexOf("/"):dn.length);
+    var bad=dn.indexOf("/")<0 || !c.providers[p];
+    var isOff=off.indexOf(m)>=0;
+    // 已停用的成员本来就不会被试到，给它挂"置顶"标签只会让人误会
+    var pn=(!isOff && pins[g]&&pins[g].member===dn)?pins[g]:null;
+    var pinTxt=pn?("置顶 · 剩 "+dur(pn.left)+(pn.active===false?"（未生效）":"")):"";
+    return '<div class="mem'+(isOff?" off":"")+'" data-pinrow="1" data-group="'+esc(g)+'" data-member="'+esc(m)+'" data-i="'+i+'">'+
+      '<span class="grip" data-act="grip" title="按住这里上下拖，别的行会自动让位，松手落位（要保存才生效）" aria-label="拖动排序 '+esc(dn)+'">⋮⋮</span>'+
+      '<span class="idx">'+(i+1)+'</span>'+
+      '<span class="name" data-act="member-history" data-member="'+esc(m)+'" title="点开看这个模型的全部调用历史（不受面板保留条数限制，按时间倒序、可翻页）">'+esc(dn)+(bad?' <span class="tag bad">供应商不存在</span>':'')+'</span>'+
+      '<span class="tag brand ptag" title="只影响新的请求，不动配置里的顺序"'+(pn?'':' style="display:none"')+'>'+esc(pinTxt)+'</span>'+
+      (isOff?'<span class="tag plain" title="保存后不再参与这个组">已停用</span>'
+            :(hm[m]?healthTag(hm[m])+(hm[m].last&&hm[m].last!=="正常"
+                ?'<span class="why" title="'+esc(hm[m].last)+'">'+esc(hm[m].last)+'</span>':''):'') )+
+      concurTag(dn)+
+      spdHtml(dn)+
+      '<span class="ops">'+
+        '<button class="btn op" title="单独测这一个：发一个最小请求看通不通（停用的也能测，冷却中的也能测；测通了冷却直接解除）" data-act="test-one" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测试 '+esc(dn)+'">测试</button>'+
+        '<button class="btn op" '+(isOff?'disabled data-offdis="1" title="已停用的成员不参与请求，测了也不会被试到。先点「启用」再测"':'title="测速：发一个只要 '+esc(String(c.speed_max_tokens||512))+
+          ' token 的小请求，量「输出 token ÷ 整轮耗时」。等首字的时间也算在里面，所以这是你实际感受到的快慢"')+' data-act="speed" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测速 '+esc(dn)+'">测速</button>'+
+        '<button class="btn op pbtn'+(pn?" pinon":"")+'" '+(isOff?'disabled title="这个成员已停用，置顶也不会被试到。先点「启用」再置顶"':('title="'+(pn?"取消置顶：恢复配置里原来的顺序":"临时置顶：接下来的一段时间，新请求都会先试它，到点自动恢复。只影响请求顺序，不改配置")+'"'))+' data-act="pin" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(pn?"取消置顶 ":"临时置顶 ")+esc(dn)+'">'+(pn?"取消置顶":"置顶")+'</button>'+
+        '<button class="btn op" title="'+(isOff?"重新启用：保存后它会重新参与这个组":"停用：留在组里但不参与请求，保存后生效。想删干净请点右边的「删除」")+'" data-act="toggle-off" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(isOff?"启用 ":"停用 ")+esc(dn)+'">'+(isOff?"启用":"停用")+'</button>'+
+        '<button class="btn op danger-gap" title="从这个组里删除 '+esc(dn)+'（不会动供应商本身，别的组还在用它就没影响）" data-act="del-member" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="从组里删除 '+esc(dn)+'">删除</button>'+
+      '</span></div>';
+  }).join("");
+  return rows||'<div class="empty">空的，往下面加一个模型</div>';
+}
+function chainHmap(){
   var hmap={};
   if(S.state) S.state.groups.forEach(function(g){
     g.members.forEach(function(mm){ hmap[mm.id]=mm; });
   });
+  return hmap;
+}
+function viewChains(){
+  var c=S.cfg, names=Object.keys(c.chains);
   /* 顶部：全局健康摘要（统计卡），数字是运行态，一直显示 */
-  var h=statsHtml();
+  var h='<div data-zone="stats">'+statsHtml()+'</div>';
   // 临时置顶提醒条，放在各组卡片之前，显眼
-  h+=pinsHtml();
+  h+='<div data-zone="pins">'+pinsHtml()+'</div>';
   // 操作说明条：写清楚怎么拖、停用/置顶是什么意思
   h+='<div class="note" style="margin-bottom:14px">'+
     '<span style="display:block">按顺序从上往下试：第一个能用就直接返回，坏了才看下一个，所以把最稳的放最上面。<br>'+
@@ -1334,37 +1554,8 @@ function viewChains(){
   if(!names.length){
     h+=emptyGuideHtml();
   }
+  var hm=chainHmap();   // 整页建一次，所有组共用
   names.forEach(function(g){
-    var off=offOf(g);
-    var pins=(S.state&&S.state.pins)||{};
-    var rows=c.chains[g].map(function(m,i){
-      // m 是 pid 串（内部身份证）；给人看一律翻显示名，"供应商不存在"也按 pid 认
-      var dn=dispName(m);
-      var p=dn.slice(0, dn.indexOf("/")>=0?dn.indexOf("/"):dn.length);
-      var bad=dn.indexOf("/")<0 || !c.providers[p];
-      var isOff=off.indexOf(m)>=0;
-      // 已停用的成员本来就不会被试到，给它挂"置顶"标签只会让人误会
-      var pn=(!isOff && pins[g]&&pins[g].member===dn)?pins[g]:null;
-      var pinTxt=pn?("置顶 · 剩 "+dur(pn.left)+(pn.active===false?"（未生效）":"")):"";
-      return '<div class="mem'+(isOff?" off":"")+'" data-pinrow="1" data-group="'+esc(g)+'" data-member="'+esc(m)+'" data-i="'+i+'">'+
-        '<span class="grip" data-act="grip" title="按住这里上下拖，别的行会自动让位，松手落位（要保存才生效）" aria-label="拖动排序 '+esc(dn)+'">⋮⋮</span>'+
-        '<span class="idx">'+(i+1)+'</span>'+
-        '<span class="name" data-act="member-history" data-member="'+esc(m)+'" title="点开看这个模型的全部调用历史（不受面板保留条数限制，按时间倒序、可翻页）">'+esc(dn)+(bad?' <span class="tag bad">供应商不存在</span>':'')+'</span>'+
-        '<span class="tag brand ptag" title="只影响新的请求，不动配置里的顺序"'+(pn?'':' style="display:none"')+'>'+esc(pinTxt)+'</span>'+
-        (isOff?'<span class="tag plain" title="保存后不再参与这个组">已停用</span>'
-              :(hmap[m]?healthTag(hmap[m])+(hmap[m].last&&hmap[m].last!=="正常"
-                  ?'<span class="why" title="'+esc(hmap[m].last)+'">'+esc(hmap[m].last)+'</span>':''):'') )+
-        concurTag(dn)+
-        spdHtml(dn)+
-        '<span class="ops">'+
-          '<button class="btn op" title="单独测这一个：发一个最小请求看通不通（停用的也能测，冷却中的也能测；测通了冷却直接解除）" data-act="test-one" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测试 '+esc(dn)+'">测试</button>'+
-          '<button class="btn op" '+(isOff?'disabled data-offdis="1" title="已停用的成员不参与请求，测了也不会被试到。先点「启用」再测"':'title="测速：发一个只要 '+esc(String(c.speed_max_tokens||512))+
-            ' token 的小请求，量「输出 token ÷ 整轮耗时」。等首字的时间也算在里面，所以这是你实际感受到的快慢"')+' data-act="speed" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测速 '+esc(dn)+'">测速</button>'+
-          '<button class="btn op pbtn'+(pn?" pinon":"")+'" '+(isOff?'disabled title="这个成员已停用，置顶也不会被试到。先点「启用」再置顶"':('title="'+(pn?"取消置顶：恢复配置里原来的顺序":"临时置顶：接下来的一段时间，新请求都会先试它，到点自动恢复。只影响请求顺序，不改配置")+'"'))+' data-act="pin" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(pn?"取消置顶 ":"临时置顶 ")+esc(dn)+'">'+(pn?"取消置顶":"置顶")+'</button>'+
-          '<button class="btn op" title="'+(isOff?"重新启用：保存后它会重新参与这个组":"停用：留在组里但不参与请求，保存后生效。想删干净请点右边的「删除」")+'" data-act="toggle-off" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(isOff?"启用 ":"停用 ")+esc(dn)+'">'+(isOff?"启用":"停用")+'</button>'+
-          '<button class="btn op danger-gap" title="从这个组里删除 '+esc(dn)+'（不会动供应商本身，别的组还在用它就没影响）" data-act="del-member" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="从组里删除 '+esc(dn)+'">删除</button>'+
-        '</span></div>';
-    }).join("");
     var lastP=S.lastProv[g]||"";
     var opts=Object.keys(c.providers).map(function(p){
       return '<option value="'+esc(p)+'"'+(p===lastP?" selected":"")+'>'+esc(p)+'</option>';
@@ -1379,7 +1570,7 @@ function viewChains(){
         '<button class="btn ghost sm" data-act="rename-chain" data-group="'+esc(g)+'">改名</button>'+
         '<button class="btn ghost sm" data-act="del-chain" data-group="'+esc(g)+'">删除</button>'+
       '</div>'+
-      '<div class="card-b tight">'+(rows||'<div class="empty">空的，往下面加一个模型</div>')+'</div>'+
+      '<div class="card-b tight">'+chainRowsHtml(g, hm)+'</div>'+
       '<div style="padding:12px 18px;background:#fafbfc;border-top:1px solid var(--line2)">'+
         (Object.keys(c.providers).length?'':'<div class="note warn" style="margin-bottom:10px"><span>还没添加供应商，没地方拿模型。<button class="btn sm" style="margin-left:8px" data-act="tab" data-tab="providers">去添加供应商</button></span></div>')+
         '<div class="flexrow" style="flex-wrap:wrap" data-addrow="'+esc(g)+'">'+
@@ -1399,7 +1590,7 @@ function viewChains(){
   // 空态那张引导卡里已经有「直接建路由组」，这里再放一个就重复了
   if(names.length) h+='<button class="btn" data-act="add-chain">＋ 新建路由组</button>';
   // 查账和接客户端的说明都收在页面末尾：最近调用默认折叠，展开才占地方
-  if(names.length) h+=logCardHtml();
+  if(names.length) h+='<div data-zone="logcard">'+logCardHtml()+'</div>';
   h+=connectHtml();
   return h;
 }
@@ -1512,6 +1703,31 @@ function injOpenAttr(){ return S.injOpen?" open":""; }
 function cdOpenAttr(){ return S.cdOpen?" open":""; }
 function cd2OpenAttr(){ return S.cd2Open?" open":""; }
 function logOpenAttr(){ return S.logOpenCard?" open":""; }
+/* 并发上限卡里「路由自己学到的」那一块：随运行态变，单独成 zone */
+function ccAutoHtml(){
+  var sc=(S.state&&S.state.concur)||{};
+  var has=false;
+  Object.keys(sc).forEach(function(m){ if((sc[m]||{}).src==="auto") has=true; });
+  if(!has) return "";
+  return '<div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--line2)">'+
+    '<div class="hint" style="margin-bottom:6px">路由自己学到的（观察撞车得来，不进配置文件）：</div>'+
+    Object.keys(sc).map(function(m){
+      var v=sc[m];
+      if(v.src!=="auto") return "";
+      return '<span class="chip" style="cursor:default" title="'+esc(v.why||"")+'">'+esc(m)+' → '+v.cap+'（自动）'+
+        ' <button class="btn sm" style="height:20px;padding:0 6px;margin-left:2px" data-act="forget-cc" data-member="'+esc(m)+'" title="忘掉这个自学值，让它重新观察">忘掉</button></span>';
+    }).join("")+
+    ' <button class="btn sm" data-act="forget-cc" data-member="" title="把所有自学值清掉，从零开始学">全部忘掉</button>'+
+    '</div>';
+}
+/* 端口那行的说明：随实际监听端口变，单独成 zone */
+function portHintHtml(){
+  var c=S.cfg;
+  return '现在实际在 <code>127.0.0.1:'+esc((S.state&&S.state.port)||c.listen_port)+'</code> 上跑。'+
+    (S.state&&String(S.state.port)!==String(c.listen_port)
+      ?'改成 '+esc(c.listen_port)+' 之后，<b>要重启才生效</b>。'
+      :'改完要重启程序才生效。');
+}
 function viewSettings(){
   var c=S.cfg;
   function row(title, hint, key, unit){
@@ -1533,10 +1749,7 @@ function viewSettings(){
     '<div class="grid2">'+
       '<div class="field"><label>监听端口</label>'+
         '<input class="inp" type="number" '+P("listen_port")+' data-type="num" value="'+esc(c.listen_port)+'">'+
-        '<div class="hint">现在实际在 <code>127.0.0.1:'+esc((S.state&&S.state.port)||c.listen_port)+'</code> 上跑。'+
-          (S.state&&String(S.state.port)!==String(c.listen_port)
-            ?'改成 '+esc(c.listen_port)+' 之后，<b>要重启才生效</b>。'
-            :'改完要重启程序才生效。')+'</div></div>'+
+        '<div class="hint" data-zone="porthint">'+portHintHtml()+'</div></div>'+
       '<div class="field"><label>接口口令（可留空）</label>'+
         '<div class="flexrow">'+
           '<input class="inp mono" '+P("listen_key")+' '+
@@ -1612,18 +1825,7 @@ function viewSettings(){
         return '<span class="chip" style="cursor:default">'+esc(dispName(m))+' → 同时最多 '+esc(ccs[m])+' 个'+
           '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-cc" data-member="'+esc(m)+'" title="删掉这条手填上限，改回不限（自己学到的值不受影响）">删除</button></span>';
       }).join("")+'</div>':'')+
-      (S.state&&S.state.concur&&Object.keys(S.state.concur).some(function(m){
-          return (S.state.concur[m]||{}).src==="auto"; })?
-        '<div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--line2)">'+
-        '<div class="hint" style="margin-bottom:6px">路由自己学到的（观察撞车得来，不进配置文件）：</div>'+
-        Object.keys(S.state.concur).map(function(m){
-          var v=S.state.concur[m];
-          if(v.src!=="auto") return "";
-          return '<span class="chip" style="cursor:default" title="'+esc(v.why||"")+'">'+esc(m)+' → '+v.cap+'（自动）'+
-            ' <button class="btn sm" style="height:20px;padding:0 6px;margin-left:2px" data-act="forget-cc" data-member="'+esc(m)+'" title="忘掉这个自学值，让它重新观察">忘掉</button></span>';
-        }).join("")+
-        ' <button class="btn sm" data-act="forget-cc" data-member="" title="把所有自学值清掉，从零开始学">全部忘掉</button>'+
-        '</div>':'')+
+      '<div data-zone="ccauto">'+ccAutoHtml()+'</div>'+
     '</div></div>';
 
   h+='<div class="card" data-oc="测速"><div class="card-h"><b>测速</b><span class="grow"></span>'+
@@ -1880,15 +2082,19 @@ function viewData(){
     '<div class="note warn" style="margin-top:12px"><span><b>下载的文件里有明文密钥。</b>自己留底可以，别发到群里或传到网盘。</span></div>'+
   '</div></div>';
 
-  h+='<div class="card" data-oc="运行状态"><div class="card-h"><b>运行状态</b></div><div class="card-b">'+
-    '<table><tr><th>项目</th><th>值</th></tr>'+
+  h+='<div class="card" data-oc="运行状态"><div class="card-h"><b>运行状态</b></div>'+
+    '<div class="card-b" data-zone="dstat">'+dataStateTableHtml()+'</div></div>';
+  return h;
+}
+function dataStateTableHtml(){
+  var st=S.state;
+  return '<table><tr><th>项目</th><th>值</th></tr>'+
     '<tr><td>监听地址</td><td class="mono">127.0.0.1:'+((st&&st.port)||S.cfg.listen_port)+'</td></tr>'+
-    '<tr><td>已运行</td><td>'+dur((st&&st.uptime)||0)+'</td></tr>'+
+    '<tr><td>已运行</td><td>'+dur(uptimeOf(st))+'</td></tr>'+
     '<tr><td>本次启动请求</td><td>成功 '+((st&&st.stats.ok)||0)+' · 失败 '+((st&&st.stats.fail)||0)+'</td></tr>'+
     '<tr><td>路由组 / 成员</td><td>'+Object.keys(S.cfg.chains).length+' 组 / '+
       Object.keys(S.cfg.chains).reduce(function(a,g){ return a+S.cfg.chains[g].length; },0)+' 个</td></tr>'+
-    '</table></div></div>';
-  return h;
+    '</table>';
 }
 
 /* ---------------- 结构操作 ---------------- */
@@ -2111,8 +2317,8 @@ async function askSpeed(payload, btn, g, busyText){
     }else{
       toast(d.error||"一个都没测通","bad");
     }
-    // 测试/测速会改健康状态，路由组页有健康徽标，重绘一次让它跟上
-    loadState().then(function(){ if(S.tab==="chains") render(); });
+    // 测试/测速会改健康状态，路由组页有健康徽标，增量刷一次让它跟上
+    renderIfIdle();
   }catch(e){
     toast("测速请求没发出去："+(e.message||e),"bad");
   }finally{
@@ -2123,6 +2329,7 @@ async function testOne(g, m, btn){
   // m 是 pid 串；提示语用显示名，请求原样发（后端两个都认）
   var dn=dispName(m);
   var old=btn.textContent; btn.disabled=true; btn.textContent="测中…";
+  S.busy=true;   // 测试期间让轮询让路：和 testGroup 一个待遇，别回来对同一个结果盒双写
   S.lastTest[g]={pending:true};
   var box=document.querySelector('[data-tres="'+CSS.escape(g)+'"]');
   if(box) box.innerHTML=testBox(g);
@@ -2137,13 +2344,17 @@ async function testOne(g, m, btn){
               :(dn+" 不通"+(d.results&&d.results[0]&&d.results[0].cooling?"，冷却维持原样":"")),
       d.ok?"ok":"bad",
       null, null, d.ok?"":String((d.results&&d.results[0]&&d.results[0].reason)||""));
-    // 测试会改健康状态，路由组页有健康徽标，重绘一次让它跟上
-    // （走 renderIfIdle：测试这几秒里用户可能拖到一半、打字到一半）
-    renderIfIdle();
-  }catch(e){
+    }catch(e){
     S.lastTest[g]={ok:false,results:[],error:String(e.message||e)};
     if(box) box.innerHTML=testBox(g);
-  }finally{ btn.disabled=false; btn.textContent=old; }
+  }finally{
+    btn.disabled=false; btn.textContent=old; S.busy=false;
+    // 测试会改健康状态，路由组页有健康徽标，重绘一次让它跟上。
+    // 必须等 S.busy 落回 false 再调：busyNow 现在把"测试进行中"也算忙，
+    // 早一步调等于什么都没刷。renderIfIdle 自己会再判一次忙，
+    // 测试这几秒里用户可能拖到一半、打字到一半
+    renderIfIdle();
+  }
 }
 function sortBySpeed(g){
   var st=(S.state&&S.state.speed)||{}, arr=S.cfg.chains[g]||[];
@@ -2199,14 +2410,13 @@ async function testGroup(g, btn){
     toast(d.ok?("通了："+dispName(d.member)+"（冷却已解除）"):
             (failRows.length===1?"不通："+dispName(failRows[0].member):"一个都没通"), d.ok?"ok":"bad",
       null, null, d.ok?"":failRows.map(function(x){ return dispName(x.member)+"："+x.reason; }).join("\n")||String(d.error||""));
-    // 测试会改健康状态，路由组页有健康徽标，重绘一次让它跟上
-    // （走 renderIfIdle：测试这几秒里用户可能拖到一半、打字到一半）
-    renderIfIdle();
-  }catch(e){
+    }catch(e){
     S.lastTest[g]={ok:false,error:String(e.message||e)};
     if(box) box.innerHTML=testBox(g);
   }finally{
     btn.disabled=false; btn.textContent=old; S.busy=false;
+    // 同样要等 S.busy 落回 false 再刷（busyNow 现在含"测试进行中"）
+    renderIfIdle();
   }
 }
 async function pullModels(name, btn){
@@ -2470,7 +2680,7 @@ async function save(force){
       var pick=await dialog({title:"配置在别处被改过了",
         text:"磁盘上的 config.json 在你编辑期间被改过（另一个窗口，或者你手动改了文件）。保留哪一份？",
         ok:"以本页为准", extra:"载入磁盘版本", danger:true});
-      if(pick==="extra"){ await loadCfg(); await loadState(); render(); toast("已载入磁盘上的最新配置"); }
+      if(pick==="extra"){ await loadCfg(false, true); await loadState(); render(); toast("已载入磁盘上的最新配置"); }
       else if(pick===true){ S.saving=false; await save(true); }  // 先撤守卫再递归，否则内层被吞
       return;
     }
@@ -2520,15 +2730,12 @@ function dragHold(){
   return !!document.querySelector(".sortable-chosen,.sortable-ghost,.drag-sort-ghost") ||
          document.body.classList.contains("drag-sorting");
 }
-/* "拉完状态就重绘"的统一入口：测速/测试/冷却倒计时这些异步链路完成后
-   想重绘页面，都得走这里——调用时判一次忙，loadState 回来后再判一次
-   （跟 tick 同一个坑：数据在路上这几百毫秒里用户可能才抓起一行拖、
-   才点进输入框，不重判就会把拖到一半的行、打了一半的字整页拆掉）。
-   非 chains 页没有可拖的行，照旧直接刷状态即可。 */
+/* "拉完状态就增量刷新"的统一入口：测速/测试/冷却倒计时这些异步链路完成后
+   想刷新页面，都得走这里——调用时判一次忙，loadState 回来后再判一次
+   （数据在路上这几百毫秒里用户可能才抓起一行拖、才点进输入框）。
+   只更新随运行态变化的分区，不整页重建。 */
 function renderIfIdle(){
-  if(S.tab!=="chains"){ loadState(); return; }
-  if(busyNow()){ loadState(); return; }   // 只刷状态数据，不碰 DOM
-  loadState().then(function(){ if(!busyNow()) render(); });
+  loadState().then(function(){ if(!busyNow()) updateDynZones(); });
 }
 /* 拖完只刷新序号文字和 data-i（其他行的 HANDLER 都按 data-group/data-i 定位，
    data-i 不更新的话「停用/置顶」会点到邻居身上）。不重绘整页，避让动画才留得住。 */
@@ -3001,7 +3208,7 @@ document.addEventListener("click", async function(ev){
   if(act==="show-err"){ showErrBox(); return; }
   if(act==="discard"){
     if(!await confirmBox("放弃改动？","这次改的内容会全部丢掉，回到保存前的状态。","放弃改动",true)) return;
-    await loadCfg(); render(); return;
+    await loadCfg(false, true); render(); return;
   }
   if(act==="save"){ save(); return; }
   if(act==="copy"){
@@ -3212,7 +3419,7 @@ document.addEventListener("click", async function(ev){
       .then(function(r){ return r.json(); })
       .then(function(j){
         toast(j&&j.msg?j.msg:"已忘掉", j&&j.ok?"ok":"bad");
-        if(j&&j.ok) loadState();
+        if(j&&j.ok) renderIfIdle();
       })
       .catch(function(e){ toast("没连上服务："+e,"bad"); });
     return;
@@ -3356,7 +3563,7 @@ document.addEventListener("click", async function(ev){
     // 置顶偏不亮，人就会以为没生效、一直找保存按钮。
     toast("已置顶 "+dn7+"，"+dur(left)+"后自动取消。已立即生效，不用点保存（置顶只存内存里，重启服务就恢复原顺序）","ok",
       {label:"取消置顶", fn:function(){
-        doPin(mem7,0).then(function(){ return loadState(); }).then(render);
+        doPin(mem7,0).then(function(){ renderIfIdle(); });
       }});
     return;
   }
@@ -3441,7 +3648,7 @@ document.addEventListener("click", async function(ev){
     var r=await fetch("/_restore",{method:"POST"});
     var d=await r.json();
     if(!d.ok){ toast((d.errors||["恢复失败"])[0],"bad"); return; }
-    await loadCfg(); await loadState(); render(); toast("已恢复上一份配置","ok"); return;
+    await loadCfg(false, true); await loadState(); render(); toast("已恢复上一份配置","ok"); return;
   }
 });
 
@@ -3473,83 +3680,83 @@ window.addEventListener("beforeunload", function(ev){
 });
 
 /* ---------------- 启动 ---------------- */
-// 空闲判定提为共享函数：5 秒 tick 和 1 秒冷却倒数回调都要用（两个作用域，
-// 局部变量 busy 在回调里拿不到，之前引用成了 ReferenceError）
-function busyNow(){
-  // 正在打字/选字/改密钥/有未保存改动时算 busy：这轮只刷状态不重绘，
-  // 免得整页重建把光标、选区、掩码态、弹层全清掉
-  var typing = document.activeElement &&
-    /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
-  // 确认框/输入框弹层开着也算忙：处理器在弹窗前就把 S.cfg 抓在手里了，
-  // 轮询若在弹窗期间换掉 S.cfg，点「确定」后的改动会落在旧对象上，静默丢失
-  if(document.querySelector("#mask.on")) return true;
-  var selecting=false;
-  // 只有选中了会被重绘的内容（#view 里的）才算 busy：弹窗/顶栏里的选区
-  // 重绘碰不到，不该因为复制了一段日志就把 5 秒刷新永久冻住
-  if(window.getSelection){
-    var selsel=window.getSelection();
-    if(String(selsel)){
-      var anc=selsel.anchorNode, view=document.getElementById("view");
-      selecting=!!(anc && view && (anc===view || view.contains(anc)));
-    }
-  }
-  var keying = !!document.querySelector("input[data-unlock]:not([readonly]), input[data-unlock]:not([data-mask])");
-  // 拖拽中/刚松手也算忙：拖着的时候整页重建会把 Sortable 手里的行拆掉
-  // （行弹回或消失）；刚松手的几百毫秒里落位动画还在走，重建会让动画断掉、
-  // 行抽一下才稳住——两种看起来都是"回弹"
-  return S.dirty || typing || selecting || keying || dragHold() ||
-         (!!S.settle && Date.now()<S.settle);
-}
-function tick(){
-  if(S.busy) return;
-  var busy0 = busyNow();
-  var run = busy0 ? Promise.resolve() : loadCfg(true).catch(function(){ return null; });
-  run.then(function(){ return loadState(); }).then(function(){
-    // 判忙是这一轮开始时的事，数据回来已经过了一段网络时间。这期间用户
-    // 可能才点进输入框、才按下行，或者才抓起一行拖——这时还按开头那个
-    // "不忙"继续整页重建，打了一半的字、拖到一半的行就都没了。
-    // 所以动手前再问一次现在忙不忙，忙就退回"只刷状态"那条路。
-    var busy = busy0 || busyNow();
-    if(!busy){
-      var el=$("#livetime");
-      if(el){ var d=new Date(); el.textContent="数据更新于 "+
-        ("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2); }
-    }
-    // 服务启动时间：一眼看出现在跑的是新程序还是改代码前的旧进程
-    var ut=$("#uptimeTag");
-    if(ut && S.state && S.state.uptime){
-      var start=new Date(Date.now()-S.state.uptime*1000);
-      var hh=("0"+start.getHours()).slice(-2), mm=("0"+start.getMinutes()).slice(-2);
-      var mins=Math.floor(S.state.uptime/60);
-      ut.style.display="";
-      ut.textContent="服务启动于 "+hh+":"+mm;
-      ut.title="这个服务进程从 "+hh+":"+mm+" 跑到现在（"+dur(S.state.uptime)+"）。"+
-               "改 config.json 会自动生效，但改了 chain_router.py 要重启服务才生效";
-      if(mins<2) ut.style.color="#166534";   // 刚重启不久的标绿，好认
-      else ut.style.color="";
-    }
+/* 调度器：什么时候取数、取回来干什么。
+   - 每 5 秒一轮；连续失败按 5→10→20→30 秒退避，成功立刻复位；
+   - 页面在后台（document.hidden）不轮询，切回前台立刻补一轮（kick）；
+   - 忙（打字/拖拽/未保存/弹窗）时配置连拉都不拉，状态回来也只刷顶栏和置顶条；
+   - 配置真变了（外部改文件/别的窗口保存过）才整页重建，其余一律按分区增量更新。
+   运行日志页签例外：行 DOM 是增量流，它自己 2 秒拉一次，这里不插手。 */
+var Sched={timer:null, fails:0, period:5000, running:false, pendingCfg:false,
+  start:function(){ this.stop(); this.schedule(); },
+  stop:function(){ if(this.timer){ clearTimeout(this.timer); this.timer=null; } },
+  schedule:function(){
+    this.stop();   // 一次只留一个定时器：kick() 或已在途的 tick 各排一个会双重触发
+    var self=this;
+    var ms=this.fails ? Math.min(30000, this.period*Math.pow(2,this.fails)) : this.period;
+    this.timer=setTimeout(function(){ self.tick(); }, ms);
+  },
+  kick:function(){ this.stop(); this.tick(); },   // 切回前台：立刻补一轮
+  tick:function(){
+    var self=this;
+    if(this.running || S.busy){ this.schedule(); return; }
+    if(document.hidden){ this.schedule(); return; }
+    this.running=true;
+    var ok=false;
+    var busy0=busyNow();
+    var p = busy0 ? Promise.resolve(false)
+                  : loadCfg(true).catch(function(){ return false; });
+    p.then(function(cfgChanged){
+      return loadState().then(function(st){ return {cfgChanged:cfgChanged, st:st}; });
+    }).then(function(r){
+      ok=!!r.st;
+      if(r.cfgChanged) self.pendingCfg=true;
+    if(S.tab==="rawlog") return;                  // 增量流自己管，别插手
+    // 数据回来已经过了一段网络时间：这期间用户可能才点进输入框、才抓起一行拖，
+    // 动手前再判一次忙
+    var busy=busy0||busyNow();
+    if(self.pendingCfg && !busy){ self.pendingCfg=false; render(); return; }
     if(busy){
-      // 正在拖某一行的手：连状态都别刷，只改文字不动 DOM——
-      // 整页一旦重建，Sortable 手里那行的引用就失效，落点会算错、行会闪。
-      // 涂绿要以最近一次 /_state 成功为准：服务真挂了拖着不动也该保持红色，
-      // 别让人看着绿灯等一个不会来的响应
-      if(dragHold()){ if(S.stateOk!==false) $("#livedot").style.background="#22c55e"; return; }
-      if(S.tab==="chains") refreshPins();   // 只刷置顶那几块，输入框不动
+      // 忙：只碰纯展示的东西。拖拽中连置顶条都别动（Sortable 手里的行引用会失效）；
+      // 用户在选文字的时候也先别动（重写会清掉选区）
+      if(S.tab==="chains" && !dragHold() && !selInView()){ refreshPins(); Zones.update("pins"); }
       return;
     }
-    // 空闲时连配置一起读（磁盘上改过的自动跟上）并整页重绘，
-    // 不用再手动点「重新读取」。配置没变时 loadCfg 会跳过重绘，开销很小。
-    // 运行日志页签例外：行 DOM 是增量流，整页重绘会抖掉滚动位置，
-    // 它自己 2 秒拉一次增量，这里不插手
-    if(S.tab==="rawlog") return;
-    render();
-  }).catch(function(){ /* 服务暂时没响应就保持现有页面 */ });
+      updateDynZones();
+    }).catch(function(){ ok=false; }).then(function(){
+      self.running=false;
+      self.fails=ok?0:self.fails+1;
+      self.schedule();
+    });
+  }
+};
+
+/* 空闲时按页签只更新"随运行态变化"的分区。
+   配置驱动的结构（新增/删除组和成员、改名）不在这里——那些动作自己会 render()。 */
+function updateDynZones(){
+  if(!S.cfg) return;
+  var any=false;
+  if(S.tab==="chains"){
+    any=Zones.update("stats")||any; any=Zones.update("pins")||any;
+    var hm=chainHmap();   // 一轮建一次，各组分区的 render 传下去复用
+    Object.keys(S.cfg.chains).forEach(function(g){
+      any=Zones.update("gmem:"+g, hm)||any; any=Zones.update("gtest:"+g)||any;
+    });
+    any=Zones.update("logcard")||any;
+  }else if(S.tab==="settings"){
+    any=Zones.update("ccauto")||any; any=Zones.update("porthint")||any;
+  }else if(S.tab==="data"){
+    any=Zones.update("dstat")||any;
+  }
+  // 分区是整块换 innerHTML，新节点没有目录编号（data-oci 是整页渲染时按 DOM
+  // 顺序发的）：不补一遍，右侧目录里「总体情况」「最近调用」点不动、滚顶也不高亮
+  if(any) renumberOutline();
 }
+
 Promise.all([loadState(), loadCfg()]).then(function(){
   render();
-  setInterval(tick, 5000);
+  Sched.start();
   // 冷却徽标倒计时：「冷却 45 秒」原地不动会让人以为卡住了。
-  // 只改文字不动 DOM 结构，不打断输入；到 0 拉一次状态把徽标换掉。
+  // 只改文字不动 DOM 结构，不打断输入；到 0 增量刷新把徽标换掉。
   setInterval(function(){
     var live=document.querySelectorAll("[data-coolleft]");
     if(!live.length) return;
@@ -3566,14 +3773,14 @@ Promise.all([loadState(), loadCfg()]).then(function(){
       }
       else x.removeAttribute("data-coolleft");
     });
-    // 归零后的重绘走 renderIfIdle：跟 tick 同一个坑，loadState 在路上
-    // 这几百毫秒里用户可能才抓起一行拖、才点进输入框，不重判就会打断
-    if(!document.querySelector("[data-coolleft]") && S.tab==="chains") renderIfIdle();
+    // 归零后的刷新走 renderIfIdle：loadState 在路上这几百毫秒里
+    // 用户可能才抓起一行拖、才点进输入框，不重判就会打断
+    if(!document.querySelector("[data-coolleft]")) renderIfIdle();
   }, 1000);
   // 后台标签页的定时器被浏览器钳到分钟级：切回来时倒计时虚高、状态发旧。
   // 一回到前台就立刻拉一轮，别让人盯着假秒数等
   document.addEventListener("visibilitychange", function(){
-    if(!document.hidden) tick();
+    if(!document.hidden) Sched.kick();
   });
 }).catch(function(e){
   $("#view").innerHTML='<div class="card"><div class="empty">读不到配置：'+esc(e.message||e)+'</div></div>';
