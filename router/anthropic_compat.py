@@ -1,8 +1,13 @@
 """anthropic_compat：Anthropic Messages 协议与 OpenAI Chat 协议互转。
 
+方向A（Anthropic 入口）：客户端发 Anthropic /v1/messages → 翻成 OpenAI 请求
+发给上游 → 响应翻回 Anthropic 事件。
+
+方向B（Anthropic 上游）：OpenAI 客户端 → 供应商配 protocol="anthropic" → 请求
+翻成 Anthropic /v1/messages → 响应翻回 OpenAI chunk。
+
 协议细节全部交给 any-llm 的纯转换函数（它没有网络 IO），本模块只补它
 不管的三件事，避免自己手搓协议：
-
   1. 字段名对齐：any-llm 认 reasoning 对象（{"reasoning":{"content":...}}），
      本项目 think_delta 产出的是平铺字符串 reasoning_content / reasoning。
   2. 流末收尾：any-llm 不生成 message_delta（stop_reason/usage）与 message_stop。
@@ -275,3 +280,157 @@ class SSETranslator:
             pass
         out += _sse("message_stop", {"type": "message_stop"})
         return out
+
+
+# ==================== 方向B：OpenAI 客户端 → Anthropic 上游 ====================
+
+# 单独加载方向B需要的转换函数（避免跟方向A共用 _CACHE，惰性加载不互串）
+_B_CACHE = {}
+
+
+def _load_b():
+    """惰性加载方向B转换函数（Anthropic provider 的 utils）。"""
+    if "m" in _B_CACHE:
+        return _B_CACHE["m"]
+    try:
+        from any_llm.providers.anthropic.utils import (
+            _convert_params as _b_req,
+            _convert_response as _b_resp,
+            _create_openai_chunk_from_anthropic_chunk as _b_chunk,
+        )
+        import anthropic
+        _B_CACHE["m"] = {
+            "req": _b_req, "resp": _b_resp, "chunk": _b_chunk,
+            "anthropic": anthropic,
+        }
+    except Exception:
+        _B_CACHE["m"] = None
+    return _B_CACHE["m"]
+
+
+def available_b():
+    """方向B是否可用（any-llm 的 anthropic provider 装了没有）。"""
+    return _load_b() is not None
+
+
+def openai_to_anthropic_request(body, model="", stream=None):
+    """OpenAI ChatCompletions 请求体 → Anthropic messages.create kwargs。
+
+    返回供 urllib 直接 POST 给 /v1/messages 的 dict（已把 model 补进去）。
+    stream 显式传入，避免外层 body 里没写 stream 时翻错方向（流式当非流式发）。
+    """
+    m = _load_b()
+    if not m:
+        raise RuntimeError("any-llm Anthropic provider 未安装，Anthropic 上游不可用")
+    from any_llm.types.completion import CompletionParams as _cparams
+    # CompletionParams 只认 model_id，不认 OpenAI 的 model；先改名再喂进去
+    d = dict(body)
+    d["model_id"] = model or d.get("model") or "claude-3-5-sonnet-latest"
+    d.pop("model", None)
+    if stream is not None:
+        d["stream"] = bool(stream)
+    params = _cparams.model_validate(d)
+    out = m["req"](params, provider_name="anthropic")
+    out["model"] = model or body.get("model") or out.get("model") or "claude-3-5-sonnet-latest"
+    # any-llm 把 temperature/top_p 等塞进 extra_body（SDK 封装），直连 HTTP 必须拍平
+    extra = out.pop("extra_body", None)
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            out.setdefault(k, v)
+    return out
+
+
+def anthropic_to_openai_response(msg):
+    """Anthropic Message 对象 → OpenAI ChatCompletion dict。"""
+    m = _load_b()
+    if not m:
+        raise RuntimeError("any-llm Anthropic provider 未安装")
+    comp = m["resp"](msg)
+    d = comp.model_dump(exclude_none=True)
+    # any-llm 把 thinking 签名塞在 extra_content.anthropic.signature：
+    # OpenAI 客户端不认这个键，而本项目 split_embedded_think/fill_thinking
+    # 走的是平铺 reasoning。这里拍平成 reasoning，跟方向A 的 _wrap_reasoning 对称。
+    try:
+        for ch in d.get("choices") or []:
+            msg0 = ch.get("message") or {}
+            ec = msg0.pop("extra_content", None)
+            if isinstance(msg0.get("reasoning"), str) and msg0["reasoning"]:
+                pass        # 已是平铺名，保持
+            if ec:
+                sig = ((ec.get("anthropic") or {}).get("signature")
+                       if isinstance(ec, dict) else None)
+                if sig:
+                    msg0["reasoning_signature"] = sig
+            ch["message"] = msg0
+    except Exception:
+        pass
+    return d
+
+
+class AnthropicChunkTranslator:
+    """Anthropic SSE 流式事件 → OpenAI ChatCompletionChunk 的翻译器。
+
+    用法：流式上游发回 Anthropic SSE，逐帧 feed(raw_bytes) → 产出 OpenAI chunk bytes。
+    最后调用 finish() 补齐 usage-only 尾帧。
+    """
+
+    def __init__(self, model=""):
+        m = _load_b()
+        self.m = m
+        self._finished = False
+        self._model = model or "claude-3-5-sonnet-latest"
+        self._usage_sent = False
+        self._ta = None
+        if m and m["anthropic"]:
+            try:
+                from anthropic.types.raw_message_stream_event import RawMessageStreamEvent
+                import pydantic
+                self._ta = pydantic.TypeAdapter(RawMessageStreamEvent)
+            except Exception:
+                self._ta = None
+
+    def feed(self, data):
+        if not self.m or self._finished or not data:
+            return b""
+        text = data.decode("utf-8", "ignore")
+        out = b""
+        for line in text.split("\n"):
+            line = line.strip()
+            if not line or not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            try:
+                d = json.loads(payload)
+            except Exception:
+                continue
+            if self._ta:
+                try:
+                    obj = self._ta.validate_python(d)
+                except Exception:
+                    continue
+            else:
+                obj = d
+            try:
+                chunk = self.m["chunk"](obj, self._model)
+                # 仅当是 usage-only tail 时才触发一次
+                if chunk.usage and not chunk.choices:
+                    if not self._usage_sent:
+                        self._usage_sent = True
+                        out += self._to_sse(chunk)
+                else:
+                    out += self._to_sse(chunk)
+            except Exception:
+                pass
+        return out
+
+    def _to_sse(self, chunk):
+        d = chunk.model_dump(exclude_none=True)
+        return ("data: %s\n\n" % json.dumps(d, ensure_ascii=False)).encode("utf-8")
+
+    def finish(self):
+        if not self.m or self._finished:
+            return b""
+        self._finished = True
+        return b""

@@ -21,6 +21,7 @@ from unicodedata import east_asian_width
 from .state import *
 from . import state        # 亲和表 AFFINITY 要跨函数就地读写，用模块属性引用
 from . import members      # 成员快照：每条成功真实流量顺手记一份
+from . import anthropic_compat  # protocol="anthropic" 的供应商要翻请求/响应
 
 def _raw_add(ts, msg, kind):
     """把一行塞进网页镜像用的环形缓冲。序号单调递增，页面按序号增量拉。"""
@@ -1055,14 +1056,23 @@ def upstream(member, body, stream, budget=None, cfg=None):
     cfg = cfg if cfg is not None else CONFIG
     pid, model = split_member(member, cfg)
     _, conf = provider_of(cfg, pid)
+    is_anthropic = conf.get("protocol") == "anthropic"
     payload = dict(body)
-    payload["model"] = model
-    payload["stream"] = stream
-    if conf.get("cache_breakpoints"):
-        # provider 级高级开关：给 system+最后一条消息打 Anthropic 提示缓存断点
-        payload = with_cache_breakpoints(payload)
+    if is_anthropic:
+        # 方向B：OpenAI 请求体 → Anthropic messages.create 参数
+        payload = anthropic_compat.openai_to_anthropic_request(payload, model, stream)
+    else:
+        payload["model"] = model
+        payload["stream"] = stream
+        if conf.get("cache_breakpoints"):
+            # provider 级高级开关：给 system+最后一条消息打 Anthropic 提示缓存断点
+            payload = with_cache_breakpoints(payload)
+    if is_anthropic:
+        path = "/v1/messages"
+    else:
+        path = "/v1/chat/completions"
     req = urllib.request.Request(
-        join_url(conf.get("base"), "/v1/chat/completions"),
+        join_url(conf.get("base"), path),
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={"Authorization": "Bearer " + (conf.get("key") or ""),
                  "x-api-key": conf.get("key") or "",
@@ -1077,7 +1087,119 @@ def upstream(member, body, stream, budget=None, cfg=None):
     if budget:
         # 整组只剩 20 秒了，就别让这一个成员独占整个请求超时
         wait = max(2, min(wait, budget))
-    return urllib.request.urlopen(req, timeout=wait)
+    resp = urllib.request.urlopen(req, timeout=wait)
+    if is_anthropic:
+        return _AnthropicRespWrapper(resp, stream, model)
+    return resp
+
+
+class _AnthropicRespWrapper:
+    """把 Anthropic SSE/Message 响应包装成 OpenAI 兼容的读取接口。
+
+    上层 try_plain / try_stream 直接当 OpenAI 流用，不感知协议差异。
+    关键：read_timeout(resp, ...) 会写 resp.fp.raw._sock，所以把 fp 等属性透传。
+    """
+
+    def __init__(self, resp, stream, model):
+        self._resp = resp
+        self._stream = stream
+        self._model = model
+        self._buf = b""          # 非流式：翻译后的完整 JSON 缓冲
+        self._eof = False
+        self._pending = []       # 流式：翻译后待发的 SSE 帧队列
+        self._tr = None
+        if stream:
+            self._tr = anthropic_compat.AnthropicChunkTranslator(model)
+        # 透传属性给 read_timeout
+        self.fp = getattr(resp, "fp", None)
+        self.headers = resp.headers
+        self.status = resp.status
+        self.reason = resp.reason
+
+    def readline(self):
+        if self._stream:
+            return self._readline_stream()
+        # 非流式用 read()，readline 不适用
+        return self.read()
+
+    def read(self, n=-1):
+        if self._stream:
+            # 流式上层只调 readline，这里兜底走 _readline_stream
+            return self._readline_stream()
+        return self._read_full(n)
+
+    def _read_full(self, n):
+        if not self._eof:
+            raw = self._resp.read()
+            self._eof = True
+            self._translate_full(raw)
+        if n is None or n < 0:
+            out, self._buf = self._buf, b""
+            return out
+        out = self._buf[:n]
+        self._buf = self._buf[n:]
+        return out
+
+    def _translate_full(self, raw):
+        """非流式：Anthropic Message → OpenAI ChatCompletion JSON。"""
+        import anthropic, pydantic
+        try:
+            msg = anthropic.types.Message.model_validate(json.loads(raw.decode("utf-8", "ignore")))
+            self._buf = json.dumps(
+                anthropic_compat.anthropic_to_openai_response(msg),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        except Exception:
+            self._buf = raw  # 翻译失败原样返回，上层按 JSON 失败处理
+
+    def _readline_stream(self):
+        # 一次 feed 可能吐出多帧，必须先排队，保证 readline 一次只给一帧；
+        # 上层按行解析，多帧挤在一行会 json.loads 失败、整段流就废了
+        while not self._pending:
+            if self._eof:
+                return b""
+            line = self._resp.readline()
+            if not line:
+                self._eof = True
+                return b""
+            if not line.startswith(b"data:"):
+                continue        # event: 行等非数据行直接跳过
+            payload = line[5:].strip()
+            try:
+                d = json.loads(payload)
+            except Exception:
+                d = {}
+            # message_stop → 补发 [DONE] 让上层 saw_finish 逻辑走通
+            if isinstance(d, dict) and d.get("type") == "message_stop":
+                self._eof = True
+                self._pending.append(b"data: [DONE]\n\n")
+                break
+            # 流里塞 error：Anthropic 的 {"type":"error","error":{...}} 原样
+            # 交给上层——try_stream 认识 obj["error"]，会按类型换人/收场。
+            if isinstance(d, dict) and d.get("type") == "error":
+                self._eof = True
+                err = d.get("error") if isinstance(d.get("error"), dict) else d
+                self._pending.append(
+                    b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode("utf-8") + b"\n\n")
+                break
+            out = self._tr.feed(line)
+            if out:
+                self._pending.extend(
+                    p + b"\n\n" for p in out.split(b"\n\n") if p.strip())
+        return self._pending.pop(0) if self._pending else b""
+
+    def close(self):
+        try:
+            self._resp.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+        return False
 
 
 def read_timeout(resp, seconds):

@@ -914,6 +914,14 @@ def config_from_ui(raw, old):
             cb = oldp.get("cache_breakpoints")
         if cb:
             item["cache_breakpoints"] = True
+        # protocol：这家上游说哪种话。空/缺省 = openai（兼容现在所有配置）；
+        # 填 anthropic 表示走 /v1/messages 原生协议（请求/响应由 anthropic_compat 转）。
+        # 页面同样没有控件，提交里没有就从旧配置继承。
+        pr = p.get("protocol")
+        if pr is None:
+            pr = oldp.get("protocol")
+        if isinstance(pr, str) and pr.strip().lower() == "anthropic":
+            item["protocol"] = "anthropic"
         # pid 的继承：优先信提交里带的；没有就沿用按名字/按 pid 认出的老 pid；
         # 都没有（真新家）发新号。同一 pid 被两家提交带上时，后到的重新发号，
         # 不然 normalize 里又要对齐一遍。
