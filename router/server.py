@@ -1465,6 +1465,20 @@ class Handler(BaseHTTPRequestHandler):
             with SPEED_LOCK:
                 state.SPEED_BUSY = False
 
+    def note_skip(self, member, why, kind=""):
+        """同一个成员在这次请求里只留一条「跳过」记录。
+
+        等位时每秒重扫一轮，冷却/占满的成员会被反复跳过——不合并的话，等半小时
+        能堆出上万条，调用记录直接爆掉。真失败仍然逐条记（那是不同的尝试，
+        删了就说不清发生过什么）。"""
+        for a in self.attempts:
+            if a.get("member") == member and a.get("skip"):
+                a["why"] = why
+                a["kind"] = kind
+                return
+        self.attempts.append({"member": member, "ok": False, "skip": True,
+                              "kind": kind, "why": why, "ms": 0})
+
     def chat(self, body):
         msgs = body.get("messages")
         if not isinstance(msgs, list) or not msgs:
@@ -1610,14 +1624,12 @@ class Handler(BaseHTTPRequestHandler):
         # 「这条属于哪个会话」：拿请求内容自算，不依赖任何中间代理的标签
         sess = sessions.session_id(body, self.headers)
 
-        rounds = 0
         fired = 0          # 这一轮真的打出去几次（决定要不要重来）
         timed_out = False
         trimmed = False        # 超长裁剪重试只做一次
-        retrim_round = 0       # 裁剪后的重跑计数（独立于探路等待的 rounds，
-                               # 两者共用会把探路等待永久挤掉）
-        retry_round = 0        # 「全挂后等几秒再回头」的轮数（也是独立计数器）
-        rr_total, _retry_wait, _retry_mode = retry_policy(cfg)
+        retrim_round = 0       # 裁剪后的重跑计数
+        last_wait_log = 0.0    # 等位日志节流（30 秒一条，等几十分钟也不刷屏）
+        no_hope = False        # 组里只剩死局（额度真尽/key 坏/模型没了…），等也不会好
         dead_set = {}          # 本轮已确认「换谁都没用」的成员（余额/鉴权/模型/请求）
         fired_any = 0          # 整个请求一共真打出去几次（跨轮计数）
         last_request = None    # 上游说"你这个请求本身不行"时记下来，最后再透给客户端
@@ -1648,8 +1660,7 @@ class Handler(BaseHTTPRequestHandler):
                     # "没额度/没 key/模型没了"，再敲一遍纯属白烧，还要多等一轮
                     why = "本轮已确认不可用（%s），不再重试" % dead_set[member]
                     tried.append("%s（%s）" % (member, why))
-                    self.attempts.append({"member": member, "ok": False, "skip": True,
-                                          "kind": dead_set[member], "why": why, "ms": 0})
+                    self.note_skip(member, why, dead_set[member])
                     continue
                 # ---- 时间不够就别派它上场 ----
                 # 剩余时间连它自己的耐心值都不够，派上去必然超时；然后我们会把
@@ -1664,8 +1675,7 @@ class Handler(BaseHTTPRequestHandler):
                                % (getattr(self, "deadline_kind", "整组"),
                                   human_left(left), human_left(need)))
                         tried.append("%s（%s）" % (member, why))
-                        self.attempts.append({"member": member, "ok": False, "skip": True,
-                                              "kind": "", "why": why, "ms": 0})
+                        self.note_skip(member, why)
                         continue
                 tok = HEALTH.acquire(member)
                 if tok is None:
@@ -1680,9 +1690,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         why = "刚到期，别的会话正在试"
                     tried.append("%s（%s）" % (member, why))
-                    self.attempts.append({"member": member, "ok": False,
-                                          "skip": True, "kind": "", "why": why,
-                                          "ms": 0})
+                    self.note_skip(member, why)
                     continue
                 # 出发那一刻的角色：「我这一票在不在」的拥挤程度。settle 时
                 # 自己的名额还没还，现数会把它自己算成「有人陪着」。
@@ -1868,65 +1876,51 @@ class Handler(BaseHTTPRequestHandler):
             # （窗口不够的成员裁剪后可能就过了）。只跑一轮：trim 只做一次，
             # body 不再变，第三轮对同一成员是逐字节相同的请求，纯白打
             retrim = trimmed and not timed_out and fired and retrim_round < 1
-            # 全组都因为「并发满了」被挡回来：等最先空出来的那个，别直接抛给
-            # 客户端。等待受整组 deadline 约束——真等到超时就照常报错。
-            wait_busy = (fired == 0 and not timed_out and HEALTH.saturated(members))
-            if (fired == 0 and not timed_out and rounds < 1
-                    and (HEALTH.busy(members) or wait_busy)) or retrim:
-                if retrim:
-                    retrim_round += 1
-                else:
-                    rounds += 1
-                if not retrim:
-                    # 只等一小会儿。等的时候并发名额还占着（SLOTS 在外面），
-                    # 等太久会把别的组的正常请求排到超时，得不偿失。
-                    # 占满的情况例外：等的是别的请求自己跑完，它们结束得比
-                    # 1.5 秒慢是常态，所以这里放宽到 deadline（封顶 20 秒），
-                    # 一旦有空位马上重跑整轮。
-                    give_up = time.time() + (20.0 if wait_busy else 1.5)
-                    if self.deadline:
-                        give_up = min(give_up, self.deadline)
-                    while time.time() < give_up:
-                        if self.client_gone():
-                            raise ClientGone("客户端在等待成员空闲时断开")
-                        if wait_busy:
-                            if not HEALTH.saturated(members):
-                                break
-                        elif not HEALTH.busy(members):
-                            break
-                        time.sleep(0.05)
+            if retrim:
+                retrim_round += 1
                 tried = []
                 continue
-            # ---- 全挂之后：只差几秒就解冻的，等一等再回头扫一轮 ----
-            # 一次请求里每个成员只试一次，而限流/抖动往往几秒就恢复。不等，就
-            # 等于把"马上就能用的成员"判死——实测免费池就是这样：冷却 1 秒到期时，
-            # 请求早已失败收场，客户端收到一句余额不足就不再重试。
-            if not timed_out and fired > 0 and retry_round < rr_total:
-                round_kinds = [a.get("kind") for a in self.attempts
-                               if not a.get("ok") and not a.get("skip")]
-                wait_s, why = retry_plan(members, cfg, self.deadline, round_kinds)
-                if wait_s > 0:
-                    retry_round += 1
-                    log("组 %s 全挂，%s，%.0f 秒后回头再扫一轮" % (group, why, wait_s))
-                    ended = time.time() + wait_s
-                    while time.time() < ended:
-                        if self.client_gone():
-                            raise ClientGone("客户端在回头等待时断开")
-                        if self.deadline and time.time() > self.deadline:
-                            break
-                        time.sleep(0.05)
-                    members = order_by_demote(members)
-                    tried = []
-                    continue
-            break
+            if timed_out:
+                break
+            # ---- 等位：只要组里还有「过一会儿会自己好」的成员，就继续等 ----
+            # 合并了以前的三条路：全在冷却（原来直接 503）、全被并发占满
+            # （原来最多等 20 秒一次）、都在探路（原来只等 1.5 秒一次）、
+            # 以及打出去过全挂（原来 10 轮 × 90 秒）。四种现在同一套耐心：
+            # 按成员的解冻时间 / 空位轮询走，上限只有整组时限（保险丝）和
+            # 客户端自己断开。等的时候全局并发槽仍然占着——这是有意的：
+            # 拿到槽的请求本来就该排到有成员可用，而不是被中间层提前判死。
+            # 唯一不等的是死局（no_hope，见下面的失败分支）。
+            wait_s, why = HEALTH.wait_plan(members, self.deadline, dead_set)
+            if wait_s <= 0:
+                no_hope = True
+                break
+            if time.time() - last_wait_log >= 30:
+                if self.deadline:
+                    tail = "%s还剩 %s" % (getattr(self, "deadline_kind", "整组"),
+                                          human_left(max(0, self.deadline - time.time())))
+                else:
+                    tail = "没设总时限，等到成员恢复或客户端断开"
+                log("组 %s 暂时没有可用成员（%s），继续等（%s）" % (group, why, tail))
+                last_wait_log = time.time()
+            ended = time.time() + wait_s
+            while time.time() < ended:
+                if self.client_gone():
+                    raise ClientGone("客户端在等待成员恢复时断开")
+                if self.deadline and time.time() > self.deadline:
+                    break
+                time.sleep(0.05)
+            members = order_by_demote(members)
+            tried = []
+            continue
 
         left = HEALTH.soonest(members)
         probing = HEALTH.busy(members)
         sat = HEALTH.saturated(members)
         remember({"time": time.strftime("%H:%M:%S"), "group": group, "member": "",
-                  "result": ("全部冷却" if left else
-                             ("恢复中" if probing else
-                              ("全部占满" if sat else "全部失败"))),
+                  "result": ("没有可用成员" if no_hope else
+                             "全部冷却" if left else
+                             "恢复中" if probing else
+                             "全部占满" if sat else "全部失败"),
                   "ms": int((time.time() - t_start) * 1000), "ask": ask, "sess": sess,
                   "ok": False, "attempts": list(self.attempts)})
         # 这一轮真的打过上游（fired>0）却全挂了：要把它真实的原因告诉客户端。
@@ -1939,7 +1933,10 @@ class Handler(BaseHTTPRequestHandler):
         tried_kinds = [a.get("kind") for a in self.attempts
                        if not a.get("ok") and not a.get("skip")]
         agg = worst_kind(tried_kinds, last_kind)
-        if fired and agg:
+        if fired and agg and not (timed_out and agg in ("transient", "other")):
+            # 软原因（抖动/5xx）又恰好等到时限：那属于「等到头了」，
+            # 交给下面的 timed_out 分支说清楚；硬原因（没钱/key/模型/风控）
+            # 不管等多久都得照实报，不然客户端不知道该动手改什么
             extra = None
             head = "组 %s 里所有模型都失败了" % group
             if agg == "quota":
@@ -1954,6 +1951,44 @@ class Handler(BaseHTTPRequestHandler):
                 head = ("组 %s 暂时不可用（成员多半在限流/抖动，已自动轮换），请几秒后重试"
                         % group)
             return self.fail(KIND_TO_CODE.get(agg, 502), head, tried, extra, agg)
+        if timed_out:
+            # 等位是被自己的时限（整组时限 / 保险丝）掐断的。这一轮可能一个都
+            # 没打出去（最后一眼刚好到点），也可能打出去过但都软失败——两种都
+            # 得说清「等到了头」，别让客户端以为再等几秒就行。
+            kind_out = agg or last_kind or "transient"
+            if left:
+                return self.fail(503, "组 %s 等到了%s，还没成员恢复（最快 %s 后）"
+                                 % (group, getattr(self, "deadline_kind", "时限"),
+                                    human_left(left)),
+                                 tried, {"retry_after": left}, kind_out)
+            return self.fail(503, "组 %s 等到了%s，成员还在抖，请几秒后重试"
+                             % (group, getattr(self, "deadline_kind", "时限")),
+                             tried, {"retry_after": 3}, kind_out)
+        if no_hope:
+            # 一个都没打出去，组里只剩「等也不会自己好」的死局：额度真用尽 /
+            # key 坏 / 模型没了 / 风控封禁 / 请求被上游拒。以前这里统一报
+            # 「全在冷却，最快 N 秒后恢复」，客户端就老老实实等，等到天亮也
+            # 等不到。现在照实说——该退避的退避，该去改 key / 换模型的也好
+            # 知道动手。（打出去过的走上面那条：本轮真打出来的原因更可信，
+            # 也才有「风控混没钱 → 优先报风控」那套排序。）
+            snap = HEALTH.snapshot()
+            cool_kinds = [(snap.get(m) or {}).get("kind") or "" for m in members
+                          if (snap.get(m) or {}).get("left")
+                          and not (snap.get(m) or {}).get("avoid")]
+            agg2 = worst_kind(cool_kinds, "", strict=True)
+            if agg2 == "request" and last_request:
+                # 请求本身被拒：透上游原话，比一句「不可用」有用得多
+                return self.fail(last_request[0], "上游拒绝了这个请求：" + last_request[1],
+                                 tried, None, "request")
+            if agg2 and agg2 != "transient":
+                return self.fail(KIND_TO_CODE.get(agg2, 503),
+                                 "组 %s 没有可用成员（%s），等也不会自己好"
+                                 % (group, KIND_TO_HUMAN.get(agg2, agg2)),
+                                 tried, None, agg2)
+            # 几种死局混在一起（比如一个没钱、一个模型没了）：说不清该让人先
+            # 干什么，但也别骗人说「再等等就好」——直接讲明等没用
+            return self.fail(503, "组 %s 没有可用成员（几种故障混着，等也不会自己好）"
+                             % group, tried, None, "transient")
         if left:
             # 一个都没打出去（全在冷却）：只有全组异口同声才照实说，
             # 两种硬原因混着就降级成"过几秒再试"。

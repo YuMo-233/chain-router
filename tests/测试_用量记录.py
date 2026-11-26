@@ -185,8 +185,9 @@ cfg = {
     "listen_port": RT_PORT, "listen_key": KEY, "max_concurrency": 8,
     "fail_threshold": 1, "demote_seconds": 0,
     "silent_timeout": 10, "plain_first_timeout": 10,
-    "request_timeout": 20, "chain_timeout": 30, "session_affinity": False,
-    "retry_rounds": 0,
+    # 失败请求会被「等位」一直等到时限；客户端超时也是 30 秒，压到 8 秒
+    # 才能稳稳拿到那句 5xx（而不是客户端先断）
+    "request_timeout": 20, "chain_timeout": 8, "session_affinity": False,
     "providers": {"fake": {"base": "http://127.0.0.1:%d/v1" % UP_PORT, "key": "k"}},
     "chains": {"fullg": ["fake/full"], "streamg": ["fake/streamer"],
                "bareg": ["fake/bare"], "boomg": ["fake/boom"]},

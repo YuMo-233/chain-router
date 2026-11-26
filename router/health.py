@@ -143,34 +143,17 @@ def demote_seconds(cfg):
     return max(0, min(n, 600))
 
 
-# 「全挂后回头」两个旋钮的合法上限。原来卡在 3 轮 / 60 秒，属于拍脑袋拍的：
-# 限流窗口动辄几分钟（免费池尤其），想多等一会儿都不让填，只能手改 config.json，
-# 改完还会被 normalize 悄悄夹回去。
+# 「等位」：组里暂时没有能接的成员时，只要还有「过一会儿会自己好」的，
+# 就一直等到保险丝到点 / 客户端断开，不再按「几轮 × 最多几秒」主动放弃。
 #
-# 调高**不等于真的会等这么久**，三道闸门都在：
-#   ① 单轮等待过 retry_plan：只有「几秒就解冻」的成员才值得等，且 deadline 不够就干脆不等；
-#   ② 总时长过整组总时限 / 保险丝（chain_timeout / chain_fuse）；
-#   ③ 客户端自己的超时先到的话，我们收到断连就收场。
-# 唯一真实的代价：等的时候并发名额还占着（请求还在处理中），
-# 所以上限不能大到「一个卡死的请求能把整池拖干」。
-RETRY_ROUNDS_MAX = 10     # 轮数：0 = 不回头；10 轮已经远超任何真实的恢复窗口
-RETRY_WAIT_MAX = 180      # 单轮最多等（秒）：3 分钟，够覆盖限流窗口，又不到保险丝的量级
+# 唯一的例外是死局：额度真用尽、key 坏、模型没了、风控封禁、请求本身被上游拒。
+# 这些等一万年也一样，组里只剩它们时立刻照实报错，别让客户端陪着干等。
+# context（超长）不算死局：裁剪之后还能再试。
+HOPELESS_KINDS = ("risk", "auth", "quota", "missing", "request")
 
-
-def retry_policy(cfg):
-    """全挂之后要不要原地等一会儿再回头扫一轮：(轮数, 单轮最多等, 模式)。"""
-    def _n(key, lo, hi, dflt):
-        try:
-            v = float((cfg or {}).get(key, dflt))
-        except Exception:
-            return float(dflt)
-        return max(float(lo), min(v, float(hi)))
-
-    mode = ((cfg or {}).get("retry_wait_mode") or "short")
-    if mode not in ("short", "soonest"):
-        mode = "short"
-    return (int(_n("retry_rounds", 0, RETRY_ROUNDS_MAX, 10)),
-            _n("retry_wait", 0, RETRY_WAIT_MAX, 90), mode)
+# 冷却解冻时间已知，按它等；并发位什么时候空出来不可预知，一秒看一次。
+# 节拍也别太稀：保险丝到点、客户端断开都靠这个粒度及时收手。
+WAIT_TICK = 1.0
 
 
 INLINE_RETRY_MAX = 5      # 抖动时同一成员原地重试的上限（再多就该换人了）
@@ -243,33 +226,6 @@ def order_by_demote(members):
     return hot + cold if cold else list(members)
 
 
-def retry_plan(members, cfg, deadline=None, kinds=None):
-    """
-    全挂以后该不该原地等一会儿再回头。返回 (秒数, 说明)；0 表示不值得等。
-
-    只有「软故障」才值得等：全组都是没钱 / 没 key / 模型没了，等到天亮也一样。
-    等多久看最早解冻的那个：
-      short   —— 它必须够快（≤ retry_wait），否则不如直接报错让客户端退避
-      soonest —— 等到它解冻为止，retry_wait 就是它的上限
-    整组还有总时限时，等完连一次像样的请求都跑不完就别等了——那种等待只是把
-    "立刻失败"换成"晚几秒再失败"。
-    """
-    if kinds is not None and not any(k in ("transient", "other", "") for k in kinds):
-        return 0.0, ""
-    soon = HEALTH.soonest(members)
-    if not soon:
-        return 0.0, ""
-    _rounds, cap, mode = retry_policy(cfg)
-    if cap <= 0:
-        return 0.0, ""
-    if mode != "soonest" and soon > cap:
-        return 0.0, ""
-    wait = min(float(soon), float(cap))
-    if deadline:
-        left = deadline - time.time()
-        if left <= wait + 2:
-            return 0.0, ""
-    return max(1.0, wait), "最早 %s后解冻" % human_left(soon)
 
 
 def busy_error(kind, reason, inflight):
@@ -733,6 +689,51 @@ class Health(object):
             st["last"] = (reason or "")[:120]
             left = int(st["until"] - now)
         log("%s 按上游要求冷却 %ds（Retry-After）" % (member, left))
+
+    def wait_plan(self, members, deadline=None, dead=None):
+        """组里还有没有「过一会儿会自己好」的成员？有就返回 (等多久, 说明)。
+
+        这是「等位」的唯一判据：不管是一个成员都还没打出去（全在冷却 / 全被
+        并发占满 / 都在探路），还是打出去过全挂，都走它。0 表示没希望，别等了。
+
+        - 冷却中：按解冻时间等。死局（HOPELESS_KINDS）等也不会自己好，不算希望。
+        - 没冷却但进不去：并发上限满 / 冷却刚到期别人在探——都会自己好，只是
+          不知道什么时候，WAIT_TICK 秒看一次。
+        - dead（本轮已经硬失败过的）跳过。
+        - 有 deadline（整组时限 / 保险丝）就按剩余时间截断；已经到点返回 0。
+        """
+        now = time.time()
+        soon = None          # 最近的「可能变好」时刻，单位秒
+        why = ""
+        with self.lock:
+            for m in members:
+                if dead and m in dead:
+                    continue
+                st = self._get(m)
+                left = st["until"] - now
+                if left > 0:
+                    if st.get("cooling") and (st.get("kind") or "") in HOPELESS_KINDS:
+                        continue
+                    if soon is None or left < soon:
+                        soon = left
+                        why = "最近 %s后解冻" % human_left(left)
+                    continue
+                if soon is None or WAIT_TICK < soon:
+                    soon = WAIT_TICK
+                    cap = concur_cap(m)
+                    inf = st.get("inflight", 0)
+                    if cap and inf >= cap:
+                        why = "%s 正忙（%d/%d 在跑），等它的空位" % (m, inf, cap)
+                    else:
+                        why = "%s 正在恢复，等它一下" % m
+        if soon is None:
+            return 0.0, ""
+        if deadline:
+            room = deadline - time.time()
+            if room <= 0:
+                return 0.0, ""
+            soon = min(soon, room)
+        return max(0.05, soon), why
 
     def snapshot(self):
         now = time.time()

@@ -60,8 +60,6 @@ DEMO_CONFIG = {
     "max_concurrency": 64,
     "fail_threshold": 2,
     "speed_max_tokens": 512,
-    "retry_rounds": 10,
-    "retry_wait": 90,
     "open_browser": True
 }
 
@@ -432,11 +430,9 @@ def normalize(cfg):
         log("heal_on_success 只能是 step（成功降一级）或 reset（成功即清零），"
             "现在写的是 %r，已按 reset 处理" % (hs,))
         cfg["heal_on_success"] = "reset"
-    # 回头重扫 / 降权：手改 config.json 把数写歪了也不该拦住启动，clamp 到合法区间。
+    # 原地重试 / 降权：手改 config.json 把数写歪了也不该拦住启动，clamp 到合法区间。
     # 上限直接用 health 里那一份，别在这儿再抄一遍数字——抄一次就多一个漂移点
-    for _k, _lo, _hi, _dflt in (("retry_rounds", 0, RETRY_ROUNDS_MAX, 10),
-                                ("retry_wait", 0, RETRY_WAIT_MAX, 90),
-                                ("inline_retry", 0, INLINE_RETRY_MAX, 0),
+    for _k, _lo, _hi, _dflt in (("inline_retry", 0, INLINE_RETRY_MAX, 0),
                                 ("inline_retry_wait", 0, INLINE_RETRY_WAIT, 2),
                                 ("demote_seconds", 0, 600, 60)):
         _v = cfg.get(_k)
@@ -447,24 +443,20 @@ def normalize(cfg):
         except Exception:
             log("%s 要写 %d~%d 的整数，已按 %d 处理" % (_k, _lo, _hi, _dflt))
             cfg[_k] = _dflt
-    _md = cfg.get("retry_wait_mode")
-    if _md is not None and _md not in ("short", "soonest"):
-        log("retry_wait_mode 只能是 short（只等几秒的）或 soonest（等到最近解冻），"
-            "现在写的是 %r，已按 short 处理" % (_md,))
-        cfg["retry_wait_mode"] = "short"
     _cf = cfg.get("chain_fuse")
     if _cf is not None:
         try:
-            cfg["chain_fuse"] = max(0, min(int(_cf), 3600))
+            cfg["chain_fuse"] = max(0, min(int(_cf), 86400))
         except Exception:
-            log("chain_fuse 要写 0~3600 的整数（秒），已按 600 处理")
-            cfg["chain_fuse"] = 600
+            log("chain_fuse 要写 0~86400 的整数（秒），已按 1800 处理")
+            cfg["chain_fuse"] = 1800
     else:
         # 键缺省时也得把默认值补上：整组总时限设为 0（文档支持的"不限时"）时，
         # 全靠 fuse 兜底防止一个卡死连接永远占并发槽。以前 DEFAULTS 里的 600
         # 只喂给了页面表单，normalize 不补 → 真正运行时 fuse=0，既无总时限
         # 也无兜底，和词汇表承诺的"保险丝"对不上。
-        cfg["chain_fuse"] = 600
+        # 默认 1800 秒：等位是「有额度就等」，10 分钟连一次限流窗口都盖不住。
+        cfg["chain_fuse"] = 1800
     # 每个成员的耐心值：手改歪了也不拦启动——能用的留下，看不懂的丢掉
     _tb = cfg.get("timeout_by_member")
     if _tb is not None:
@@ -597,8 +589,8 @@ UI_KEYS = ("listen_port", "listen_key", "providers", "chains", "aliases",
            "disabled", "cooldown", "cooldown_by_member", "concurrency_by_member",
            "fail_threshold", "heal_on_success", "speed_max_tokens",
            "speed_think_headroom", "session_affinity",
-           # 全挂后的回头重扫 + 抖动降权（2026-11-20 批二）
-           "retry_rounds", "retry_wait", "retry_wait_mode", "demote_seconds",
+           # 抖动降权（2026-11-20 批二）
+           "demote_seconds",
            # 抖动时同一成员原地重试（2026-11-20 批四）
            "inline_retry", "inline_retry_wait",
            # 风控词追加表（2026-11-23）
@@ -616,14 +608,13 @@ DEFAULTS = {
     "request_timeout": 360, "chain_timeout": 0,
     "session_affinity": True,
     "dsml_wakeup": True,
-    # 全挂后等一会儿再从头扫一轮：限流窗口动辄几分钟，多回头几轮比直接报错好
-    "retry_rounds": 10, "retry_wait": 90, "retry_wait_mode": "short",
     # 抖动降权：这段时间它排在队尾，不记故障；0 = 关掉降权
     "demote_seconds": 60,
     # 抖动时同一成员原地重试几次再换人：0 = 关掉（一抖就换人）
     "inline_retry": 0, "inline_retry_wait": 2,
-    # 整组保险丝（chain_timeout=0 时才生效）：只防"卡死的连接永远占着并发槽"
-    "chain_fuse": 600,
+    # 整组保险丝（chain_timeout=0 时才生效）：只防"卡死的连接永远占着并发槽"。
+    # 默认半小时——等位是「还有希望就一直等」，10 分钟连一次限流窗口都盖不住
+    "chain_fuse": 1800,
     # 系统提示词注入（嘱咐）
     "system_inject": {},
     "system_inject_by_chain": {},
@@ -778,9 +769,6 @@ def public_config():
         "speed_max_tokens": speed_max_tokens(CONFIG),
         "speed_think_headroom": bool(CONFIG.get("speed_think_headroom")),
         # 下发实际生效值（clamp 过的），页面上看到的和真在跑的一致
-        "retry_rounds": retry_policy(CONFIG)[0],
-        "retry_wait": int(retry_policy(CONFIG)[1]),
-        "retry_wait_mode": retry_policy(CONFIG)[2],
         "demote_seconds": demote_seconds(CONFIG),
         "inline_retry": inline_retry_policy(CONFIG)[0],
         "inline_retry_wait": int(inline_retry_policy(CONFIG)[1]),
@@ -1260,17 +1248,11 @@ def config_from_ui(raw, old):
             n = dflt
         return n
 
-    cfg["retry_rounds"] = _int_key("retry_rounds", 0, RETRY_ROUNDS_MAX, 1, "全挂后回头几轮")
-    cfg["retry_wait"] = _int_key("retry_wait", 0, RETRY_WAIT_MAX, 6, "回头前最多等")
     cfg["demote_seconds"] = _int_key("demote_seconds", 0, 600, 60, "抖动后降权多久")
     cfg["inline_retry"] = _int_key("inline_retry", 0, INLINE_RETRY_MAX, 0, "抖动时原地重试次数")
     cfg["inline_retry_wait"] = _int_key("inline_retry_wait", 0, INLINE_RETRY_WAIT, 2,
                                        "原地重试间隔")
-    md_in = raw.get("retry_wait_mode")
-    if md_in is None or md_in == "":
-        md_in = old.get("retry_wait_mode") or "short"
-    cfg["retry_wait_mode"] = "soonest" if md_in == "soonest" else "short"
-    cfg["chain_fuse"] = _int_key("chain_fuse", 0, 3600, 600, "保险丝秒数")
+    cfg["chain_fuse"] = _int_key("chain_fuse", 0, 86400, 1800, "保险丝秒数")
 
     # ---- 每个成员的耐心值 ----
     # 页面填一个秒数（首字耐心）；config.json 里还能细分 {silent, plain_first, request}。

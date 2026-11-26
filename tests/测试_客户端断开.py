@@ -46,7 +46,7 @@ print("---- 三段等待都要接上判据 ----")
 src = open(os.path.join(ROOT, "router", "server.py"), encoding="utf-8").read()
 n = src.count("self.client_gone(")   # 带参数的调用也要算进来
 check("回退循环 + 两处等待都查了客户端", n >= 3, "调用数 %d" % n)
-for word in ("客户端在回退过程中断开", "客户端在等待成员空闲时断开", "客户端在回头等待时断开"):
+for word in ("客户端在回退过程中断开", "客户端在等待成员恢复时断开", "原地重试等待时客户端断开"):
     check("有明确断开原因：" + word, word in src)
 
 print("---- ClientGone 不能被当成成员失败记账 ----")

@@ -39,8 +39,7 @@ def check(label, cond, extra=""):
 
 
 from router import state                                  # noqa: E402
-from router.health import (Health, HEALTH, RETRY_ROUNDS_MAX, RETRY_WAIT_MAX,  # noqa: E402
-                           order_by_demote, retry_plan, retry_policy)
+from router.health import Health, HEALTH, order_by_demote   # noqa: E402
 
 MEMBERS = ["fake/m%d" % i for i in range(1, 9)]
 state.CONFIG.clear()
@@ -104,29 +103,8 @@ s = HEALTH.snapshot()["fake/m6"]
 check("demote_seconds=0 时照旧记故障", s["fails"] == 1 and s["cooling"] is True,
       (s["fails"], s["cooling"]))
 
-print("---- 回头策略 ----")
-check("retry_policy 默认值", retry_policy({}) == (10, 90.0, "short"), retry_policy({}))
-check("retry_policy 收非法值（超上限就夹到上限、负数夹到 0）",
-      retry_policy({"retry_rounds": 99, "retry_wait": -5})
-      == (RETRY_ROUNDS_MAX, 0.0, "short"), retry_policy({"retry_rounds": 99, "retry_wait": -5}))
-check("单轮等待的上限就是 RETRY_WAIT_MAX",
-      retry_policy({"retry_wait": 9999})[1] == float(RETRY_WAIT_MAX),
-      retry_policy({"retry_wait": 9999})[1])
-st = HEALTH._get("fake/m7")
-st["until"] = time.time() + 3
-st["cooling"] = True
-w, why = retry_plan(["fake/m7"], {"retry_rounds": 1, "retry_wait": 6}, None, ["transient"])
-check("软故障且几秒解冻 → 值得等", w > 0 and "解冻" in why, (w, why))
-check("全组都是硬故障 → 不等（等也白等）",
-      retry_plan(["fake/m7"], {"retry_rounds": 1, "retry_wait": 6}, None, ["quota"])[0] == 0)
-check("解冻太远（short 模式）→ 不等",
-      retry_plan(["fake/m7"], {"retry_rounds": 1, "retry_wait": 1}, None, ["transient"])[0] == 0)
-check("soonest 模式下等到最近解冻（仍受上限）",
-      retry_plan(["fake/m7"], {"retry_rounds": 1, "retry_wait": 10,
-                               "retry_wait_mode": "soonest"}, None, ["transient"])[0] > 0)
-check("剩余时间不够跑完一轮 → 不等",
-      retry_plan(["fake/m7"], {"retry_rounds": 1, "retry_wait": 6},
-                 time.time() + 2, ["transient"])[0] == 0)
+# 「回头策略」那几条已随等位改造搬进 测试_等到底.py：现在不分「几轮 × 几秒」，
+# 只要组里还有会自己好的成员就等，判据在 HEALTH.wait_plan。
 
 
 # ---------------------------------------------------------------- 端到端

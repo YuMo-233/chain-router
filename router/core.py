@@ -1278,6 +1278,11 @@ KIND_TO_TYPE = {"risk": "risk_control", "quota": "insufficient_quota", "auth": "
 KIND_TO_CODE = {"risk": 403, "quota": 429, "auth": 401, "missing": 404, "request": 400,
                 "transient": 503, "other": 502, "context": 400}
 
+# 说明「为什么等不到」时给人看的名字。等位等不到只剩死局，光甩一个英文
+# kind（quota / risk）没人知道该去改什么；这几个词直接对着要动手的事。
+KIND_TO_HUMAN = {"risk": "风控封禁", "auth": "key 失效", "quota": "额度用尽",
+                 "missing": "模型不存在", "request": "请求被拒"}
+
 
 # 一个组里几个成员同时坏，回给客户端哪个原因？
 # 原则：挑最能指导下一步动作的那个。风控要人去申诉/换号，额度用尽要退避，

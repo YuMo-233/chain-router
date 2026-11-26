@@ -1880,7 +1880,7 @@ function viewSettings(){
   // 用户刚展开、读着读着就自己收回去了（原生 details 的 open 只活在这一份 DOM 上）。
   h+='<div class="card" data-oc="高级"><div class="card-h"><b>高级</b><span class="grow"></span>'+
       '<span class="dim2" style="font-size:11.5px">低频、偏技术，不确定就别动</span></div>'+
-    '<div class="card-b"><details id="advbox"'+advOpenAttr()+'><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">展开看（12 项）</summary>'+
+    '<div class="card-b"><details id="advbox"'+advOpenAttr()+'><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">展开看（9 项）</summary>'+
       '<div style="margin-top:14px">'+
         row("单次读取超时","一个成员整轮最多读多久。出字流畅（帧间隔没超静默限制、且不超过 10 秒）会自动续期，总时长最多 4 倍封顶；整组有时限时以组为先。慢模型排前面时可以给大点","request_timeout","秒")+
         row("整组总时限","一组试下来最多花多久，超了就不试了。填 0 = <b>不限</b>（慢模型排在后面时不会被前面的人吃光时间），兜底交给下面的「保险丝」","chain_timeout","秒")+
@@ -1889,17 +1889,10 @@ function viewSettings(){
           '<label class="sw"><input type="checkbox" '+P("split_embedded_think")+'" '+((c.split_embedded_think!==false)?"checked":"")+'><i></i></label></div>'+
         '<div class="swrow"><div class="txt"><b>残片自动唤醒</b><span>模型想把一半的话说成内部指令、标记没发完就收场，导致整轮什么都没产出。打开后会自动再要一次「接着说」（改完要保存）</span></div>'+
           '<label class="sw"><input type="checkbox" '+P("dsml_wakeup")+'" '+((c.dsml_wakeup!==false)?"checked":"")+'><i></i></label></div>'+
-        row("全挂后重试几轮","一圈都没人应答时，先歇一会儿再从第一个重新试（0 ~ 10）。0 = 不重试（试完就报错）","retry_rounds","轮")+
-        row("重试前最多等","只等「几秒就解冻」的成员——等太久不如让客户端自己退避（0 ~ 180 秒）。真到点时还会被整组总时限/保险丝截断","retry_wait","秒")+
-        '<div class="field"><label>重试时等哪种</label><div class="seg">'+
-          '<button data-act="seg" '+P("retry_wait_mode")+' data-val="short" class="'+(c.retry_wait_mode!=="soonest"?"on":"")+'">只等几秒就解冻的（推荐）</button>'+
-          '<button data-act="seg" '+P("retry_wait_mode")+' data-val="soonest" class="'+(c.retry_wait_mode==="soonest"?"on":"")+'">等到最近那个解冻</button>'+
-        '</div><div class="hint">只等几秒的：解冻时间超过上面的「重试前最多等」就直接报错，让客户端自己退避。'+
-          '等到最近解冻：哪怕要等十几秒也等，上限还是「重试前最多等」。</div></div>'+
         row("抖动后排队尾多久","抖一下不算故障，只是这段时间它排在队尾、最后才轮到。0 = 关掉（抖一下就按失败记一笔）","demote_seconds","秒")+
         row("抖动时原地重试次数","抖一下（限流 / 超时 / 5xx / 连不上）时，同一个模型先原地重试几次再换下一个。0 = 关掉（一抖就换人）。适合「额度多但不稳」的上游模型，少浪费它的额度、也少把提示缓存炸掉","inline_retry","次")+
         row("原地重试间隔","每次原地重试前先歇几秒。0 = 不等待、立刻连打（上游可能更反感这个刚被限流的模型）","inline_retry_wait","秒")+
-        row("保险丝","整组总时限填 0（不限）时才生效：只为防一个卡死的连接永远占着并发槽。到点停止重试，不记任何成员失败","chain_fuse","秒")+
+        row("保险丝","整组总时限填 0（不限）时才生效：组里还有成员在冷却/排队就一直等，到点才放弃（不记任何成员失败）。只为防一个卡死的连接永远占着并发槽","chain_fuse","秒")+
         // 系统提示词注入（嘱咐）
         '<details id="advbox-inj"'+injOpenAttr()+' style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">系统提示词注入（嘱咐）</summary>'+
           '<div class="hint" style="margin:10px 0 2px">把一段固定的话拼进上游请求的 system 消息末尾（没 system 就新建一条插最前）。客户端看不到、不写历史、不落盘。'+
@@ -2585,14 +2578,6 @@ function localCheck(){
   var smt=Number(c.speed_max_tokens);
   if(!(smt>=8&&smt<=512))
     e.push({msg:"「测速请求最多输出」要在 64 ~ 512 token 之间",tab:"settings",path:["speed_max_tokens"]});
-  // 这两个上限跟 health.RETRY_ROUNDS_MAX / RETRY_WAIT_MAX 一一对应，
-  // 改一边必须改另一边（测试_回头上限.py 会盯着）
-  var rr=Number(c.retry_rounds);
-  if(!(rr>=0&&rr<=10))
-    e.push({msg:"「全挂后重试几轮」要在 0 ~ 10 之间",tab:"settings",path:["retry_rounds"]});
-  var rw=Number(c.retry_wait);
-  if(!(rw>=0&&rw<=180))
-    e.push({msg:"「重试前最多等」要在 0 ~ 180 秒之间",tab:"settings",path:["retry_wait"]});
   var ir=Number(c.inline_retry);
   if(!(ir>=0&&ir<=5))
     e.push({msg:"「抖动时原地重试次数」要在 0 ~ 5 之间",tab:"settings",path:["inline_retry"]});

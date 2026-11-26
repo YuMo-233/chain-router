@@ -244,11 +244,12 @@ shutil.copytree(os.path.join(ROOT, "router"), os.path.join(tmp, "router"),
 cfg = {
     "listen_port": RT_PORT, "listen_key": KEY, "max_concurrency": 8,
     "fail_threshold": 99,       # 别让冷却把后面的成员挡住：这里只验口径
-    # 这套只验「怎么说」，回头重扫归 测试_抖动降权.py 管。关掉它，
-    # 明细条数才稳定（否则会多一轮重试，断言跟着飘）
-    "retry_rounds": 0, "demote_seconds": 0,
+    # 软故障成员不冷却，会被「等位」反复重敲到整组时限——时限得比一个成员的
+    # 首字耐心（10 秒）大，否则第 2、3 家会因为「剩余不够它开口」被跳过，
+    # 三家都敲不到的断言就假了。客户端超时 30 秒，等到 12 秒稳稳拿到最终错误
+    "demote_seconds": 0,
     "silent_timeout": 10, "plain_first_timeout": 10,
-    "request_timeout": 20, "chain_timeout": 30, "session_affinity": False,
+    "request_timeout": 20, "chain_timeout": 12, "session_affinity": False,
     "providers": {"fake": {"base": "http://127.0.0.1:%d/v1" % UP_PORT, "key": "k"}},
     "chains": {"mix": ["fake/throttle", "fake/pay", "fake/noquota"],
                "allq": ["fake/noquota", "fake/pay"],
@@ -338,10 +339,11 @@ try:
         "http://127.0.0.1:%d/_state" % RT_PORT, timeout=10).read().decode())
     att = (st8.get("logs") or [{}])[0].get("attempts") or []
     kinds = [a.get("kind") for a in att]
-    check("明细里三家都被敲过", len(att) == 3, kinds)
-    check("免费池那家记成 transient",
-          bool(att) and att[0].get("kind") == "transient", kinds)
-    check("402 那家记成 quota", len(att) > 1 and att[1].get("kind") == "quota", kinds)
+    # 软冷却那家（throttle）会被等位反复重敲到整组时限，条数不再固定是 3；
+    # 但第一轮一定是按配置顺序三家各敲一次
+    check("三家都被敲过", len(att) >= 3, kinds)
+    check("第一轮：免费池 transient / 402 quota / 没钱 quota",
+          kinds[:3] == ["transient", "quota", "quota"], kinds[:6])
 
     print("---- 端到端：全组真的都没钱 ----")
     code2, body2, hdr2 = ask("allq")

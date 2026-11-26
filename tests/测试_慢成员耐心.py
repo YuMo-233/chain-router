@@ -60,11 +60,11 @@ check("0 / 负数当没配",
 print("---- 保险丝默认值要真落地（整组不限时也不能没有兜底） ----")
 from router.config import normalize  # noqa: E402
 _n, _ = normalize({"chains": {}, "providers": {}, "chain_timeout": 0})
-check("整组不限时且没写 chain_fuse → 补上 600", _n.get("chain_fuse") == 600, _n.get("chain_fuse"))
+check("整组不限时且没写 chain_fuse → 补上 1800", _n.get("chain_fuse") == 1800, _n.get("chain_fuse"))
 _n, _ = normalize({"chains": {}, "providers": {}, "chain_fuse": 900})
 check("显式写的 900 不被覆盖", _n.get("chain_fuse") == 900, _n.get("chain_fuse"))
-_n, _ = normalize({"chains": {}, "providers": {}, "chain_fuse": 99999})
-check("越界按上限 3600 夹住", _n.get("chain_fuse") == 3600, _n.get("chain_fuse"))
+_n, _ = normalize({"chains": {}, "providers": {}, "chain_fuse": 999999})
+check("越界按上限 86400 夹住", _n.get("chain_fuse") == 86400, _n.get("chain_fuse"))
 
 
 class Up(BaseHTTPRequestHandler):

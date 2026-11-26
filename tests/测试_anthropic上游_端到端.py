@@ -159,7 +159,8 @@ def main():
         "chains": {"test": ["claude/claude-3-5-sonnet"]},
         "aliases": {}, "default_chain": "test",
         "thinking_as_content": False, "max_concurrency": 4,
-        "fail_threshold": 99, "retry_rounds": 1, "reasoning_field": "reasoning_content",
+        # 错误路径的上游是持续 429（软故障）：等位会一直等，靠保险丝 5 秒收手
+        "fail_threshold": 99, "chain_fuse": 5, "reasoning_field": "reasoning_content",
     }, open(os.path.join(tmp, "config.json"), "w", encoding="utf-8"),
         ensure_ascii=False, indent=1)
 
