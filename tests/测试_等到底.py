@@ -124,6 +124,12 @@ check("写坏了回落 1800", norm(chain_fuse="abc").get("chain_fuse") == 1800,
 print("---- 旧旋钮退休 ----")
 for k in ("retry_rounds", "retry_wait", "retry_wait_mode"):
     check("DEFAULTS 里没有 %s" % k, k not in DEFAULTS)
+# 老 config.json 里残留的旧键，normalize 要顺手清掉：不然文件里永远挂着
+# 两个不生效的数，浏览器旧页面还可能把它们当空值报校验错
+_stale = norm(retry_rounds=10, retry_wait=90, retry_wait_mode="short")
+check("normalize 清掉残留旧键",
+      not any(k in _stale for k in ("retry_rounds", "retry_wait", "retry_wait_mode")),
+      [k for k in ("retry_rounds", "retry_wait", "retry_wait_mode") if k in _stale])
 raw = dict(DEFAULTS)
 raw.update(dict(base))
 raw.update({"retry_rounds": 10, "retry_wait": 90, "retry_wait_mode": "soonest"})

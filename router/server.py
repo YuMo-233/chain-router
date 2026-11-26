@@ -639,7 +639,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_bytes(200, "text/html; charset=utf-8", PAGE_TPL.encode("utf-8"),
                         headers={"X-Frame-Options": "DENY",
                                  "Content-Security-Policy": "frame-ancestors 'none'",
-                                 "Referrer-Policy": "no-referrer"})
+                                 "Referrer-Policy": "no-referrer",
+                                 # 页面是 PAGE_TPL 现拼的，重启就换一版。不声明
+                                 # no-cache 的话浏览器会拿旧 HTML 继续用：页面
+                                 # 上还挂着已经删掉的输入框，一保存就报一堆校验错
+                                 "Cache-Control": "no-cache"})
 
     def state_json(self):
         """状态页轮询这一个接口：组、成员健康、最近调用、累计次数。"""

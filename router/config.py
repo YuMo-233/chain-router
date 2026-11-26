@@ -215,6 +215,11 @@ def normalize(cfg):
     if not isinstance(cfg, dict):
         return {}, ["config.json 最外层要是一个 { ... } 对象"]
 
+    # 这三个旋钮已被「组内等位」取代：老配置里残留的键直接清掉，
+    # 否则配置文件里永远挂着两个不生效的数，看着像还在管用
+    for _gone in ("retry_rounds", "retry_wait", "retry_wait_mode"):
+        cfg.pop(_gone, None)
+
     raw_port = cfg.get("listen_port")
     if raw_port is None:
         cfg["listen_port"] = 18800
