@@ -1294,7 +1294,7 @@ function tokCell(v, cls, x, label, est, missWhy){
   var why=(est?"上游没报输出 token，这是按字数估的，只当参考：":"")+label+" "+v+" token";
   return '<td class="'+k+'" title="'+esc(why)+'">'+(est?"≈":"")+s+'</td>';
 }
-var KIND_CN={risk:"风控限制",quota:"额度用尽",auth:"密钥不对",transient:"网络/服务抖动",
+var KIND_CN={risk:"风控限制",quota:"额度用尽",auth:"密钥不对",transient:"限流/抖动",
              missing:"模型不存在",request:"请求被拒",context:"上下文超长",other:"其他"};
 /* 点开一行后长出来的灰底小表：这一轮内部到底试了谁、谁先倒、为什么换人。
    收起时一个字都不多占，表格宽度不变。 */

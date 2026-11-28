@@ -65,7 +65,10 @@ def thinking_text(msg):
 # 所以它没做这一步——这不是谁做错了，是上游给的形状不一样。
 # 标签家族：不止 <think>——有的模型/托管栈用 <thinking>、<thought>、
 # <reasoning>、<reasoning_scratchpad>（openclaude 项目同款清单）。
-THINK_TAGS = ("think", "thinking", "thought", "reasoning", "reasoning_scratchpad")
+# <analysis>：Claude 系推理草稿的常见写法，2026-11-28 实测有模型把整段
+# 英文推理包在 <analysis>…</analysis> 里写进正文（14K 字泄漏事故）。
+THINK_TAGS = ("think", "thinking", "thought", "reasoning",
+              "reasoning_scratchpad", "analysis")
 THINK_OPEN = re.compile(r"<(?:%s)\s*>" % "|".join(THINK_TAGS), re.I)
 THINK_CLOSE = re.compile(r"</(?:%s)\s*>" % "|".join(THINK_TAGS), re.I)
 THINK_HINT = re.compile(r"</?\s*(?:%s)" % "|".join(THINK_TAGS), re.I)
@@ -452,11 +455,7 @@ INJECT_MAX = 2000
 """注入文案的字数上限。system 在超长裁剪时是「一条不丢」的（保 system
 优先于保历史），手滑贴几万字进去会把对话历史挤掉，保存时就得拦。"""
 
-INJECT_DEFAULT_TEXT = ("思考保持极简。不复述已知、不自我检查、不废话。"
-                             "只在关键分叉处展开推理；其余直接从简到结论。"
-                             "回答直接切入要点，一句能说清不用三句。"
-                             "技术术语保持精确，代码块不变，报错原文引用。"
-                             "模式：[现象] [动作] [原因]. [下一步].")
+INJECT_DEFAULT_TEXT = ("请先进行完整的内部推理，确保每一步都经过验证。最终输出时，采用极简格式：[现象] [动作] [原因]。[下一步]。无需复述已知信息，避免冗余。技术术语保持精确，代码块和报错原文照录。")
 
 
 def _preset_text(inj):

@@ -266,8 +266,8 @@ def main():
         code, body = post("/v1/chat/completions", {
             "model": "test", "stream": False,
             "messages": [{"role": "user", "content": "触发额度错误"}]}, RT_PORT)
-        # rate limited 文本先命中 throttle_text → transient；状态码由
-        # 路由汇总成 503。方向A 测试也是同样行为（枚举>太挤字样>保守按额度）
+        # 枚举 rate_limit_error 先命中 → transient；状态码由路由汇总成 503。
+        # 方向A 测试也是同样行为（枚举 > 太挤字样 > 真没钱字样 > 默认太挤）
         check("额度错误被识别为限流", code in (429, 503), str(code))
     finally:
         rt.terminate()

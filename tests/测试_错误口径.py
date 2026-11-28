@@ -75,8 +75,12 @@ check("真没钱：insufficient_quota 枚举 → 额度",
       == "quota")
 check("真没钱：余额不足文案 → 额度",
       kind_of(429, '{"error":{"message":"余额不足，请充值"}}') == "quota")
-check("分不出来 → 保守按额度（宁可多等也别无限撞）",
-      kind_of(429, '{"error":{"message":"nope"}}') == "quota")
+check("真没钱：insufficient balance 文案 → 额度",
+      kind_of(429, '{"error":{"message":"HTTP 429 insufficient balance"}}') == "quota")
+check("分不出来 → 按太挤（可等，别把免费池判死）",
+      kind_of(429, '{"error":{"message":"nope"}}') == "transient")
+check("429 空包（无文案）→ 按太挤",
+      kind_of(429, "") == "transient")
 check("402 一律真没钱", kind_of(402, '{"error":{"message":"no credits"}}') == "quota")
 
 print("---- 投票权 / 混合降级 ----")

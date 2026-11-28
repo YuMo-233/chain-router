@@ -538,7 +538,10 @@ def kind_from_error_obj(err):
 # 「太挤」：per minute / rpm / too many requests / 免费池被挤满 / 请求过于频繁
 # 「真没钱」：credit balance / 余额 / 欠费 / insufficient_quota / 该充值了
 # 两边的词都可能同时出现（"quota exceeded for rpm"），所以调用方按
-# 「枚举 > 太挤字样 > 保守按额度」的顺序判，别让"额度"两个字抢先。
+# 「枚举 > 太挤字样 > 真没钱字样 > 默认太挤」的顺序判，别让"额度"两个字抢先。
+# 「默认太挤」是 2026-11-28 改的：免费池大量回裸 429（文案里没有任何线索），
+# 老代码默认按 quota 判死局，wait_plan 连等都不等；分不清就当成"过几秒再来"，
+# 让它进等位，真没钱由 hard_quota_text 兜住。
 THROTTLE_MARKS = (
     "per minute", "per-min", "perminute", "per second", "per-second",
     "rpm", "tpm", "rps", "qps",
@@ -832,17 +835,22 @@ def classify_exc(err):
             return "quota", "HTTP 402 余额不足"
         if err.code == 429:
             # 429 有两条命：太挤（等一会儿就好）和真没钱（等多久都白搭）。
-            # 判定顺序：枚举 > 太挤字样 > 保守按额度。
+            # 判定顺序：枚举 > 太挤字样 > 真没钱字样 > 默认太挤。
             # 「太挤字样优先」是 2026-11-20 改的：免费池被挤满时会回
             # "Too many requests for this free model"，老代码只认 rpm/tpm，
             # 认不出就记成"额度用尽"，最后整组被汇总成"余额不足"劝客户端放弃。
+            # 「默认太挤」是 2026-11-28 改的：免费池大量回裸 429，文案里没有任何
+            # 线索；再默认按额度就是把它判成死局、连等位都不等。分不清就按太挤，
+            # 让它排队；真没钱的字样由 hard_quota_text 兜住。
             if struct == "transient":
                 return "transient", "HTTP 429 频率限制"
             if struct == "quota":
-                return "quota", "HTTP 429 额度或频率用尽"
+                return "quota", "HTTP 429 额度用尽"
             if throttle_text(body):
                 return "transient", "HTTP 429 频率限制"
-            return "quota", "HTTP 429 额度或频率用尽"
+            if hard_quota_text(body):
+                return "quota", "HTTP 429 额度用尽"
+            return "transient", "HTTP 429 频率限制（上游没说清，按临时太挤处理）"
         if err.code >= 500:
             # 有的中转把一切都包成 500，只有 error.type 说得出真话
             if struct in ("quota", "auth", "missing", "request"):
