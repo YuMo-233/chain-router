@@ -1162,6 +1162,7 @@ class _AnthropicRespWrapper:
         self._buf = b""          # 非流式：翻译后的完整 JSON 缓冲
         self._eof = False
         self._pending = []       # 流式：翻译后待发的 SSE 帧队列
+        self._seen_finish = False   # 流式：是否见过上游的收尾帧（message_stop / message_delta 带 stop_reason）
         self._tr = None
         if stream:
             self._tr = anthropic_compat.AnthropicChunkTranslator(model)
@@ -1216,12 +1217,23 @@ class _AnthropicRespWrapper:
                 return b""
             line = self._resp.readline()
             if not line:
-                # 上游断连（没发 message_stop）：补一帧 [DONE] 收尾，
-                # 否则上层 saw_finish 永远不成立，整段流被当成半截失败。
+                # 上游断连。分两种：
+                #   ① 见过收尾帧（_seen_finish）→ 这是真正常结束，补 [DONE] 收场。
+                #   ② 没见过收尾帧 → 半截断连。绝不能补 [DONE]，否则上层 saw_finish
+                #      成立、被当成正常收尾，客户端"凭空停止"、网关还记一笔成功。
+                #      改补一帧 error，让 try_stream 认出来走 truncated 分支
+                #      （记账「截断」+ settle(False) 冷却降温 + 不写会话亲和）。
                 self._eof = True
-                tail = self._tr.finish() if self._tr else b""
-                if tail:
-                    self._pending.append(tail)
+                if self._seen_finish:
+                    tail = self._tr.finish() if self._tr else b""
+                    if tail:
+                        self._pending.append(tail)
+                else:
+                    self._pending.append(
+                        b"data: " + json.dumps({"error": {
+                            "message": "上游中途断开（anthropic 流未见收尾帧），以上内容可能不完整",
+                            "type": "server_error", "code": "upstream_truncated",
+                        }}, ensure_ascii=False).encode("utf-8") + b"\n\n")
                 break
             if not line.startswith(b"data:"):
                 continue        # event: 行等非数据行直接跳过
@@ -1230,6 +1242,15 @@ class _AnthropicRespWrapper:
                 d = json.loads(payload)
             except Exception:
                 d = {}
+            # 记住「上游确实给了收尾」：message_stop，或 message_delta 里带了非空
+            # stop_reason（tool_use/end_turn/max_tokens…）。EOF 分支据此区分
+            # 「正常说完」与「半截断连」——后者绝不能补 [DONE] 伪装成正常收尾。
+            if isinstance(d, dict):
+                if d.get("type") == "message_stop":
+                    self._seen_finish = True
+                elif d.get("type") == "message_delta":
+                    if (d.get("delta") or {}).get("stop_reason"):
+                        self._seen_finish = True
             # message_stop → 补发 [DONE] 让上层 saw_finish 逻辑走通
             if isinstance(d, dict) and d.get("type") == "message_stop":
                 self._eof = True

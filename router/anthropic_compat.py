@@ -520,8 +520,14 @@ class AnthropicChunkTranslator:
         return ("data: %s\n\n" % json.dumps(d, ensure_ascii=False)).encode("utf-8")
 
     def finish(self):
-        """流结束时补一帧 [DONE]：Anthropic 上游断连（没有 message_stop）时，
-        上层 saw_finish 逻辑要靠它收场。"""
+        """流末收尾。注意：这里只吐 [DONE]，不带 finish_reason/usage。
+
+        它只应在「确认上游正常结束」时被调用。断流（EOF 却没见到 message_stop /
+        带 stop_reason 的 message_delta）**不能**靠这里补 [DONE] 伪装正常收尾——
+        那会让上层 saw_finish 成立、把半截流记成成功、客户端"凭空停止"。
+        是否正常收尾由 _AnthropicRespWrapper._readline_stream 用 _seen_finish 判定：
+        真结束才调这里补 [DONE]，假结束改补 error 帧。
+        """
         if not self.m or self._finished:
             return b""
         self._finished = True
