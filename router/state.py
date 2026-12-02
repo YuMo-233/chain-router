@@ -34,6 +34,13 @@ CONFIG_GONE_WARNED = False
 CONFIG = {}
 LOG = []
 LOG_LOCK = threading.Lock()
+# ---- 进行中请求：请求「接单就亮」的临时实时记录，只存内存、重启清空。每请求一条，
+# 由 do_POST 的 try/finally 开关，请求结束写进 LOG 时同步撤掉（同 id），完成行
+# 原地替换进行中行，位置不跳。与 LOG_LOCK 永不嵌套；只碰下面这层锁。
+LIVE = {}                    # rid -> record dict
+LIVE_LOCK = threading.Lock()
+LIVE_KEEP = 64              # 进行中并发上限，超出丢最旧（按登记先后）
+LIVE_SYNC_MS = 250          # 流式热路径刷新 LIVE 的节流间隔
 # 调用记录要落盘：「最近调用」翻页翻到两天前还看得见，自动测速也直接
 # 从这些记录里读，不另外维护一份滑窗。存成 JSONL 追加写——
 # 每次请求只追加一行，不用把 500 条整表重写一遍。

@@ -119,6 +119,11 @@ details[open]>summary.card-h>b::before{transform:rotate(90deg)}
 .tag.ok{background:var(--ok-soft);color:var(--ok)}
 .tag.warn{background:var(--warn-soft);color:var(--warn)}
 .tag.bad{background:var(--bad-soft);color:var(--bad)}
+/* 进行中的调用：整行淡黄底，结果标签轻轻呼吸，一眼看出"还在跑" */
+.logrow.live td{background:#fffdf5}
+.logrow.live:hover td{background:#fff8e6}
+.tag.livetag{background:var(--warn-soft);color:var(--warn);animation:livebreath 1.8s ease-in-out infinite}
+@keyframes livebreath{0%,100%{opacity:1}50%{opacity:.55}}
 .tag.plain{background:#f3f4f6;color:#4b5563}
 .tag.brand{background:var(--brand-soft);color:var(--brand)}
 /* 测速读数：没有数据就整个不占位，别让每行都留一个空盒子 */
@@ -1118,6 +1123,9 @@ function logMeta(x){
 /* 展开状态按「哪一条记录」记，不按行号：轮询每 5 秒重绘一次，
    按行号记的话翻个页、来了条新记录，展开的位置就跑到别人身上去了。 */
 function logKey(x){
+  // 后端给了稳定 id 就用它（新的都有）；老记录没有 id 才退回拼时间+成员。
+  // 进行中的行也会先占一个 id，转成完成态时 id 不变，展开状态就不会跳走。
+  if(x && x.id) return "id:"+x.id;
   return (x.ts||0)+"|"+(x.time||"")+"|"+(x.member||"")+"|"+(x.ms||0);
 }
 /* ---------------- 成员历史弹层 ----------------
@@ -1125,6 +1133,7 @@ function logKey(x){
    快照，按 id 去重、时间倒序、分页（每页 20/50/100 可调，默认 50）。
    走独立接口 /_member_history，不塞进轮询体——点成员才拉一次，翻页再拉。 */
 function mhistKey(x){
+  if(x && x.id) return "id:"+x.id;
   return (x.ts||0)+"|"+(x.time||"")+"|"+(x.member||"")+"|"+(x.ms||0);
 }
 // 会话格：emoji 负责一眼认出，后面小字短号负责精确对照。点开看这个会话
@@ -1174,6 +1183,7 @@ function openMemberHistory(member){
   S.mhist={kind:"member", key:member, title:dispName(member), page:1, size:50, total:0, rows:[], open:{}};
   renderMhist();
   mhistFetch();
+  Live.fetch();
 }
 // 会话历史：从「会话」格里的短号点进来，看这个会话一共跑过哪些请求。
 // 和成员历史共用一套弹层，只是数据源换成 /_session_history。
@@ -1182,6 +1192,7 @@ function openSessionHistory(sess){
   S.mhist={kind:"sess", key:sess, page:1, size:50, total:0, rows:[], open:{}};
   renderMhist();
   mhistFetch();
+  Live.fetch();
 }
 function closeMhist(){
   var m=$("#mask");
@@ -1205,12 +1216,14 @@ function renderMhist(){
   var pages=Math.max(1, Math.ceil(s.total/s.size));
   var isSess = s.kind==="sess";
   var body;
-  if(!s.rows.length){
+  var liveList=Live.filterFor(isSess?"sess":"member", s.key);
+  if(!s.rows.length && !liveList.length){
     body='<div class="dim" style="padding:26px 18px;text-align:center">'+
       (isSess?"这个会话还没有能翻到的记录":"这个模型还没有调用记录")+'</div>';
   }else{
     body='<div class="mhist-bar">'+
-      '<span class="dim2" style="font-size:12px">共 '+s.total+' 条</span>'+
+      '<span class="dim2" style="font-size:12px">共 '+s.total+' 条'+
+        (liveList.length?' · <b style="color:#b45309">'+liveList.length+' 条进行中</b>':'')+'</span>'+
       '<label class="dim2" style="font-size:12px">每页 '+
         '<select class="inp" data-mhistsize="1" style="width:70px;padding:2px 6px;font-size:12px">'+
           [20,50,100].map(function(n){ return '<option value="'+n+'"'+(s.size===n?" selected":"")+'>'+n+'</option>'; }).join("")+
@@ -1222,6 +1235,7 @@ function renderMhist(){
         '<th class="num tokio">输入</th><th class="num tokio">输出</th>'+
         '<th class="num tokio" title="这次输入里有多少 token 是从上游缓存读的（上游报的，不估算）">缓存</th>'+
         '<th class="num">合计</th></tr>'+
+      '<tbody data-live="1" data-lvmode="'+(isSess?"sess":"member")+'" data-lvkey="'+esc(s.key)+'"></tbody>'+
       s.rows.map(function(x,ri){ return mhistRowHtml(x,ri,isSess); }).join("")+
       '</table></div>';
   }
@@ -1323,6 +1337,173 @@ function attemptsRow(x, lp){
   if(!list.length) h+='<div class="att dim2">这条记录没存内部明细（是本功能上线前的旧记录）</div>';
   return h+'</div></td></tr>';
 }
+/* ---------------- 进行中的调用（实时） ----------------
+   后端一收到请求就登记一条 LIVE，页面把它和已完成记录拼在同一张表最上面。
+   数字不能每轮询一次蹦一下：两帧之间按「全程平均速度」本地线性补，
+   耗时本身按本地时钟自然走，所以看得到秒数和 tok 在动。
+   锁都在后端；这里只有前端状态。 */
+function fmtElapsed(sec){
+  sec=Math.max(0,sec);
+  if(sec<60) return sec.toFixed(1)+"s";
+  var m=Math.floor(sec/60), s=Math.floor(sec%60);
+  return m+"m "+("0"+s).slice(-2)+"s";
+}
+function liveRowHtml(x, mode){
+  var c=Live.calc(x);
+  var open=!!Live.open[x.id];
+  // 只有主表支持点开内部明细：弹层里列数不同，展开行会错位，先不给
+  var canopen=(mode==="main")&&((x.attempts&&x.attempts.length>1)||x.tries>1);
+  var tm=x.started_ms? logWhen({ts:Math.floor(x.started_ms/1000)}) : "";
+  var okTag=x.stream?"🔴 流式":"🔴 等待中";
+  var badge=x.tries>1?' <span class="dim2" style="font-size:11.5px">· 第 '+x.tries+' 个</span>':'';
+  var elHtml=fmtElapsed(c.el);
+  var tokHtml;
+  if(x.est_tok>0){
+    tokHtml='<span data-lv="tok">≈'+fmtTok(c.tok)+'</span> '+
+      '<span class="dim2" style="font-size:11px" data-lv="spd">'+Math.round(c.speed)+' tok/s</span>';
+  }else{
+    tokHtml='<span class="dim2" title="'+(x.stream?"刚接入，上游还没吐字":"非流式请求，跑完才拿得到用量")+'">—</span>';
+  }
+  var tinCell='<td class="num tokio"><span class="dim2" title="输入用量上游跑完才报，进行中不估算">—</span></td>';
+  var cacheCell='<td class="num tokio"><span class="dim2">—</span></td>';
+  var totCell='<td class="num"><span class="dim2">—</span></td>';
+  var resCell='<td><span class="tag livetag">'+okTag+'</span>'+badge+'</td>';
+  var elCell='<td class="num dim2" data-lv="el">'+elHtml+'</td>';
+  var tokCellHtml='<td class="num tokio">'+tokHtml+'</td>';
+  var cols;
+  if(mode==="main"){
+    cols='<td class="dim2" style="white-space:nowrap">'+esc(tm)+'</td><td>'+esc(x.group||"—")+'</td>'+
+      sessCell(x)+'<td class="mono">'+esc(x.member||"—")+'</td>'+resCell+elCell+tinCell+tokCellHtml+cacheCell+totCell;
+  }else if(mode==="sess"){
+    cols='<td class="dim2" style="white-space:nowrap">'+esc(tm)+'</td><td>'+esc(x.group||"—")+'</td>'+
+      '<td class="mono">'+esc(x.member||"—")+'</td>'+resCell+elCell+tinCell+tokCellHtml+cacheCell+totCell;
+  }else{ // member 弹层：第三列和完成态一致，是会话格（点得进会话历史）
+    cols='<td class="dim2" style="white-space:nowrap">'+esc(tm)+'</td><td>'+esc(x.group||"—")+'</td>'+
+      sessCell(x)+resCell+elCell+tinCell+tokCellHtml+cacheCell+totCell;
+  }
+  var h='<tr class="logrow live'+(canopen?" canopen":"")+(open?" open":"")+'" data-live-id="'+esc(x.id)+'"'+
+    (canopen?' data-act="liveopen" data-lid="'+esc(x.id)+'" title="点开看这一次内部过了哪些模型、为什么换人"':'')+'>'+
+    cols+'</tr>';
+  if(open && canopen) h+=attemptsRow(x);
+  return h;
+}
+var Live = {
+  rows:[], nowMs:0, skew:0, ids:"", started:false, timer:null, ticker:null, open:{},
+  start:function(){
+    if(this.started) return; this.started=true;
+    var self=this;
+    this.ticker=setInterval(function(){ self.tick(); },250);
+    this.loop();
+  },
+  loop:function(){
+    var self=this;
+    if(this.timer){ clearTimeout(this.timer); this.timer=null; }
+    var ms=this.rows.length?1000:2000;   // 有进行中提速到 1 秒，否则 2 秒轻探
+    this.timer=setTimeout(function(){ self.fetch(function(){ self.loop(); }); },ms);
+  },
+  fetch:function(done){
+    var relevant=(S.tab==="chains")||!!S.mhist;
+    if(document.hidden||!relevant){ if(done)done(); return; }
+    fetch("/_live",{cache:"no-store"}).then(function(r){return r.json();}).then(function(d){
+      if(d&&d.ok) Live.apply(d); if(done)done();
+    }).catch(function(){ if(done)done(); });
+  },
+  apply:function(d){
+    this.nowMs=d.now_ms||Date.now();
+    this.skew=Date.now()-this.nowMs;   // 本地时钟 - 服务器时钟，抹平两边偏差
+    var before={};
+    this.rows.forEach(function(x){ before[x.id]=1; });
+    this.rows=d.live||[];
+    var sig=this.rows.map(function(x){return x.id;}).join(",");
+    // 有请求刚跑完：它在 _live 里没了，但完成记录要等 5 秒轮询的 _state 才有。
+    // 这中间那行会凭空消失一下，看着像丢了。这里立刻拉一次状态补上，做到「原地变完成态」。
+    var gone=false, alive={};
+    this.rows.forEach(function(x){ alive[x.id]=1; });
+    // 只有「行没了」才值得补一次完成态；新出现一行 reconcile 自己就会画出来，不用拉 _state
+    Object.keys(before).forEach(function(id){ if(!alive[id]){ gone=true; delete Live.open[id]; } });
+    if(gone){
+      if(S.mhist) mhistFetch();      // 弹窗里的进行中行跑完，也要马上变成完成态
+      else renderIfIdle();           // 主表：立刻拉一次 _state，把完成记录补上
+    }
+    // 只有「行的结构」变了（新增/结束/换人/开始吐字/展开）才重建 tbody；
+    // 单纯 est_tok 涨几个字交给 tick 就地改文本，不整块 innerHTML——
+    // 那会把用户展开的明细、正在选中的文字每 250ms 冲一次，也白烧 CPU。
+    var structSig=this.rows.map(function(x){return Live.sigOf(x);}).join(",");
+    if(structSig!==this._sig){
+      this._sig=structSig; this.ids=sig; this.reconcile();
+    }else this.tick();
+    this.badge();
+  },
+  // 卡片收起时也要看见"正有几个在跑"。徽标只在每次 /_live 回来时更新一次，
+  // 不放进 250ms 的 tick——那会让空闲时也每 250ms 查一次 DOM。
+  badge:function(){
+    var b=document.querySelector('[data-lv="livecnt"]'); if(!b) return;
+    if(this.rows.length){
+      b.style.display=""; b.textContent="🔴 "+this.rows.length+" 个进行中";
+    }else b.style.display="none";
+  },
+  serverNow:function(){ return Date.now()-this.skew; },
+  // 耗时按服务器时钟走；tok 用「全程平均速度」在最近一次后端数上外推，
+  // 外推最多一个轮询周期（≤1s），免得离线久了把数字越吹越高
+  calc:function(x){
+    var now=this.serverNow();
+    var el=Math.max(0.1,(now-(x.started_ms||now))/1000);
+    var t=x.est_tok||0;
+    var elA=Math.max(0.5,(this.nowMs-(x.started_ms||this.nowMs))/1000);
+    var speed=t>0? t/elA : 0;
+    var dt=this.nowMs? Math.min(1000,Math.max(0, now-this.nowMs)) : 0;
+    var tok=t + (speed>0? speed*dt/1000 : 0);
+    return {el:el, tok:tok, speed:speed};
+  },
+  reconcile:function(){
+    var busy=(typeof busyNow==="function")&&busyNow();
+    if(S.tab==="chains" && !busy && typeof Zones!=="undefined") Zones.update("logcard");
+    if(S.mhist) renderMhist();
+    this.fill(); this.tick();
+  },
+  scopes:function(){
+    var out=[], a=document.querySelector('#view [data-live="1"]'), b=document.querySelector('#mask [data-live="1"]');
+    if(a) out.push(a); if(b) out.push(b); return out;
+  },
+  filterFor:function(mode,key){
+    if(mode==="main") return this.rows;
+    if(mode==="sess") return this.rows.filter(function(x){ return (x.sess||"")===key; });
+    var want=dispName(key);
+    return this.rows.filter(function(x){ return (x.member||"")===want || (x.member||"")===key; });
+  },
+  // 行的「结构」签名：id 之外还要看这些会改变格子内容的字段（有没有 token 了、
+  // 等待中还是流式、换了第几个成员、有没有展开）。纯数字（秒数/tok/speed）变不重绘，
+  // 交给 tick 只改文字——不然每 250 毫秒整块重写一次 tbody，展开的手风琴都会被抖掉。
+  sigOf:function(x){
+    return x.id+"|"+(x.est_tok>0?1:0)+"|"+(x.stream?1:0)+"|"+(x.phase||"")+"|"+(x.tries||0)+
+      "|"+(x.member||"")+"|"+(this.open[x.id]?1:0);
+  },
+  fill:function(){
+    var self=this;
+    this.scopes().forEach(function(tb){
+      var mode=tb.getAttribute("data-lvmode")||"main";
+      var key=tb.getAttribute("data-lvkey")||"";
+      var list=self.filterFor(mode,key);
+      var sig=list.map(function(x){return self.sigOf(x);}).join(",");
+      if(tb.getAttribute("data-sig")===sig) return;
+      tb.setAttribute("data-sig",sig);
+      tb.innerHTML=list.map(function(x){return liveRowHtml(x,mode);}).join("");
+    });
+  },
+  tick:function(){
+    if(!this.rows.length) return;   // 没进行中就不烧 CPU：这一秒 4 次空转没必要
+    this.fill();
+    var self=this;
+    this.rows.forEach(function(x){
+      var c=self.calc(x);
+      [].forEach.call(document.querySelectorAll('[data-live-id="'+x.id+'"]'),function(tr){
+        var el=tr.querySelector('[data-lv="el"]'); if(el) el.textContent=fmtElapsed(c.el);
+        var tk=tr.querySelector('[data-lv="tok"]'); if(tk && x.est_tok>0) tk.textContent="≈"+fmtTok(c.tok);
+        var sp=tr.querySelector('[data-lv="spd"]'); if(sp) sp.textContent=Math.round(c.speed)+" tok/s";
+      });
+    });
+  }
+};
 function ago(ts){
   var s=Math.max(0, Math.floor(Date.now()/1000-ts));
   if(s<60) return "刚刚";
@@ -1419,6 +1600,11 @@ function logCardHtml(){
   var lp=logPageState();
   var h='<div class="card" data-oc="最近调用"><details id="logbox"'+logOpenAttr()+'><summary class="card-h" style="cursor:pointer">'+
      '<b>最近调用</b>'+
+     // 卡片默认收起：收起时也得看得见「正在跑」，不然要展开才知道有没有请求。
+     // 这枚徽标由 Live.badge 在每次 /_live 回来后就地更新，不参与整块重建。
+     '<span class="tag livetag" data-lv="livecnt" style="margin-left:8px;'+
+       (Live.rows.length?'':'display:none')+'">'+
+       (Live.rows.length?"🔴 "+Live.rows.length+" 个进行中":'')+'</span>'+
      '<span class="grow"></span>'+
      '<span class="dim2" style="font-size:11.5px" title="记录会存到 calls.jsonl，重启也在；'+
        '最多保留最近 '+CALLS_KEEP+' 条，更早的自动丢掉">共 '+logsAll().length+' 条</span></summary>'+
@@ -1436,7 +1622,10 @@ function logCardHtml(){
      '<th class="num tokio" title="这次请求上游吐出的输出 token（含思考）">输出</th>'+
      '<th class="num tokio" title="这次输入里有多少 token 是从上游缓存读的（上游报的，不估算）">缓存</th>'+
      '<th class="num" title="这次请求一共花了多少 token（上游报的合计；没报就按输入+输出算）">合计</th></tr>';
-  if(!lp.rows.length) h+='<tr><td colspan="10" class="dim" style="padding:16px 12px">还没有调用</td></tr>';
+  // 进行中的调用单独装一个 tbody：后端每 1~2 秒推一次，只重绘这一块，
+  // 已完成的行（走 5 秒轮询、参与分页）不受影响。位置固定在表头下面、永不翻页。
+  h+='<tbody data-live="1" data-lvmode="main"></tbody>';
+  if(!lp.rows.length && !Live.rows.length) h+='<tr><td colspan="10" class="dim" style="padding:16px 12px">还没有调用</td></tr>';
   lp.rows.forEach(function(x,ri){
     var okk=(x.ok===true)||(x.ok==null&&(x.result==="成功"||x.result==="成功（已裁剪重试）"));
     var m=logMeta(x);
@@ -3156,6 +3345,17 @@ document.addEventListener("click", async function(ev){
     else { if(!S.mhist.open) S.mhist.open={}; S.mhist.open[k]=1; }
     return renderMhist();
   }
+  if(act==="liveopen"){
+    // 进行中的行点开看这一次内部过了哪些模型（换人明细）。键用这行自己的 id，
+    // 轮询重绘不会漂；用 liveRowHtml 直接替换这一行所在的 tbody，不惊动整表。
+    var lid=b.dataset.lid||"";
+    if(!lid) return;
+    if(Live.open[lid]) delete Live.open[lid]; else Live.open[lid]=1;
+    // 别走 Zones.update("logcard")：手风琴展开态存在 Live 里、不在 logCardHtml
+    // 生成的字符串里，那张表 HTML 没变会被去重跳过、白刷一次。直接让 fill 按新签名重画 tbody。
+    Live.fill(); Live.tick();
+    return;
+  }
 
   if(act==="tab"||act==="jump"||act==="goto"){
     // 离开运行日志页签时停掉它的定时器；离开前记住是否在跟随
@@ -3164,6 +3364,8 @@ document.addEventListener("click", async function(ev){
     // 切页先用最新状态渲染：不拉的话冷却/测速徽标还是上一个 5 秒周期的旧数据
     await loadState();
     render(); window.scrollTo(0,0);
+    // 切到「组」页立刻问一次进行中，不然最多要等 2 秒才看到 🔴 行
+    if(S.tab==="chains" && Live.started) Live.fetch();
     var pg=b.dataset.grp;
     if(pg){
       // 组级错误（比如整组被停用）没有具体输入框可指，滚到那张卡片上闪一下
@@ -3740,6 +3942,9 @@ function updateDynZones(){
 Promise.all([loadState(), loadCfg()]).then(function(){
   render();
   Sched.start();
+  // 进行中的调用要自己走一条快循环（1~2 秒），跟 5 秒的常规轮询分开：
+  // 常规轮询负责已完成记录/统计，这条只问「现在还有哪些在跑、到多少 token 了」。
+  Live.start();
   // 冷却徽标倒计时：「冷却 45 秒」原地不动会让人以为卡住了。
   // 只改文字不动 DOM 结构，不打断输入；到 0 增量刷新把徽标换掉。
   setInterval(function(){
@@ -3765,7 +3970,11 @@ Promise.all([loadState(), loadCfg()]).then(function(){
   // 后台标签页的定时器被浏览器钳到分钟级：切回来时倒计时虚高、状态发旧。
   // 一回到前台就立刻拉一轮，别让人盯着假秒数等
   document.addEventListener("visibilitychange", function(){
-    if(!document.hidden) Sched.kick();
+    if(!document.hidden){
+      Sched.kick();
+      // 切回来立刻问一次进行中，别等最多 2 秒才有反应
+      if(Live.started) Live.fetch();
+    }
   });
 }).catch(function(e){
   $("#view").innerHTML='<div class="card"><div class="empty">读不到配置：'+esc(e.message||e)+'</div></div>';

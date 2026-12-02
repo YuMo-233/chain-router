@@ -46,6 +46,88 @@ def log(msg):
     print("[%s] %s" % (ts, msg), flush=True)
 
 
+# ---- 进行中请求：请求「接单就亮」的临时实时记录，只存内存、重启清空。
+# 由 do_POST 的 try/finally 开关；只碰 LIVE_LOCK，绝不与 LOG_LOCK 嵌套。
+def live_begin(stream=False):
+    """拿到执行槽后立刻登记一行进行中，返回 rid 供 finally 撤掉。"""
+    rid = members.new_id()
+    rec = {"id": rid, "start": time.time(), "stream": bool(stream),
+           "phase": "waiting", "group": "", "sess": "", "ask": "",
+           "member": "", "tries": 0, "cjk": 0, "other": 0, "est_tok": 0,
+           "attempts": None}
+    with LIVE_LOCK:
+        LIVE[rid] = rec
+        if len(LIVE) > LIVE_KEEP:        # 超上限丢最旧的（dict 保序，前面就是最旧），别把内存撑爆
+            for old_id in list(LIVE.keys())[:len(LIVE) - LIVE_KEEP]:
+                LIVE.pop(old_id, None)
+    return rid
+
+
+def live_enrich(rid, **kw):
+    """补组/会话/提问/attempts 等展示字段（只认白名单键）。"""
+    with LIVE_LOCK:
+        rec = LIVE.get(rid)
+        if rec is not None:
+            for k in ("group", "sess", "stream", "ask", "attempts"):
+                if k in kw:
+                    rec[k] = kw[k]
+
+
+def live_member(rid, member, tries=0):
+    """回退换成员时更新当前成员与尝试次数（一个请求始终一行）。"""
+    with LIVE_LOCK:
+        rec = LIVE.get(rid)
+        if rec is not None:
+            rec["member"] = member or ""
+            rec["tries"] = int(tries or 0)
+
+
+def live_phase(rid, phase):
+    with LIVE_LOCK:
+        rec = LIVE.get(rid)
+        if rec is not None:
+            rec["phase"] = phase
+
+
+def live_text(rid, chunk):
+    """流式每来一段正文/思考就累加。计数规则同 speed.est_tokens
+    （ord>0x2E7F 记汉字、其余非空记拉丁）。只累加不重置，est_tok 为当前累计。"""
+    if not chunk:
+        return
+    cjk = other = 0
+    for ch in chunk:
+        if ord(ch) > 0x2E7F:
+            cjk += 1
+        elif ch.strip():
+            other += 1
+    with LIVE_LOCK:
+        rec = LIVE.get(rid)
+        if rec is None:
+            return
+        rec["cjk"] += cjk
+        rec["other"] += other
+        rec["est_tok"] = int(math.ceil(rec["cjk"] + rec["other"] / 4.0))
+
+
+def live_end(rid):
+    """请求终态（成功/截断/被拒/全失败/超时/客户端断开）统一出口，撤进行中行。"""
+    if not rid:
+        return
+    with LIVE_LOCK:
+        LIVE.pop(rid, None)
+
+
+def live_rows():
+    """进行中记录的浅拷贝列表，最新开始的在最前。
+
+    用插入顺序倒序而不是按 start 排序：同一毫秒内并发进来的几条 start 完全相同，
+    按 start 排结果不稳定，「最新在上」每秒会抖；dict 保序，倒过来就是稳定的时间序。"""
+    with LIVE_LOCK:
+        rows = [dict(r) for r in LIVE.values()]
+    rows.reverse()
+    return rows
+
+
 def remember(row, count=True):
     """
     记一条调用。count=False 用于页面上的「测一下」——那是体检，不是真实流量，

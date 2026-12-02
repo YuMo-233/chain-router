@@ -32,6 +32,33 @@ from .page import *
 from . import members      # 成员快照：完整历史 = 全局记录 ∪ 快照，按 id 去重
 from . import sessions     # 会话指纹：调用记录里「这条属于哪个会话」，内容自算不靠代理
 
+
+def live_view(rec):
+    """把内部进行中记录翻成页面展示行（字段口径对齐 state_json 的 logs 行）。"""
+    return {
+        "id": rec.get("id") or "",
+        "started_ms": int((rec.get("start") or 0) * 1000),
+        "group": rec.get("group") or "",
+        "ask": ask_view(rec.get("ask")),
+        "member": display_member(rec.get("member") or ""),
+        "sess": rec.get("sess") or "",
+        "semoji": sessions.emoji_of(rec.get("sess")),
+        "stream": bool(rec.get("stream")),
+        "phase": rec.get("phase") or "waiting",
+        "tries": int(rec.get("tries") or 0),
+        "est_tok": int(rec.get("est_tok") or 0),
+        # attempts 是 chat 线程正在追加的同一个 list：拷一份再遍历，
+        # 免得跨线程迭代时抛 "list changed size during iteration"
+        "attempts": [{"member": display_member(a.get("member") or ""),
+                      **{k: v for k, v in a.items() if k != "member"}}
+                     for a in list(rec.get("attempts") or [])],
+    }
+
+
+def live_view_rows():
+    return [live_view(r) for r in live_rows()]
+
+
 def set_pin(group, member, minutes):
     """把某个成员临时提到最前。minutes<=0 表示取消。"""
     with PINS_LOCK:
@@ -515,6 +542,12 @@ class Handler(BaseHTTPRequestHandler):
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
             return self.state_json()
+        if path == "/_live":
+            # 进行中请求的轻量轮询：只回几十字节的进行中列表 + 服务端时刻，
+            # 不拉 1200 条 LOG，页面空闲每 2 秒探一次发现新请求用。
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            return self.live_out()
         if path == "/_config":
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
@@ -645,6 +678,12 @@ class Handler(BaseHTTPRequestHandler):
                                  # 上还挂着已经删掉的输入框，一保存就报一堆校验错
                                  "Cache-Control": "no-cache"})
 
+    def live_out(self):
+        """/​_live：进行中请求轻量轮询。只回进行中列表 + 服务端时刻（前端算时钟差）。"""
+        self.send_json(200, {"ok": True, "now_ms": int(time.time() * 1000),
+                             "live": live_view_rows()},
+                       headers={"Cache-Control": "no-store"})
+
     def state_json(self):
         """状态页轮询这一个接口：组、成员健康、最近调用、累计次数。"""
         chains = CONFIG.get("chains") or {}
@@ -689,7 +728,8 @@ class Handler(BaseHTTPRequestHandler):
             groups.append({"name": name, "members": rows})
         with LOG_LOCK:
             total = len(LOG)
-            logs = [{"time": x.get("time") or "", "group": x.get("group") or "",
+            logs = [{"time": x.get("time") or "", "id": x.get("id") or "",
+                     "group": x.get("group") or "",
                      "ask": ask_view(x.get("ask")),
                      # member 可能还是 pid 前缀（旧记录/迁移前写的）：翻成显示名
                      "member": display_member(x.get("member") or ""),
@@ -740,6 +780,8 @@ class Handler(BaseHTTPRequestHandler):
                           for k, v in provs.items()],
             "logs": logs,
             "logs_total": total,
+            # 进行中请求：空列表（无进行中）时不参与 ETag 变化，空闲仍能 304
+            "live": live_view_rows(),
             "pins": pins_snapshot(),
             # 并发上限总表：成员行上标「2/3（自动）」，设置页列自学值
             "concur": concur_snapshot(),
@@ -1093,10 +1135,13 @@ class Handler(BaseHTTPRequestHandler):
                                 CONFIG.get("max_concurrency") or 64), None, {"retry_after": 1},
                              "transient")
         try:
+            # 接单就亮：拿到执行槽立刻登记一行进行中，finally 里随请求一起撤掉。
+            self.live_id = live_begin(bool(body.get("stream")))
             self.chat(body)
         except ClientGone:
             self.close_connection = True
         finally:
+            live_end(getattr(self, "live_id", None))
             SLOTS.release()
 
     def run_test(self):
@@ -1246,7 +1291,8 @@ class Handler(BaseHTTPRequestHandler):
         data = members.member_history(member, rows, page=page, size=size)
         out = []
         for x in data["rows"]:
-            out.append({"time": x.get("time") or "", "group": x.get("group") or "",
+            out.append({"time": x.get("time") or "", "id": x.get("id") or "",
+                        "group": x.get("group") or "",
                         "ask": ask_view(x.get("ask")),
                         "member": display_member(x.get("member") or ""),
                         "sess": x.get("sess") or "",
@@ -1261,9 +1307,13 @@ class Handler(BaseHTTPRequestHandler):
                         "attempts": [{"member": display_member(a.get("member") or ""),
                                       **{k: v for k, v in a.items() if k != "member"}}
                                      for a in (x.get("attempts") or [])]})
-        return self.send_json(200, {"ok": True, "member": display_member(member),
+        # 进行中行：当前成员正是这个成员的那些（按显示名对齐），弹窗里也实时跳
+        want = display_member(member)
+        live = [lr for lr in live_view_rows() if lr["member"] == want]
+        return self.send_json(200, {"ok": True, "member": want,
                                     "rows": out, "total": data["total"],
-                                    "page": data["page"], "size": data["size"]})
+                                    "page": data["page"], "size": data["size"],
+                                    "live": live})
 
     def session_history(self, sess, page="1", size="50"):
         """某个会话的完整历史：全局调用记录里 sess 相同的行，去重、倒序分页。
@@ -1286,7 +1336,8 @@ class Handler(BaseHTTPRequestHandler):
         page_rows = rows[start:start + size_n]
         out = []
         for x in page_rows:
-            out.append({"time": x.get("time") or "", "group": x.get("group") or "",
+            out.append({"time": x.get("time") or "", "id": x.get("id") or "",
+                        "group": x.get("group") or "",
                         "ask": ask_view(x.get("ask")),
                         "member": display_member(x.get("member") or ""),
                         "sess": x.get("sess") or "",
@@ -1301,9 +1352,12 @@ class Handler(BaseHTTPRequestHandler):
                         "attempts": [{"member": display_member(a.get("member") or ""),
                                       **{k: v for k, v in a.items() if k != "member"}}
                                      for a in (x.get("attempts") or [])]})
+        # 进行中行：同会话正在跑的（弹窗打开时也实时跳）
+        live = [lr for lr in live_view_rows() if (lr["sess"] or "") == sess]
         return self.send_json(200, {"ok": True, "sess": sess,
                                     "rows": out, "total": total,
-                                    "page": page_n, "size": size_n})
+                                    "page": page_n, "size": size_n,
+                                    "live": live})
 
     def timeout_suggest(self):
         """
@@ -1627,6 +1681,9 @@ class Handler(BaseHTTPRequestHandler):
         ask = first_ask(body)
         # 「这条属于哪个会话」：拿请求内容自算，不依赖任何中间代理的标签
         sess = sessions.session_id(body, self.headers)
+        # 进行中记录的展示字段：组/会话/提问/流式与否/回退明细引用（明细随回退实时长）
+        live_enrich(getattr(self, "live_id", None), group=group, sess=sess, stream=stream,
+                    ask=ask or "", attempts=self.attempts)
 
         fired = 0          # 这一轮真的打出去几次（决定要不要重来）
         timed_out = False
@@ -1700,6 +1757,8 @@ class Handler(BaseHTTPRequestHandler):
                 # 自己的名额还没还，现数会把它自己算成「有人陪着」。
                 inf0 = HEALTH.inflight_of(member)
                 self.last_member = member      # 失败时也要能告诉客户端"最后试的是谁"
+                # 进行中行：当前正在试哪个成员、这是第几个（回退换人实时反映在同一行）
+                live_member(getattr(self, "live_id", None), member, self.tries_member + 1)
                 # 抖动时先原地重试：这轮名额只占一次（tok 攥在手里），内部可以
                 # 连打这个成员好几次。次数 0 = 关掉，退回「一抖就换人」的老行为。
                 inline_total, inline_wait = inline_retry_policy(cfg)
@@ -1743,7 +1802,8 @@ class Handler(BaseHTTPRequestHandler):
                                 self.attempts.append({"member": member, "ok": False,
                                                       "kind": skind, "why": sreason,
                                                       "ms": int((time.time() - t0) * 1000)})
-                                remember({"time": time.strftime("%H:%M:%S"), "group": group,
+                                remember({"time": time.strftime("%H:%M:%S"), "id": getattr(self, "live_id", None),
+                                          "group": group,
                                           "member": member, "result": "截断",
                                           "ms": int((time.time() - t0) * 1000), "ask": ask, "sess": sess,
                                           "ok": False, "attempts": self.attempts})
@@ -1753,7 +1813,8 @@ class Handler(BaseHTTPRequestHandler):
                             self.attempts.append({"member": member, "ok": True,
                                                   "kind": "", "why": "",
                                                   "ms": int((time.time() - t0) * 1000)})
-                            row_ok = {"time": time.strftime("%H:%M:%S"), "group": group,
+                            row_ok = {"time": time.strftime("%H:%M:%S"), "id": getattr(self, "live_id", None),
+                                      "group": group,
                                       "member": member,
                                       "result": "成功（已裁剪重试）" if trimmed else "成功",
                                       "ms": int((time.time() - t0) * 1000), "ask": ask, "sess": sess,
@@ -1868,7 +1929,8 @@ class Handler(BaseHTTPRequestHandler):
                             # 换一个成员还有救。以前这里直接掐断整组，结果组里那个
                             # 128k 的模型永远轮不到。先记下，全组都不行再把它透出去。
                             last_request = (getattr(exc, "code", 400), reason)
-                            remember({"time": time.strftime("%H:%M:%S"), "group": group,
+                            remember({"time": time.strftime("%H:%M:%S"), "id": getattr(self, "live_id", None),
+                                      "group": group,
                                       "member": member, "result": "请求被拒",
                                       "ms": int((time.time() - t0) * 1000), "ask": ask, "sess": sess,
                                       "ok": False, "attempts": list(self.attempts)})
@@ -1920,7 +1982,8 @@ class Handler(BaseHTTPRequestHandler):
         left = HEALTH.soonest(members)
         probing = HEALTH.busy(members)
         sat = HEALTH.saturated(members)
-        remember({"time": time.strftime("%H:%M:%S"), "group": group, "member": "",
+        remember({"time": time.strftime("%H:%M:%S"), "id": getattr(self, "live_id", None),
+                  "group": group, "member": "",
                   "result": ("没有可用成员" if no_hope else
                              "全部冷却" if left else
                              "恢复中" if probing else
@@ -2201,6 +2264,10 @@ class Handler(BaseHTTPRequestHandler):
         saw_content, think_buf, filled = False, [], False
         saw_tool = False         # 本轮出现过工具调用：工具调用也是「有输出」，不补正文
         auto_text, auto_think = [], []   # 自动测速：累计正文/思考原文（规范化前）
+        # 进行中行的实时 token：正文+思考原文先攒进缓冲，250ms 才解析一次刷进 LIVE，
+        # 热路径每帧只是字符串拼接，绝不每帧去抢 LIVE_LOCK
+        self._live_last = 0.0
+        self._live_chunk = ""            # 待刷的原文缓冲（节流到期一次性喂 live_text）
         auto_usage = 0                   # 上游若在流末发 usage，用它更准
         auto_use = {}                    # 流末那一帧的完整 usage（输入/输出/合计）
         saw_finish = False
@@ -2473,6 +2540,17 @@ class Handler(BaseHTTPRequestHandler):
                     th = thinking_text(delta)
                     if th:
                         auto_think.append(th)
+                    # 进行中 token：正文+思考原文都算（口径同 est_tokens），先攒进缓冲，
+                    # 到 250ms 才解析一次刷进 LIVE，热路径上每帧只是字符串拼接
+                    if pc and isinstance(pc, str):
+                        self._live_chunk += pc
+                    if th:
+                        self._live_chunk += th
+                    _now = time.time()
+                    if self._live_chunk and _now - self._live_last >= LIVE_SYNC_MS / 1000.0:
+                        live_text(getattr(self, "live_id", None), self._live_chunk)
+                        self._live_chunk = ""
+                        self._live_last = _now
                 fr_now = ((obj.get("choices") or [{}])[0] or {}).get("finish_reason")
                 if fr_now:
                     saw_finish = True
@@ -2638,6 +2716,8 @@ class Handler(BaseHTTPRequestHandler):
                                     or delta.get("reasoning_content")):
                     started = True
                     log("%s 开始出字，锁定" % member)
+                    # 进行中行：等待中 → 流式（首内容帧到达才能说它真在出字）
+                    live_phase(getattr(self, "live_id", None), "stream")
                     try:
                         self.send_response(200)
                         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -2799,6 +2879,10 @@ class Handler(BaseHTTPRequestHandler):
                     # 耗时钳到至少 1ms：取整成 0 的行会被 auto_stats 静默跳过丢样本
                     self.sample_speed(member, stoks,
                                       max(1, int((time.time() - t0) * 1000)), est)
+            # 流末把剩余未刷的原文一次性刷进进行中记录（与上面的 250ms 节流对齐）
+            if self._live_chunk:
+                live_text(getattr(self, "live_id", None), self._live_chunk)
+                self._live_chunk = ""
             return True, "", ""
         return False, "一帧内容都没出", "transient"
 
