@@ -19,6 +19,8 @@ __pycache__/
 .claude/
 .codebuddy/
 .workbuddy/
+.serena/
+.critic_tmp/
 
 # 临时文件
 *.tmp
