@@ -1175,12 +1175,31 @@ function mhistPager(pages, cur){
     '<button class="btn sm" data-act="mhist-page" data-page="'+(cur+1)+'"'+(cur>=pages?' disabled':'')+'>下一页</button>'+
     '<button class="btn sm" data-act="mhist-page" data-page="'+pages+'"'+(cur>=pages?' disabled':'')+'>最后一页</button>';
 }
+/* 弹层里真正吃纵向滚动的是 .db（.dialog.wide .db 限高 70vh 可滚），.tw 只负责横滚。
+   选择器用逗号分组：真实 DOM 里 .db 一定在，读它；没有 .db 时退回 .tw。 */
+function mhistScrollTopOf(m){
+  if(!m || !m.querySelector) return 0;
+  var t=m.querySelector(".db, .tw");
+  return t? (t.scrollTop||0) : 0;
+}
+/* 弹层的行只由这一个函数生成：重建弹层（renderMhist）与轮询只换数据（mhistRefresh）
+   共用它，保证两条路径画出来的行逐行一致，不会出现「刷新一次换一套行」。 */
+function mhistTbodyHtml(s){
+  return (s.rows||[]).map(function(x,ri){ return mhistRowHtml(x,ri,s.kind==="sess"); }).join("");
+}
+/* 弹层顶上「共 N 条 · M 条进行中」那段文字。带 <b> 是为了把进行中数染成琥珀色，
+   所以刷新时用 innerHTML 换这一段，改的是这一个小 span，不碰旁边每页条数的下拉。 */
+function mhistCountText(s, liveList){
+  var t="共 "+(s.total||0)+" 条";
+  if(liveList && liveList.length) t+=" · <b style=\"color:#b45309\">"+liveList.length+" 条进行中</b>";
+  return t;
+}
 function openMemberHistory(member){
   if(!member) return;
   // 传进来的是 pid 串：标题按显示名给人看，查询用 pid 串（后端按串精确匹配，
   // 显示名会认不出——历史落盘写的是显示名，但后端有翻译兜底，pid 稳）
   S.mhist={kind:"member", key:member, title:dispName(member), page:1, size:50, total:0, rows:[], open:{}};
-  renderMhist();
+  renderMhist(true);
   mhistFetch();
   Live.fetch();
 }
@@ -1189,7 +1208,7 @@ function openMemberHistory(member){
 function openSessionHistory(sess){
   if(!sess) return;
   S.mhist={kind:"sess", key:sess, page:1, size:50, total:0, rows:[], open:{}};
-  renderMhist();
+  renderMhist(true);
   mhistFetch();
   Live.fetch();
 }
@@ -1209,20 +1228,19 @@ function mhistBindClose(){
     document.addEventListener("keydown", window.mhistEsc);
   }
 }
-function renderMhist(){
+function renderMhist(resetScroll){
   var s=S.mhist; if(!s) return;
   var m=$("#mask");
   var pages=Math.max(1, Math.ceil(s.total/s.size));
   var isSess = s.kind==="sess";
-  var body;
   var liveList=Live.filterFor(isSess?"sess":"member", s.key);
+  var body;
   if(!s.rows.length && !liveList.length){
     body='<div class="dim" style="padding:26px 18px;text-align:center">'+
       (isSess?"这个会话还没有能翻到的记录":"这个模型还没有调用记录")+'</div>';
   }else{
     body='<div class="mhist-bar">'+
-      '<span class="dim2" style="font-size:12px">共 '+s.total+' 条'+
-        (liveList.length?' · <b style="color:#b45309">'+liveList.length+' 条进行中</b>':'')+'</span>'+
+      '<span class="dim2" id="mhist-cnt" style="font-size:12px">'+mhistCountText(s,liveList)+'</span>'+
       '<label class="dim2" style="font-size:12px">每页 '+
         '<select class="inp" data-mhistsize="1" style="width:70px;padding:2px 6px;font-size:12px">'+
           [20,50,100].map(function(n){ return '<option value="'+n+'"'+(s.size===n?" selected":"")+'>'+n+'</option>'; }).join("")+
@@ -1234,17 +1252,22 @@ function renderMhist(){
         '<th class="num tokio">输入</th><th class="num tokio">输出</th>'+
         '<th class="num tokio" title="这次输入里有多少 token 是从上游缓存读的（上游报的，不估算）">缓存</th>'+
         '<th class="num">合计</th></tr>'+
+      // 已完成的行单独占一个 tbody：上面 data-live="1" 那个是 Live.fill 装进行中行的，
+      // 两个必须分开，否则 Live.fill 每次重写都会把已完成行一起抹掉。
       '<tbody data-live="1" data-lvmode="'+(isSess?"sess":"member")+'" data-lvkey="'+esc(s.key)+'"></tbody>'+
-      s.rows.map(function(x,ri){ return mhistRowHtml(x,ri,isSess); }).join("")+
+      '<tbody data-mhrows="1">'+mhistTbodyHtml(s)+'</tbody>'+
       '</table></div>';
   }
+  // 重建前先把滚动位置抄下来，重建完写回去——不这么做，新节点 scrollTop 归零，
+  // 用户滚到下面刷新一下就被弹回顶部。
+  var top=mhistScrollTopOf(m);
   m.innerHTML=
     '<div class="dialog wide" role="dialog" aria-modal="true">'+
       '<div class="dh" id="mhist-ttl">'+esc(isSess?"#"+s.key:(s.title||s.key))+
         ' <span class="dim2" style="font-weight:400;font-size:12px">'+
         (isSess?"这个会话的全部请求":"的调用历史")+'</span></div>'+
       '<div class="db">'+body+'</div>'+
-      '<div class="mhist-foot">'+mhistPager(pages,s.page)+
+      '<div class="mhist-foot"><span id="mhist-pager">'+mhistPager(pages,s.page)+'</span>'+
         '<span style="flex:1"></span>'+
         '<button class="btn ghost" data-act="mhist-close">关闭</button></div>'+
     '</div>';
@@ -1255,8 +1278,30 @@ function renderMhist(){
   m.onclick=function(ev){
     if(ev.target===m && Date.now()-opened>250) closeMhist();
   };
+  var c=m.querySelector(".db, .tw");
+  if(c) c.scrollTop = resetScroll ? 0 : top;   // true=打开/翻页/换每页条数，归零；false=展开收起，留原位
+  // 记下这次的页数+页码：mhistRefresh 据此判断分页条要不要重画（页数没变就别动按钮）
+  s._pages=pages+"|"+s.page;
 }
-function mhistFetch(){
+/* 只换数据、不拆 DOM：轮询每来一条/跑完一条就走这条，弹层外壳、分页按钮、
+   每页条数的下拉一个都不动，所以不会闪白、也不会把滚动位置冲掉。 */
+function mhistRefresh(){
+  var s=S.mhist; if(!s) return;
+  var m=$("#mask");
+  var tb=m && m.querySelector && m.querySelector('[data-mhrows="1"]');
+  if(!tb){ renderMhist(false); return; }   // 外壳还没建好（比如还停在空状态）：退化成重建，不留空指针
+  var isSess = s.kind==="sess";
+  var liveList=Live.filterFor(isSess?"sess":"member", s.key);
+  tb.innerHTML=mhistTbodyHtml(s);
+  var cnt=m.querySelector("#mhist-cnt");
+  if(cnt) cnt.innerHTML=mhistCountText(s,liveList);
+  var pages=Math.max(1, Math.ceil(s.total/s.size)), sig=pages+"|"+s.page;
+  if(sig!==s._pages){                       // 页数/页码变了才重画，别让按钮停在过期状态
+    s._pages=sig;
+    var pg=m.querySelector("#mhist-pager"); if(pg) pg.innerHTML=mhistPager(pages,s.page);
+  }
+}
+function mhistFetch(resetScroll){
   var s=S.mhist; if(!s) return;
   var isSess = s.kind==="sess";
   var url = isSess
@@ -1266,7 +1311,9 @@ function mhistFetch(){
   return fetch(url,{cache:"no-store"}).then(function(r){ return r.json(); }).then(function(d){
     if(!d || !d.ok){ toast(bad,"bad"); return; }
     s.total=d.total||0; s.rows=d.rows||[]; s.page=d.page||1;
-    renderMhist();
+    // 数据回来默认只换行（轮询补完成态、完成一条补一次都走这儿，不拆外壳）；
+    // 翻页/换每页条数这类「内容整页换了」的，传 true 让滚动归零。
+    if(resetScroll) renderMhist(true); else mhistRefresh();
   }).catch(function(){ toast(bad,"bad"); });
 }
 /* ---------------- 每次请求的 token ----------------
@@ -1459,7 +1506,7 @@ var Live = {
   reconcile:function(){
     var busy=(typeof busyNow==="function")&&busyNow();
     if(S.tab==="chains" && !busy && typeof Zones!=="undefined") Zones.update("logcard");
-    if(S.mhist) renderMhist();
+    if(S.mhist) mhistRefresh();
     this.fill(); this.tick();
   },
   scopes:function(){
@@ -3326,7 +3373,7 @@ document.addEventListener("change", function(ev){
     var n2=parseInt(el.value,10);
     S.mhist.size=isNaN(n2)?50:n2;
     S.mhist.page=1;
-    mhistFetch();
+    mhistFetch(true);
     return;
   }
   if(el.tagName==="SELECT" && el.dataset.path!==undefined){
@@ -3422,7 +3469,7 @@ document.addEventListener("click", async function(ev){
   if(act==="mhist-page"){
     if(!S.mhist) return;
     S.mhist.page=parseInt(b.dataset.page,10)||1;
-    return mhistFetch();
+    return mhistFetch(true);
   }
   if(act==="mhist-open"){
     // 弹层里点行展开/收起内部明细：键用记录自己的时间+成员，翻页不漂
@@ -3432,7 +3479,7 @@ document.addEventListener("click", async function(ev){
     var k=mhistKey(rr);
     if(S.mhist.open && S.mhist.open[k]) delete S.mhist.open[k];
     else { if(!S.mhist.open) S.mhist.open={}; S.mhist.open[k]=1; }
-    return renderMhist();
+    return renderMhist(false);
   }
   if(act==="liveopen"){
     // 进行中的行点开看这一次内部过了哪些模型（换人明细）。键用这行自己的 id，
