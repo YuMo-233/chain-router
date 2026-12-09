@@ -1616,8 +1616,11 @@ class Handler(BaseHTTPRequestHandler):
         self._dsml_woke = False    # 同上：DSML 唤醒每请求最多一次
         self.last_tok = 0          # 本轮成功时上游报的输出 token 数（写进调用记录供自动测速）
         self.last_est = False      # 那个 token 数是上游给的还是我们自己估的
-        # 首字等待（秒）：真实请求里第一个字到达的时间，折算速度要用它。0 表示没记到
+        # 首字等待（秒）：真实请求里第一个「真正发给客户端」的字节到达的时间
+        # （思考会下发时思考也算），折算速度要用它。0 表示没记到
         self.last_ttft = 0.0
+        # 正文首字（秒）：诊断用。和 last_ttft 不同就说明是思考先到、思考会下发
+        self.last_ttft_c = 0.0
         # 上游这次响应报的完整用量（输入/输出/合计）。老版本只留了输出 token，
         # 输入那一半白扔了——「最近调用」要算一次请求贵不贵，缺了输入根本算不清
         self.last_usage = {}
@@ -1850,6 +1853,10 @@ class Handler(BaseHTTPRequestHandler):
                             # 首字等待（ms）：折算速度要它。没记到（比如非流式）就不写
                             if getattr(self, "last_ttft", 0):
                                 row_ok["ttft"] = int(self.last_ttft * 1000)
+                            # 正文首字（ms）：诊断用。读数不对时一眼分清是「思考没流」
+                            # 还是「上游真在排大队」。没记到（非流式）就不写
+                            if getattr(self, "last_ttft_c", 0):
+                                row_ok["ttft_c"] = int(self.last_ttft_c * 1000)
                             # 这次请求的用量：输入 / 输出 / 合计。上游没报就一个字段都不写
                             # （页面显示「—」），绝不拿估算的数冒充上游报的数
                             row_ok.update(getattr(self, "last_usage", None) or {})
@@ -2107,15 +2114,17 @@ class Handler(BaseHTTPRequestHandler):
         return self.fail(502, "组 %s 里所有模型都失败了" % group, tried, None, last_kind or "other")
 
     # ---- 非流式 ----
-    def sample_speed(self, member, tok, ms, est, ttft=0.0):
+    def sample_speed(self, member, tok, ms, est, ttft=0.0, ttft_c=0.0):
         """真实请求跑完一轮：把这轮的 token 数/耗时/首字等待记在 Handler 上，写调用
         记录时一起落盘。自动测速的读数就是从这里算的（speed.auto_stats 读 LOG），
         不再单独维护一份滑窗——两份数据迟早早晚会对不上。
+        ttft = 第一个真正发给客户端的字节（秒），ttft_c = 正文首字（秒，诊断用）。
         采样失败绝不能影响正常请求，所以整个包裹在 try 里。"""
         try:
             self.last_tok = int(tok or 0)
             self.last_est = bool(est)
             self.last_ttft = float(ttft or 0.0)
+            self.last_ttft_c = float(ttft_c or 0.0)
         except Exception:
             pass
 
@@ -2911,10 +2920,14 @@ class Handler(BaseHTTPRequestHandler):
                     est = True
                 if stoks > 0:
                     # 耗时钳到至少 1ms：取整成 0 的行会被 auto_stats 静默跳过丢样本
-                    # 首字等待：正常用第一段正文的时间；整轮只有思考（没正文）时用思考的
+                    # 首字等待取「第一个真正发给客户端的字节」：思考会下发时思考
+                    # 先到就算它，不把整段思考时间全算成等待（口径见
+                    # speed.first_visible_ttft）。正文首字另记一份 ttft_c 供诊断
                     self.sample_speed(member, stoks,
                                       max(1, int((time.time() - t0) * 1000)), est,
-                                      ttft=(ttft_content or ttft_think))
+                                      ttft=first_visible_ttft(ttft_content, ttft_think,
+                                                                thinking_forwardable()),
+                                      ttft_c=ttft_content)
             # 流末把剩余未刷的原文一次性刷进进行中记录（与上面的 250ms 节流对齐）
             if self._live_chunk:
                 live_text(getattr(self, "live_id", None), self._live_chunk)

@@ -72,8 +72,9 @@ fold_tps = 200 / (ttft/1000 + 200 / gen_tps)     # 等首字 + 吐 200 token 的
   的分布仍然合理。
 - `AUTO_MIN_TOK` 从 1000 降到 32：门槛降下来样本多几十倍，且新口径下短请求不再虚高，
   32 个 token 的轮次也能给出同一把尺子的读数。
-- 首字时间必须真的测到。流式路径记第一段**正文**到达的时间（整轮没有正文时用第一段
-  思考内容的时间），成功行落 `ttft` 字段；非流式请求没有可靠的「首字」概念，保持 0。
+- 首字时间必须真的测到。流式路径记**第一个真正发给客户端的字节**的时间，成功行落
+  `ttft` 字段；非流式请求没有可靠的「首字」概念，保持 0。具体怎么取见下面
+  「首字口径修正」。
 - 老 `speed.json` 没有 `raw_tps`：`load_speed` 用存着的 `(tok, ms, ttft)` 现场折算一次，
   原 `tps` 挪进 `raw_tps`。这个换算是确定的、可重复执行的，不是猜；之后再次读写不会
   重复折算。
@@ -82,7 +83,42 @@ fold_tps = 200 / (ttft/1000 + 200 / gen_tps)     # 等首字 + 吐 200 token 的
 - 运行日志里进行中请求的实时速度（`Live.calc`）仍是「已吐 token ÷ 已等时间」的进度
   指示，不参与成员之间的比较，也不改成折算口径——请求还没结束，没有整轮耗时可用。
 
-相关：决策发生在 2026-12-10。实现见 `router/speed.py`（`FOLD_TOK` / `fold_tps` /
-`auto_stats` / `load_speed` / `probe_once`）、`router/server.py`（流式首字时间、
-成功行 `ttft`、`sample_speed`）、`router/page.py`（成员行单格显示、悬停折算说明）；
-测试见 `tests/测试_折算速度.py`、`tests/测试_测速徽标.js`、`tests/测试_测速坏数据.py`。
+相关：决策发生在 2026-12-10，首字口径修正在同日的实测之后。实现见 `router/speed.py`
+（`FOLD_TOK` / `fold_tps` / `first_visible_ttft` / `auto_stats` / `load_speed` /
+`probe_once`）、`router/server.py`（流式首字时间、成功行 `ttft` / `ttft_c`、
+`sample_speed`）、`router/page.py`（成员行单格显示、悬停折算说明）；测试见
+`tests/测试_折算速度.py`、`tests/测试_首字口径.py`、`tests/测试_测速徽标.js`、
+`tests/测试_测速坏数据.py`。
+
+## 首字口径修正
+
+上轮口径落地后，成员行上的自动读数全塌到 6.6~16 tok/s，原来能拉开 3~6 倍的差距没了
+（用户原话：「怎么感觉这个测数把所有人都测的很臭鱼烂虾啊，差距不明显了」）。根因是
+**首字量错了**：流式路径取的是**第一段正文**到达的时间，而推理模型先流式吐思考、后吐
+正文。`config.json` 里 `drop_thinking = False`、`router/thinking.py:119`
+`thinking_forwardable()` 返回 True —— 思考是**会推给客户端**的，用户第 1 秒就看到字了，
+把整段思考时间记成首字等待，等于给每个推理模型凭空加 10~50 秒等待。
+
+拿真实 `runtime/calls.jsonl`（55 条带 `ttft` 的成功轮）验算，症结一眼可见：
+
+| 成员 | n | avgtok | avgms | 修正前 avgttft | 修正前折算 |
+|---|---|---|---|---|---|
+| ofm/loomy/deepseek-v4.1-flash-1017 | 12 | 1013 | 45566 | 26796 | 6.6 |
+| 🐮七牛云/qiniu/conatus-free | 12 | 678 | 16637 | 10402 | 16.3 |
+| 🐮牛来 小号/qiniu/conatus-free | 12 | 326 | 16727 | 12290 | 13.3 |
+| 🟨麦块云-付费/deepseek-v4.1-flash-1017 | 12 | 978 | 8109 | 3116 | 48.3 |
+
+`fold = 200/(ttft/1000 + 200/gen)` 里 ttft 一项吃掉 20~30 秒，`gen`（出字速度，52~400
+tok/s）再差 8 倍都被这一项抹平 —— 这就是「差距不明显」的机制。
+
+**修正**：首字 = 第一个**真正发给客户端**的字节。判据抽成纯函数
+`speed.first_visible_ttft(ttft_content, ttft_think, forward_thinking)`：思考要下发
+（`thinking_forwardable()` 为真，含反向合并把思考包进正文）时，正文首字与思考首字
+**谁先到算谁**；思考不下发时用户看不到它，**只认正文**；两段都没量到返回 0（非流式
+同口径）。流式路径用它算 `ttft`，并**同时**把正文首字另存 `ttft_c`（`last_ttft_c` /
+调用记录 `ttft_c` 字段）——下次读数不对时一眼分清是「思考没流」还是「上游真在排
+大队」，不用再靠推断。手动测速 `probe_once` 改用同一个函数，两条链口径一致。
+
+**不动的东西**：`FOLD_TOK = 200`、`AUTO_MIN_TOK = 32`、`auto_stats` 的「先平均再折算」
+聚合、`load_speed` 对老条目的现场换算、页面上轮的东西，一律照旧。这次只修「首字量
+错了」这一件事。

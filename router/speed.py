@@ -21,7 +21,7 @@ from .state import *
 from .core import *
 # 测速要按思考/正文分开统计「谁快谁慢」，拆分口径必须和出口一致，
 # 所以直接用 thinking 模块的那份实现，不在这里重写一遍。
-from .thinking import thinking_text
+from .thinking import thinking_text, thinking_forwardable
 from . import members        # 近期没攒够样本时回落到成员快照
 
 # ------------------------------------------------------------ 测速
@@ -65,6 +65,35 @@ def fold_tps(tok, ms, ttft_ms=0):
     if not math.isfinite(fold):
         return None
     return round(fold, 1)
+
+
+def first_visible_ttft(ttft_content, ttft_think, forward_thinking):
+    """首字等待＝「第一个真正发给客户端的字节」过了多久（秒，float；没量到 0.0）。
+
+    取整段正文的时间是错的：推理模型先流式吐思考、后吐正文，思考会下发时
+    客户端第 1 秒就见到字了，把整段思考时间记成首字等待，等于给每个推理模型
+    凭空加十几秒等待，折算速度里这一项会把出字速度的差距全抹平（实测成员间
+    3~6 倍差距塌到 1.2 倍）。所以：
+
+    - 思考要下发（drop_thinking=False，含反向合并把思考包进 content）时：
+      正文首字与思考首字谁先到算谁；
+    - 思考不下发时用户压根看不到它：只认正文首字。
+    - 两段都没记到（比如非流式）返回 0.0，和 ttft 缺失的老行一个口径。
+
+    自动测速（probe_once）与真实请求（server 流式路径）共用这份判定，
+    两条链口径才不会各说各话。"""
+    try:
+        c = float(ttft_content or 0.0)
+        t = float(ttft_think or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    # 思考要下发时谁先到算谁；不下发时只认正文（用户根本看不到思考）
+    first = c
+    if forward_thinking and t and (not first or t < first):
+        first = t
+    if not math.isfinite(first) or first < 0:
+        return 0.0
+    return first
 
 
 def speed_max_tokens(cfg):
@@ -424,6 +453,8 @@ def probe_once(member, cfg, stream):
     tok = 0
     rtok = 0            # usage 里明确报的思考 token 数（o 系列有，别的家不一定）
     ttft = 0.0
+    ttft_c = 0.0        # 正文首字（诊断用，与 ttft 分开记）
+    ttft_th = 0.0       # 思考首字
     text = []
     think = []          # 流里收到的思考文本（没 usage 时靠它估算）
     resp = upstream(member, body, stream, cfg=cfg)
@@ -482,11 +513,13 @@ def probe_once(member, cfg, stream):
                 d = ((obj.get("choices") or [{}])[0] or {}).get("delta") or {}
                 piece = d.get("content")
                 if isinstance(piece, str) and piece:
-                    if not ttft:
-                        ttft = time.time() - t0
+                    if not ttft_c:
+                        ttft_c = time.time() - t0
                     text.append(piece)
                 th = thinking_text(d)
                 if th:
+                    if not ttft_th:
+                        ttft_th = time.time() - t0
                     think.append(th)
         else:
             # 非流式之前完全没管总时限：思考型模型可以从 90 秒一路想到天荒地老。
@@ -520,6 +553,9 @@ def probe_once(member, cfg, stream):
         except Exception:
             pass
 
+    # 首字等待＝第一个真正发给客户端的字节（思考会下发时思考也算），
+    # 与 server 流式路径共用同一份判定，两条链口径一致
+    ttft = first_visible_ttft(ttft_c, ttft_th, thinking_forwardable())
     elapsed = max(0.001, time.time() - t0)
     est = False
     rtok_est = 0
