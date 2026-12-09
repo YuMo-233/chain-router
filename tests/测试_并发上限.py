@@ -184,5 +184,31 @@ S.CONCUR["fake/m2"] = {"cap": 1, "at": 0, "ok": 0, "why": ""}
 h.acquire("fake/m2")       # m2 也占满
 check("两个都满：全组饱和", h.saturated(["fake/m1", "fake/m2"]))
 
+# ---------------------------------------------------------------- 9 组并发汇总（只显示）
+# 纯函数：拿 state_json 已经算好的成员行做加法，不碰请求循环、不做组级限流
+import router.server as srv                                    # noqa: E402
+
+gc = srv.group_concur
+rows = [
+    {"id": "p/a", "concur": {"cap": 8, "inflight": 1}},
+    {"id": "p/b", "concur": {"cap": 8, "inflight": 2}},
+    {"id": "p/c", "concur": {"cap": 0, "inflight": 3}},      # cap=0：不限
+]
+check("三个成员 8/8/不限 → cap=16、unlimited、inflight=6",
+      gc(rows) == {"cap": 16, "unlimited": True, "inflight": 6}, gc(rows))
+rows2 = [dict(r) for r in rows]
+rows2[1]["disabled"] = True                                   # 停用的不算
+check("停用成员不计入（cap 只剩 8，inflight 1+3）",
+      gc(rows2) == {"cap": 8, "unlimited": True, "inflight": 4}, gc(rows2))
+check("空组 → 0/False/0", gc([]) == {"cap": 0, "unlimited": False, "inflight": 0}, gc([]))
+check("行里没有 concur 按不限算（cap=0 即不限），不炸",
+      gc([{}, {"concur": {"cap": 3, "inflight": 1}}])
+      == {"cap": 3, "unlimited": True, "inflight": 1},
+      gc([{}, {"concur": {"cap": 3, "inflight": 1}}]))
+check("全部停用 → 0/False/0",
+      gc([{"disabled": True, "concur": {"cap": 8, "inflight": 8}}])
+      == {"cap": 0, "unlimited": False, "inflight": 0},
+      gc([{"disabled": True, "concur": {"cap": 8, "inflight": 8}}]))
+
 print("\n失败 %d 项" % len(fails))
 sys.exit(1 if fails else 0)

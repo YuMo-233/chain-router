@@ -60,7 +60,12 @@ with open(os.path.join(tmp, "speed.json"), "w", encoding="utf-8") as f:
 print("---- 读盘校验：坏一条丢一条，别拖垮整张表 ----")
 speed.load_speed()
 kept = dict(speed.SPEED)
-check("好记录留下", "fake/good" in kept and kept["fake/good"]["tps"] == 40.9)
+# 老文件没有 raw_tps：load_speed 会按 (tok, ms, ttft) 折算一次，原 tps 挪进 raw_tps。
+# GOOD 没存 ttft，按 0 算：2000/(0+200/((59-1)/1.442)) ≈ 40.2
+good = kept.get("fake/good") or {}
+check("好记录留下", "fake/good" in kept, sorted(kept))
+check("老条目 tps 已折算", good.get("tps") == speed.fold_tps(59, 1442, 0), good.get("tps"))
+check("老条目原值留在 raw_tps", good.get("raw_tps") == 40.9, good.get("raw_tps"))
 check("缺耗时的丢了", "fake/no_ms" not in kept)
 check("缺 token 的丢了", "fake/no_tok" not in kept)
 check("tps 写成字符串的丢了", "fake/tps_str" not in kept)
@@ -81,7 +86,7 @@ print("---- 快照：只有自动读数的成员会拿到「空壳」，页面�
 state.CONFIG.clear()
 state.CONFIG.update({"chains": {"g": ["fake/auto"]}, "providers": {}})
 # 三次真实请求的成功行 → 够样本，出自动读数
-# tok 要过 speed.AUTO_MIN_TOK(1000)：极短输出被当"量的是开销不是速度"滤掉
+# tok 要过 speed.AUTO_MIN_TOK(32)：极短输出被当"量的是开销不是速度"滤掉
 rows = [{"member": "fake/auto", "result": "成功", "tok": 1200, "ms": 1000, "ts": 100 + i}
         for i in range(3)]
 with speed.LOG_LOCK:
@@ -89,7 +94,8 @@ with speed.LOG_LOCK:
     speed.LOG.extend(rows)
 snap = speed.speed_snapshot(state.CONFIG)
 row = snap.get("fake/auto") or {}
-check("自动读数算出来了", (row.get("auto") or {}).get("tps") == 1200.0, row.get("auto"))
+# 新折算口径：1200 tok / 1s、无首字时间 → (1199)/1 ≈ 1199 tok/s
+check("自动读数算出来了", (row.get("auto") or {}).get("tps") == 1199.0, row.get("auto"))
 check("空壳里没有 tps（页面据此不画手动徽标）", "tps" not in row, sorted(row.keys()))
 check("空壳里没有 ms/tok（标题不会算出 NaN）",
       "ms" not in row and "tok" not in row, sorted(row.keys()))

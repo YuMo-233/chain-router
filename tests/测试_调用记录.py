@@ -65,7 +65,8 @@ core.remember({"time":"t","group":"g","member":"prov/a","result":"成功","ms":1
 check("两次样本不出读数", speed.auto_stats("prov/a") is None)
 core.remember({"time":"t","group":"g","member":"prov/a","result":"成功","ms":10000,"ask":"a","tok":1000})
 a = speed.auto_stats("prov/a")
-check("三次样本出读数 100 tok/s (得到 %s)" % (a and a["tps"]), a and a["tps"] == 100.0)
+check("三次样本出折算读数 99.9 tok/s (得到 %s)" % (a and a["tps"]), a and a["tps"] == 99.9)
+check("老口径原值留着 (raw_tps=%s)" % (a and a["raw_tps"]), a and a["raw_tps"] == 100.0)
 check("n=3", a and a["n"] == 3)
 # 失败/没 tok 的不算
 core.remember({"time":"t","group":"g","member":"prov/a","result":"截断","ms":9999,"ask":"a","tok":9999})
@@ -87,7 +88,7 @@ for _ in range(speed.AUTO_WINDOW):
 a = speed.auto_stats("prov/w")
 check("窗口只取最近 %d 次 (n=%s)" % (speed.AUTO_WINDOW, a and a["n"]),
       a and a["n"] == speed.AUTO_WINDOW)
-check("更早的慢样本没算进平均 (tps=%s)" % (a and a["tps"]), a and a["tps"] == 1200.0)
+check("更早的慢样本没算进平均 (tps=%s)" % (a and a["tps"]), a and a["tps"] == 1199.0)
 
 # 极短输出（< AUTO_MIN_TOK）不参与：那量的是网络开销，不是生成速度
 reset()

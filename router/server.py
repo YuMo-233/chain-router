@@ -157,6 +157,27 @@ def migrate_member_keys(old_cfg, new_cfg):
         log("成员改名 %s → %s，测速/健康/并发记录已跟着搬" % (om, nm))
 
 
+def group_concur(rows):
+    """组的并发汇总（只给页面显示，不改请求循环、不做组级限流）。
+
+    rows 是 state_json 已经算好的成员行，里面的 concur 直接拿来用，不重算一遍。
+    停用的成员不算；一个未停用成员都没有时就是空的 0/False/0。
+    """
+    cap = 0
+    unlimited = False
+    inflight = 0
+    for r in rows or []:
+        if r.get("disabled"):
+            continue
+        cc = r.get("concur") or {}
+        inflight += int(cc.get("inflight") or 0)
+        c = int(cc.get("cap") or 0)
+        if c <= 0:
+            unlimited = True      # 有不限成员，组的"上限"这个概念就不成立了
+        else:
+            cap += c
+    return {"cap": cap, "unlimited": unlimited, "inflight": inflight}
+
 
 # 写响应时代表「客户端已经走了」的一组异常。除了明显的 BrokenPipe/Reset，
 # 还必须包含 socket.timeout：慢消费者把发送缓冲写满时，到点抛的是 socket.timeout，
@@ -725,7 +746,8 @@ class Handler(BaseHTTPRequestHandler):
                                         "src": cc.get("src") or "none",
                                         "inflight": int(cc.get("inflight") or 0),
                                         "why": cc.get("why") or ""}})
-            groups.append({"name": name, "members": rows})
+            groups.append({"name": name, "members": rows,
+                           "concur": group_concur(rows)})
         with LOG_LOCK:
             total = len(LOG)
             logs = [{"time": x.get("time") or "", "id": x.get("id") or "",
@@ -1594,6 +1616,8 @@ class Handler(BaseHTTPRequestHandler):
         self._dsml_woke = False    # 同上：DSML 唤醒每请求最多一次
         self.last_tok = 0          # 本轮成功时上游报的输出 token 数（写进调用记录供自动测速）
         self.last_est = False      # 那个 token 数是上游给的还是我们自己估的
+        # 首字等待（秒）：真实请求里第一个字到达的时间，折算速度要用它。0 表示没记到
+        self.last_ttft = 0.0
         # 上游这次响应报的完整用量（输入/输出/合计）。老版本只留了输出 token，
         # 输入那一半白扔了——「最近调用」要算一次请求贵不贵，缺了输入根本算不清
         self.last_usage = {}
@@ -1823,6 +1847,9 @@ class Handler(BaseHTTPRequestHandler):
                             if getattr(self, "last_tok", 0):
                                 row_ok["tok"] = int(self.last_tok)
                                 row_ok["est"] = bool(getattr(self, "last_est", False))
+                            # 首字等待（ms）：折算速度要它。没记到（比如非流式）就不写
+                            if getattr(self, "last_ttft", 0):
+                                row_ok["ttft"] = int(self.last_ttft * 1000)
                             # 这次请求的用量：输入 / 输出 / 合计。上游没报就一个字段都不写
                             # （页面显示「—」），绝不拿估算的数冒充上游报的数
                             row_ok.update(getattr(self, "last_usage", None) or {})
@@ -2080,14 +2107,15 @@ class Handler(BaseHTTPRequestHandler):
         return self.fail(502, "组 %s 里所有模型都失败了" % group, tried, None, last_kind or "other")
 
     # ---- 非流式 ----
-    def sample_speed(self, member, tok, ms, est):
-        """真实请求跑完一轮：把这轮的 token 数/耗时记在 Handler 上，写调用记录时
-        一起落盘。自动测速的读数就是从这里算的（speed.auto_stats 读 LOG），
+    def sample_speed(self, member, tok, ms, est, ttft=0.0):
+        """真实请求跑完一轮：把这轮的 token 数/耗时/首字等待记在 Handler 上，写调用
+        记录时一起落盘。自动测速的读数就是从这里算的（speed.auto_stats 读 LOG），
         不再单独维护一份滑窗——两份数据迟早早晚会对不上。
         采样失败绝不能影响正常请求，所以整个包裹在 try 里。"""
         try:
             self.last_tok = int(tok or 0)
             self.last_est = bool(est)
+            self.last_ttft = float(ttft or 0.0)
         except Exception:
             pass
 
@@ -2264,6 +2292,8 @@ class Handler(BaseHTTPRequestHandler):
         saw_content, think_buf, filled = False, [], False
         saw_tool = False         # 本轮出现过工具调用：工具调用也是「有输出」，不补正文
         auto_text, auto_think = [], []   # 自动测速：累计正文/思考原文（规范化前）
+        # 首字等待：第一段正文到达的时间；整轮只有思考时退回第一段思考的时间
+        ttft_content, ttft_think = 0.0, 0.0
         # 进行中行的实时 token：正文+思考原文先攒进缓冲，250ms 才解析一次刷进 LIVE，
         # 热路径每帧只是字符串拼接，绝不每帧去抢 LIVE_LOCK
         self._live_last = 0.0
@@ -2537,9 +2567,13 @@ class Handler(BaseHTTPRequestHandler):
                     pc = delta.get("content")
                     if isinstance(pc, str) and pc:
                         auto_text.append(pc)
+                        if not ttft_content:
+                            ttft_content = time.time() - t0
                     th = thinking_text(delta)
                     if th:
                         auto_think.append(th)
+                        if not ttft_think:
+                            ttft_think = time.time() - t0
                     # 进行中 token：正文+思考原文都算（口径同 est_tokens），先攒进缓冲，
                     # 到 250ms 才解析一次刷进 LIVE，热路径上每帧只是字符串拼接
                     if pc and isinstance(pc, str):
@@ -2877,8 +2911,10 @@ class Handler(BaseHTTPRequestHandler):
                     est = True
                 if stoks > 0:
                     # 耗时钳到至少 1ms：取整成 0 的行会被 auto_stats 静默跳过丢样本
+                    # 首字等待：正常用第一段正文的时间；整轮只有思考（没正文）时用思考的
                     self.sample_speed(member, stoks,
-                                      max(1, int((time.time() - t0) * 1000)), est)
+                                      max(1, int((time.time() - t0) * 1000)), est,
+                                      ttft=(ttft_content or ttft_think))
             # 流末把剩余未刷的原文一次性刷进进行中记录（与上面的 250ms 节流对齐）
             if self._live_chunk:
                 live_text(getattr(self, "live_id", None), self._live_chunk)
@@ -3053,7 +3089,7 @@ def main():
     members.load_members()   # 各成员的成功快照：长期不用的成员靠它留住速度记忆
     if _mapping:
         members.migrate_member_snap_keys({}, CONFIG, _mapping)  # 快照旧键搬到 pid 新键
-    members.backfill_from_calls(LOG)   # 升级首次启动：从现有记录给每个成员补 12 条
+    members.backfill_from_calls(LOG)   # 升级首次启动：从现有记录给每个成员补 50 条
     sessions.load_sessions()   # 会话登记表：重启后老会话还能认出同一个短号
     load_concur(_mapping)         # 自己学到的并发上限也读回来：重启不该忘掉撞过的车
 

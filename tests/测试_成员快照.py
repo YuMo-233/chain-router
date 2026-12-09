@@ -1,4 +1,4 @@
-"""成员快照的冒烟测试：每个成员单独留最近 12 条成功记录、带失败明细、
+"""成员快照的冒烟测试：每个成员单独留最近 50 条成功记录、带失败明细、
 完整历史去重分页、自动测速回落+标旧、改名迁移。
 
 跑法：python -I tests/测试_成员快照.py
@@ -49,14 +49,23 @@ ids = [r.get("id") for r in core.LOG]
 check("remember 自动补 id", ids and ids[0], ids[:1])
 
 # ---------------------------------------------------------------- 2. 快照滚动
-print("---- 快照只留最近 12 条 ----")
+print("---- 快照只留最近 50 条 ----")
 reset()
-for i in range(20):
+for i in range(60):
     core.remember(row("p/m1", tok=100 + i, ms=1000, ts=1000 + i))
 snap = members.snapshot_rows("p/m1")
-check("快照最多 12 条", len(snap) == 12, len(snap))
-check("快照新的在前（最后一条 tok 最大）", snap[0]["tok"] == 119, snap[0]["tok"])
-check("最老的被挤出（19 最大，0..19 取最后 12 = 8..19）", snap[-1]["tok"] == 108, snap[-1]["tok"])
+check("快照最多 50 条", len(snap) == 50, len(snap))
+check("快照新的在前（最后一条 tok 最大）", snap[0]["tok"] == 159, snap[0]["tok"])
+check("最老的被挤出（0..59 取最后 50 = 10..59）", snap[-1]["tok"] == 110, snap[-1]["tok"])
+# 落盘再读回来：留下的仍是最新的 50 条，顺序不能反
+members._save_members()
+with state.MEMBER_SNAP_LOCK:
+    state.MEMBER_SNAP.clear()
+members.load_members()
+re = members.snapshot_rows("p/m1")
+check("落盘读回仍是 50 条", len(re) == 50, len(re))
+check("落盘读回顺序不反（最新仍在最前）",
+      re[0]["tok"] == 159 and re[-1]["tok"] == 110, (re[0]["tok"], re[-1]["tok"]))
 
 # ---------------------------------------------------------------- 3. 非合格不进快照
 print("---- 测试行 / 截断 / 失败 不进快照 ----")
@@ -108,7 +117,8 @@ print("---- 自动测速：近期没样本时回落到快照并标旧 ----")
 reset()
 import router.speed as sp
 # 让近期全局记录为空，但给成员塞 3 条快照旧账
-# tok 要过 speed.AUTO_MIN_TOK(1000) 才参与自动测速：用 2000 tok / 10s 保持 tps=200
+# tok 要过 speed.AUTO_MIN_TOK(32) 才参与自动测速：用 2000 tok / 10s，
+# 新折算口径下（首字时间缺失按 0）tps ≈ 199.9
 osnap = [row("p/m2", tok=2000, ms=10000, ts=2000 + i) for i in range(3)]
 with state.MEMBER_SNAP_LOCK:
     state.MEMBER_SNAP["p/m2"] = [dict(r) for r in reversed(osnap)]
@@ -116,12 +126,21 @@ a = sp.auto_stats("p/m2", [])
 check("回落出了读数", a is not None)
 check("回落读数带 stale", bool(a and a.get("stale")))
 check("回落读数时间取快照最新那条 ts", a and a["at"] == 2002, a and a.get("at"))
-check("回落 tps 正确（3 条 × 200 tok / 3.0s = 200）", a and a["tps"] == 200.0, a and a.get("tps"))
+check("回落 tps 正确（2000 tok / 10s 按 200 token 折算 ≈ 199.9）",
+      a and abs(a["tps"] - 199.9) < 0.2, a and a.get("tps"))
 
 # 近期样本够了：用近期的，不带 stale
 fresh = [row("p/m2", tok=2000, ms=1000, ts=3000 + i) for i in range(3)]
 a2 = sp.auto_stats("p/m2", list(reversed(fresh)))
 check("近期够 3 条：不回落", a2 is not None and not a2.get("stale"), a2)
+
+# 回落窗口是 AUTO_WINDOW(12)：快照存 50 条，但也只取最近 12 条（不再只取 3 条）
+reset()
+many = [row("p/m3", tok=1000, ms=1000, ts=5000 + i) for i in range(30)]
+with state.MEMBER_SNAP_LOCK:
+    state.MEMBER_SNAP["p/m3"] = [dict(r) for r in reversed(many)]
+a3 = sp.auto_stats("p/m3", [])
+check("快照回落最多 12 条", a3 is not None and a3["n"] == 12, a3)
 
 # ---------------------------------------------------------------- 7. 改名迁移
 print("---- 供应商改名：快照键跟着搬 ----")
@@ -143,10 +162,10 @@ check("对不上的一对多/找不到就丢", gone_m2)
 # ---------------------------------------------------------------- 8. 回填
 print("---- 首次启动从 calls.jsonl 回填 ----")
 reset()
-rows = [row("p/m3", tok=10, ms=100, ts=100 + i) for i in range(15)]  # 新的在前
+rows = [row("p/m3", tok=10, ms=100, ts=100 + i) for i in range(60)]  # 新的在前
 members.backfill_from_calls(list(reversed(rows)))     # LOG 新的在前
 bf = members.snapshot_rows("p/m3")
-check("回填最多 12 条", len(bf) == 12, len(bf))
+check("回填最多 50 条", len(bf) == 50, len(bf))
 
 # 已有快照的成员不被回填覆盖
 reset()

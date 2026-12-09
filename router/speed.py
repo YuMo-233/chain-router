@@ -1,4 +1,4 @@
-"""speed：测速（输出 token ÷ 整轮耗时，即 token/s）、speed.json 读写。"""
+"""speed：测速（按输出 200 token 折算的平均速度，即 token/s）、speed.json 读写。"""
 import hashlib
 import http.client
 import json
@@ -26,12 +26,45 @@ from . import members        # 近期没攒够样本时回落到成员快照
 
 # ------------------------------------------------------------ 测速
 
-# 「这个模型大概多快」＝ 输出 token 数 ÷ 整轮总耗时（token/s，越大越快）。
-# 总耗时从"请求发出去"算到"最后一个字到"，所以等首字的时间也算在里面——
-# 按用户的原话，这就是"这一轮的平均 token 速度"。
+# 「这个模型大概多快」＝ FOLD_TOK（200）个 token 折算出来的平均速度（token/s，越大越快）。
+# 口径：一轮真实对话按输出 200 token 算，首字等多久 + 之后按实测速度吐 200 字要多久，
+# 两个时间加起来再除 200。**首字等待算在里面，不扣掉**——按用户的原话，响应速度卡的
+# 那种模型，算出来的速度就该是慢的。实测出字速度（(tok-1) ÷ 首字之后的耗时）单独留一个
+# raw_tps，前端悬停里给看。
 # 测速的全局态（SPEED/SPEED_LOCK/SPEED_GATE/SPEED_BUSY 等）在 state.py：
 # speed.json 是测量值不是配置， Handler（run_speed）也要改 SPEED_BUSY，
 # 所以统一放全局态单点，speed.py 从那里 import。
+
+FOLD_TOK = 200      # 折算长度：按一轮输出 200 token 算平均速度
+
+
+def fold_tps(tok, ms, ttft_ms=0):
+    """把「先等首字、再按实测速度吐字」还原成一轮 FOLD_TOK 个 token 的平均速度。
+    首字等待算在里面。返回四舍五入到 0.1 的 float，数据不可用时返回 None。"""
+    try:
+        tok = float(tok)
+        ms = float(ms)
+    except (TypeError, ValueError):
+        return None
+    # NaN <= 0 恒为 False、inf 也照过，光看 <=0 挡不住；非有限数折算出来还是垃圾
+    if not math.isfinite(tok) or not math.isfinite(ms) or tok <= 0 or ms <= 0:
+        return None
+    if tok <= 1:
+        # 只吐得出一个字：分不出首字之后的出字速度，退回老口径（tok ÷ 整轮耗时）
+        return round(tok * 1000.0 / ms, 1)
+    try:
+        ttft = float(ttft_ms or 0)
+    except (TypeError, ValueError):
+        ttft = 0.0
+    if not math.isfinite(ttft) or ttft < 0:
+        ttft = 0.0
+    ttft = min(ttft, ms)          # 首字不可能晚于最后一个字
+    gen_ms = max(1.0, ms - ttft)  # 上游一次性吐完（ttft≈ms）：按 1ms 算，别除零
+    gen = (tok - 1) / (gen_ms / 1000.0)          # 首字之后每秒出多少 token
+    fold = FOLD_TOK / (ttft / 1000.0 + FOLD_TOK / gen)
+    if not math.isfinite(fold):
+        return None
+    return round(fold, 1)
 
 
 def speed_max_tokens(cfg):
@@ -87,6 +120,15 @@ def load_speed():
                         or not math.isfinite(tok) or tok <= 0):
                     dropped += 1
                     continue
+                if "raw_tps" not in v:
+                    # 老文件：tps 还是「整轮 tok/ms」。按存着的 (tok, ms, ttft) 现场
+                    # 折算一次，原值挪进 raw_tps；这个换算是确定的、可重复执行的。
+                    ft = fold_tps(tok, ms, v.get("ttft"))
+                    if ft is None:
+                        dropped += 1
+                        continue
+                    v["raw_tps"] = tps
+                    v["tps"] = ft
                 SPEED[k] = v
         if dropped:
             # 只在真丢了东西时说一句：这是文件被手改坏/旧版本残留的信号，
@@ -191,24 +233,21 @@ def speed_snapshot(cfg=None):
 
 
 # 自动测速直接读调用记录：真实请求每次成功都会带 tok/ms 落一行
-AUTO_MIN_N = 3        # 少于这么多次不出读数：一两次短请求的 tps 虚高得离谱
+AUTO_MIN_N = 3        # 少于这么多次不出读数：一两次测量说明不了这个成员现在的快慢
 AUTO_WINDOW = 12      # 只取最近 12 次：上游速度和时段关系很大，攒 100 次等于
                       # 拿半天前的读数冒充现在，反应不出「刚才变快了/变卡了」
-# 单条样本的输出 token 下限（用户定的：1000）。理由：只有长篇回答/写代码这种
-# 「连续生成」才量得出真实生成速度——输出几十个 token 的短轮里，一次网络往返＋
-# 等首字（几百 ms）的固定开销摊不平，tps 会被系统性低估好几倍（实测：tok<32
-# 的轮合并 tps 9.8，tok≥256 的 66.8）；典型短轮如只调了一次工具的 agent 轮，
-# 量的是「开销」不是「生成速度」。代价是样本变稀：一成员近 12 条里凑不满 3 条
-# 长输出就不出读数，宁可没有，不给假的。
-AUTO_MIN_TOK = 1000
+# 单条样本的输出 token 下限（用户定的：32）。新公式把首字等待算进分母、再折算到
+# FOLD_TOK 个 token，短轮和长轮是同一个口径，短请求不再虚高，所以门槛可以从原来的
+# 1000 降到 32：样本多几十倍，读数也不用靠长输出去凑。
+AUTO_MIN_TOK = 32
 
 
 def auto_stats(member, rows=None):
-    """从调用记录里算这个成员的自动读数：「输出 token 总数 ÷ 总耗时」（token/s），
-    与手动测速同口径。
+    """从调用记录里算这个成员的自动读数：样本先取平均，再按 FOLD_TOK 个 token
+    折算成平均速度（token/s），与手动测速同口径。
 
     只认真正跑完整的成功轮（截断/失败不记 tok）。近期样本不够时回落到该成员的
-    快照（老的 12 条成功记录）——长期不用的成员靠它找回自己的速度记忆。回落出的
+    快照（老的 50 条成功记录）——长期不用的成员靠它找回自己的速度记忆。回落出的
     读数带 stale=true 和 at（测量时间），页面据此标「N 天前」，不许冒充"现在"。
     返回 None 表示样本（近期和快照都）不够，页面就不显示。
     """
@@ -232,12 +271,13 @@ def auto_stats(member, rows=None):
             continue
         if tok < AUTO_MIN_TOK:
             continue                        # 极短输出量的是网络开销，不是生成速度
-        picked.append((tok, ms, bool(x.get("est"))))
+        picked.append((tok, ms, bool(x.get("est")), x.get("ttft") or 0))
         if len(picked) >= AUTO_WINDOW:
             break
     stale = False
     if len(picked) < AUTO_MIN_N:
-        # 近期流量不足：翻这个成员的快照旧账，凑够 AUTO_MIN_N 才出读数
+        # 近期流量不足：翻这个成员的快照旧账，凑够 AUTO_MIN_N 才出读数。
+        # 回落窗口和近期一样取 AUTO_WINDOW 条（快照存 50 条，够翻）。
         picked = []
         for x in members.snapshot_rows(member):     # 新的在前
             if not members.snap_qualifies(x):
@@ -245,16 +285,19 @@ def auto_stats(member, rows=None):
             tok, ms = x.get("tok"), x.get("ms")
             if not isinstance(tok, (int, float)) or tok < AUTO_MIN_TOK:
                 continue                            # 与近期样本同口径
-            picked.append((tok, ms, bool(x.get("est"))))
-            if len(picked) >= AUTO_MIN_N:
+            picked.append((tok, ms, bool(x.get("est")), x.get("ttft") or 0))
+            if len(picked) >= AUTO_WINDOW:
                 break
         if len(picked) < AUTO_MIN_N:
             return None
         stale = True
-    total_tok = sum(p[0] for p in picked)
-    total_ms = sum(p[1] for p in picked)
-    if total_ms <= 0:
-        return None
+    n = len(picked)
+    # 先取平均再折算：平均 tok/ms/ttft 套同一个 fold_tps，和「一轮典型请求」同口径。
+    # ttft 缺失（老行）按 0 计，不另造兜底分支。
+    avg_tok = sum(p[0] for p in picked) / float(n)
+    avg_ms = sum(p[1] for p in picked) / float(n)
+    avg_ttft = sum((p[3] if isinstance(p[3], (int, float)) else 0)
+                   for p in picked) / float(n)
     at = 0
     for x in rows:
         if x.get("member") == disp and x.get("ts"):
@@ -265,8 +308,15 @@ def auto_stats(member, rows=None):
         snap = members.snapshot_rows(member)
         if snap and snap[0].get("ts"):
             at = int(snap[0]["ts"])
-    out = {"tps": round(total_tok / (total_ms / 1000.0), 1),
-           "n": len(picked), "est": any(p[2] for p in picked), "at": at}
+    tps = fold_tps(avg_tok, avg_ms, avg_ttft)
+    if tps is None:
+        return None
+    total_tok = sum(p[0] for p in picked)
+    total_ms = sum(p[1] for p in picked)
+    out = {"tps": tps,
+           "raw_tps": round(total_tok / (total_ms / 1000.0), 1),
+           "n": n, "ttft": int(round(avg_ttft)),
+           "est": any(p[2] for p in picked), "at": at}
     if stale:
         out["stale"] = True
     return out
@@ -485,7 +535,11 @@ def probe_once(member, cfg, stream):
     # 样本太小（只回了三五个 token，或者 1ms 就结束）算出来的速度没有意义，
     # 标一下让页面别把它当成正经读数——宁可写"这个不准"，也别给个 2000 tok/s 骗人。
     weak = bool(tok < 8 or elapsed < 0.12)
-    out = {"tps": round(tok / elapsed, 1), "ms": int(elapsed * 1000), "tok": tok,
+    raw_tps = round(tok / elapsed, 1)      # 老口径（整轮 tok/ms），悬停里给看
+    tps = fold_tps(tok, elapsed * 1000, ttft * 1000)
+    if tps is None:
+        tps = raw_tps                      # 折算不出来（理论上到不了这）退回老口径
+    out = {"tps": tps, "raw_tps": raw_tps, "ms": int(elapsed * 1000), "tok": tok,
            "ttft": int(ttft * 1000), "est": est, "weak": weak}
     if not text and think:
         out["think_only"] = True      # 只吐了思考没吐正文：量的是思考速度，页面要说明

@@ -140,7 +140,6 @@ details[open]>summary.card-h>b::before{transform:rotate(90deg)}
 .spd.auto.fast{background:#e0e7ff;color:#3730a3}
 .spd.auto.slow{background:#fef3c7;color:#92400e}
 .spd.auto.est{border:1px dashed #a5b4fc}
-.spd.auto .autolbl{font-size:10px;opacity:.72;margin-right:3px}
 .chip{display:inline-block;margin:4px 6px 0 0;padding:3px 9px;border:1px solid var(--line);
   background:#fff;border-radius:6px;font-size:12px;color:#374151;cursor:pointer;max-width:100%;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:top}
@@ -1444,7 +1443,9 @@ var Live = {
   },
   serverNow:function(){ return Date.now()-this.skew; },
   // 耗时按服务器时钟走；tok 用「全程平均速度」在最近一次后端数上外推，
-  // 外推最多一个轮询周期（≤1s），免得离线久了把数字越吹越高
+  // 外推最多一个轮询周期（≤1s），免得离线久了把数字越吹越高。
+  // 注意：这个 speed 是进行中请求的进度指示（已吐的字 ÷ 已耗时），
+  // 和成员徽标的「按 200 token 折算」口径不同，不参与快慢比较。
   calc:function(x){
     var now=this.serverNow();
     var el=Math.max(0.1,(now-(x.started_ms||now))/1000);
@@ -1712,7 +1713,7 @@ function chainRowsHtml(g, hmap){
       '<span class="ops">'+
         '<button class="btn op" title="单独测这一个：发一个最小请求看通不通（停用的也能测，冷却中的也能测；测通了冷却直接解除）" data-act="test-one" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测试 '+esc(dn)+'">测试</button>'+
         '<button class="btn op" '+(isOff?'disabled data-offdis="1" title="已停用的成员不参与请求，测了也不会被试到。先点「启用」再测"':'title="测速：发一个只要 '+esc(String(c.speed_max_tokens||512))+
-          ' token 的小请求，量「输出 token ÷ 整轮耗时」。等首字的时间也算在里面，所以这是你实际感受到的快慢"')+' data-act="speed" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测速 '+esc(dn)+'">测速</button>'+
+          ' token 的小请求，量按输出 200 token 折算的平均速度（首字等待也算在里面），所以这是你实际感受到的快慢"')+' data-act="speed" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测速 '+esc(dn)+'">测速</button>'+
         '<button class="btn op pbtn'+(pn?" pinon":"")+'" '+(isOff?'disabled title="这个成员已停用，置顶也不会被试到。先点「启用」再置顶"':('title="'+(pn?"取消置顶：恢复配置里原来的顺序":"临时置顶：接下来的一段时间，新请求都会先试它，到点自动恢复。只影响请求顺序，不改配置")+'"'))+' data-act="pin" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(pn?"取消置顶 ":"临时置顶 ")+esc(dn)+'">'+(pn?"取消置顶":"置顶")+'</button>'+
         '<button class="btn op" title="'+(isOff?"重新启用：保存后它会重新参与这个组":"停用：留在组里但不参与请求，保存后生效。想删干净请点右边的「删除」")+'" data-act="toggle-off" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(isOff?"启用 ":"停用 ")+esc(dn)+'">'+(isOff?"启用":"停用")+'</button>'+
         '<button class="btn op danger-gap" title="从这个组里删除 '+esc(dn)+'（不会动供应商本身，别的组还在用它就没影响）" data-act="del-member" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="从组里删除 '+esc(dn)+'">删除</button>'+
@@ -1751,6 +1752,7 @@ function viewChains(){
     }).join("");
     h+='<div class="card" data-grpcard="'+esc(g)+'" data-oc="'+esc(g)+'">'+
       '<div class="card-h"><b class="mid" title="'+esc(g)+'">'+esc(g)+'</b>'+
+        groupConcurHtml(g)+
         '<span class="grow"></span>'+
         '<button class="btn ghost sm" data-act="copy" data-text="'+esc(g)+'">复制模型名</button>'+
         '<button class="btn sm" data-act="test" data-group="'+esc(g)+'" title="按组里的顺序，把每个启用的成员都发一个最小请求，逐个给结果。冷却中的成员也会测，测通了冷却直接解除">测一下</button>'+
@@ -2018,7 +2020,7 @@ function viewSettings(){
     '</div></div>';
 
   h+='<div class="card" data-oc="测速"><div class="card-h"><b>测速</b><span class="grow"></span>'+
-      '<span class="dim2" style="font-size:11.5px">量「输出 token ÷ 整轮耗时」</span></div>'+
+      '<span class="dim2" style="font-size:11.5px">按输出 200 token 折算平均速度</span></div>'+
     '<div class="card-b">'+
       row("测速请求最多输出","测速就是发一个极小的请求让它数 20 个数。越小越省额度；"+
           "太小样本少、抖动大，量出来不准，所以最少给 64", "speed_max_tokens","token")+
@@ -2030,7 +2032,8 @@ function viewSettings(){
         '<label class="sw"><input type="checkbox" '+P("speed_think_headroom")+'" '+
           (c.speed_think_headroom?"checked":"")+'><i></i></label></div>'+
       '<div class="hint" style="margin-top:10px">提示词固定是一句英文短句，不会用你的对话内容，'+
-        '测速不该比正经请求还费额度。读数里算上了等首字的时间，反映的是"这一轮实际有多快"。'+
+        '测速不该比正经请求还费额度。读数按一轮输出 200 token 折算：首字等多久 + 之后按实测出字速度'+
+        '吐 200 字要多久，加起来除 200；首字等待算在里面、不扣掉——响应卡的那种模型，折算出来自然就慢。'+
         '结果存在 speed.json，重启后还在；到「路由组」页，在成员那一行点「测速」就行。</div>'+
     '</div></div>';
 
@@ -2335,7 +2338,8 @@ function syncTestButtons(){
   });
 }
 /* ---------------- 测速读数 ----------------
-   速度＝输出 token 数 ÷ 整轮总耗时（token/s）。等首字那几秒也算在总耗时里，
+   速度＝按输出 200 token 折算的平均速度（token/s）：首字等多久 + 之后按实测
+   出字速度吐 200 字要多久，两个时间加起来再除 200。首字等待算在里面、不扣掉，
    所以它回答的是"用户实际感受到的快慢"，不是"纯生成速度"。 */
 function speedOf(m){
   var st=(S.state&&S.state.speed)||{};
@@ -2348,6 +2352,23 @@ function agoText(at){
   if(d<86400) return Math.round(d/3600)+" 小时前";
   return Math.round(d/86400)+" 天前";
 }
+/* 从折算值反推"首字之后每秒吐多少 token"（只是悬停解释用）。
+   折算公式是 200/(首字秒数 + 200/出字速度)，反解就得到出字速度；
+   没有首字时间或读数不完整时返回 null，宁可不写也不编。 */
+function genOf(tps, ttftMs){
+  var t=Number(ttftMs)||0, v=Number(tps);
+  if(!isFinite(v)||v<=0||t<0) return null;
+  var d=200/v - t/1000;          // 折算里扣掉等首字，剩下的才是吐 200 字的时间
+  if(!(d>0)) return null;
+  return 200/d;
+}
+/* 悬停里的折算说明，例：按输出 200 token 折算：首字等 0.7 秒，之后每秒 1428 token */
+function foldNote(tps, ttftMs){
+  var gen=genOf(tps, ttftMs);
+  if(gen===null) return "";
+  return "按输出 200 token 折算：首字等 "+((Number(ttftMs)||0)/1000).toFixed(1)+
+    " 秒，之后每秒 "+Math.round(gen)+" token";
+}
 function speedTitle(v){
   if(!v) return "";
   if(v.err) return v.err;
@@ -2358,9 +2379,13 @@ function speedTitle(v){
   // 「整轮 NaN 秒吐出 undefined 个 token」，比不说更糟
   var ms=Number(v.ms), tok=Number(v.tok);
   var full = isFinite(ms) && ms>0 && isFinite(tok) && tok>0;
-  var s = warn + (full
+  // 来源 → 折算 → 整轮，三行讲清这个数是怎么来的
+  var s = warn + "这是手动测速测的\n";
+  var fn=foldNote(v.tps, v.ttft);
+  if(fn) s+=fn+"\n";
+  s += full
     ? (v.est?"估算":"实测")+"：整轮 "+(ms/1000).toFixed(1)+" 秒吐出 "+tok+" 个 token（含思考 token）"
-    : "这条读数不完整（缺耗时或 token 数），只能拿来看相对快慢");
+    : "这条读数不完整（缺耗时或 token 数），只能拿来看相对快慢";
   if(full && v.ttft) s+="，首字用了 "+v.ttft+" ms（思考的时间都算在里面）";
   if(v.rtok) s+="；其中思考 "+v.rtok+" token";
   else if(v.rtok_est) s+="；其中思考约 "+v.rtok_est+" token（估的）";
@@ -2408,15 +2433,18 @@ function autoSpdClass(a){
 }
 function autoSpdText(a){
   if(!a) return "";
-  return '<span class="autolbl">自动</span>'+a.tps;   // 不写 tok/s：跟手动并列，省得挤
+  return a.tps+" tok/s";      // 来源不写在数字旁：悬停里说明，样式上有 .spd.auto 区分
 }
 function autoSpdTitle(a){
   if(!a) return "";
   var n=a.n||10;
   var s=a.stale
-    ? "自动测速（旧数据）：来自快照里最近 "+n+" 条成功记录，近期没有新流量\n"
-    : "自动测速：最近 "+n+" 次真实请求的平均速度（不是手动测的）\n";
-  s+="口径和手动一样：输出 token ÷ 总耗时（含等首字），只是把 "+n+" 次合起来算，减少抖动\n";
+    ? "这是真实请求采的（最近 "+n+" 次，平均）；近期没有新流量，这个数来自快照旧账\n"
+    : "这是真实请求采的（最近 "+n+" 次，平均）\n";
+  var fn=foldNote(a.tps, a.ttft);
+  if(fn) s+=fn+"\n";
+  var raw=Number(a.raw_tps);
+  if(isFinite(raw)&&raw>0) s+="整轮平均 "+raw+" token/s（老口径：输出 token ÷ 整轮耗时）\n";
   s+=(a.est?"含估算样本：上游没给 usage 的次数按字数估的，只求比较快慢，别当精确值\n"
            :"全部来自上游 usage 的实测 token 数\n");
   s+=a.stale?"这个数是当时真实流量算出来的，最近没用它所以标为旧数据":"这个读数来自平时真实对话，不额外发请求";
@@ -2443,35 +2471,88 @@ function concurTag(m){
   if(v.why) tip+="\n学到它的原因："+v.why;
   return '<span class="'+cls+'" title="'+esc(tip)+'">'+esc(label)+'</span>';
 }
+/* 组卡片的并发徽标：数字是后端算好的各成员上限合计（只显示，不是组级限流）。
+   和成员徽标一样，跑满（每个未停用成员都 inflight>=cap 且 cap>0）时变黄。 */
+function groupOf(g){
+  var gs=(S.state&&S.state.groups)||[];
+  for(var i=0;i<gs.length;i++){ if(gs[i].name===g) return gs[i]; }
+  return null;
+}
+function groupConcurInfo(g){
+  var grp=groupOf(g);
+  var cc=(grp&&grp.concur)||{cap:0,unlimited:false,inflight:0};
+  var inf=parseInt(cc.inflight,10)||0;
+  var cap=parseInt(cc.cap,10)||0;
+  var unl=!!cc.unlimited;
+  var live=(grp&&grp.members?grp.members:[]).filter(function(x){ return !x.disabled; });
+  // 有成员不限时"组上限"这个概念不成立，也就谈不上跑满
+  var full=!unl&&cap>0&&live.length>0&&live.every(function(x){
+    var c=parseInt((x.concur||{}).cap,10)||0;
+    var i2=parseInt((x.concur||{}).inflight,10)||0;
+    return c>0&&i2>=c;
+  });
+  var text="并发 "+inf+"/"+(unl?"不限":cap);
+  var tip=live.map(function(x){
+    var c=parseInt((x.concur||{}).cap,10)||0;
+    var i2=parseInt((x.concur||{}).inflight,10)||0;
+    return (x.display||x.id||"")+" "+i2+"/"+(c>0?c:"不限");
+  }).join("\n");
+  tip+=(tip?"\n":"")+"这是各成员上限的合计，不是组级限流";
+  return {cls:full?"tag warn":"tag plain", text:text, title:tip};
+}
+function groupConcurHtml(g){
+  var i=groupConcurInfo(g);
+  return '<span class="'+i.cls+'" data-gconcur="'+esc(g)+'" title="'+esc(i.title)+'">'+esc(i.text)+'</span>';
+}
+/* 组卡片头不在轮询重绘的分区里（只换 .card-b），所以刷新要单独戳一下 */
+function refreshGroupConcur(g){
+  var card=g?document.querySelector('[data-grpcard="'+CSS.escape(g)+'"]'):null;
+  if(!card) return;
+  var el=card.querySelector("[data-gconcur]");
+  if(!el) return;
+  var i=groupConcurInfo(g);
+  el.className=i.cls; el.textContent=i.text; el.title=i.title;
+}
+/* 成员行只显示一个读数：真实采样优先，没有才用手动测的。
+   例外：自动读数带 stale（从快照回落的旧账）而手动读数时间更新 → 显示手动的，
+   否则点了「测速」按钮看起来像没反应。 */
+function spdPick(m){
+  var v=speedOf(m), a=autoOf(m);
+  if(a){
+    var manualNewer=spdHas(v)&&v.at&&a.at&&v.at>a.at;
+    if(!(a.stale&&manualNewer)) return {k:"auto", a:a};
+  }
+  if(spdHas(v)||(v&&v.err)) return {k:"manual", v:v};
+  return null;
+}
+function spdShownClass(p){
+  return p.k==="auto"?autoSpdClass(p.a):spdClass(p.v);
+}
+function spdShownText(p){
+  return p.k==="auto"?autoSpdText(p.a):spdText(p.v);
+}
+function spdShownTitle(p){
+  return p.k==="auto"?autoSpdTitle(p.a):speedTitle(p.v);
+}
 function spdHtml(m){
-  var v=speedOf(m);
-  var a=autoOf(m);
-  // 没有手动读数（或只剩个只有 auto 的空壳）就别画那一格：
-  // 画出来就是「undefined tok/s」加一句「整轮 NaN 秒」
-  var manual=(v && (v.err || spdHas(v)))
-    ? '<span class="'+spdClass(v)+'" data-spd="'+esc(m)+'" tabindex="0"'+
-      ' title="'+esc(speedTitle(v))+'">'+esc(spdText(v))+'</span>'
-    : '';
-  var auto='<span class="'+autoSpdClass(a)+'" data-autospd="'+esc(m)+'" tabindex="0"'+
-    (a?' title="'+esc(autoSpdTitle(a))+'"':'')+'>'+autoSpdText(a)+'</span>';
-  return manual+auto;
+  var p=spdPick(m);
+  // 没有可用读数就别画数字：画出来就是「undefined tok/s」加一句「整轮 NaN 秒」
+  if(!p) return '<span class="spd none" data-spd="'+esc(m)+'"></span>';
+  return '<span class="'+spdShownClass(p)+'" data-spd="'+esc(m)+'" tabindex="0"'+
+    ' title="'+esc(spdShownTitle(p))+'">'+esc(spdShownText(p))+'</span>';
 }
 /* 只改这一张卡片里的读数和置顶标签，不整页重绘——重绘会把正在填的"加成员"输入框清空 */
 function refreshSpeed(g){
   var card=g?document.querySelector('[data-grpcard="'+CSS.escape(g)+'"]'):null;
   if(!card) return;
   [].slice.call(card.querySelectorAll("[data-spd]")).forEach(function(el){
-    var v=speedOf(el.dataset.spd);
-    el.className=spdClass(v);
-    el.textContent=spdText(v);
-    if(v) el.title=speedTitle(v); else el.removeAttribute("title");
+    var p=spdPick(el.dataset.spd);
+    if(!p){ el.className="spd none"; el.textContent=""; el.removeAttribute("title"); return; }
+    el.className=spdShownClass(p);
+    el.textContent=spdShownText(p);
+    el.title=spdShownTitle(p);
   });
-  [].slice.call(card.querySelectorAll("[data-autospd]")).forEach(function(el){
-    var a=autoOf(el.dataset.autospd);
-    el.className=autoSpdClass(a);
-    el.innerHTML=autoSpdText(a);
-    if(a) el.title=autoSpdTitle(a); else el.removeAttribute("title");
-  });
+  refreshGroupConcur(g);
 }
 async function askSpeed(payload, btn, g, busyText){
   if(S.dirty){
@@ -2539,16 +2620,23 @@ async function testOne(g, m, btn){
   }
 }
 function sortBySpeed(g){
-  var st=(S.state&&S.state.speed)||{}, arr=S.cfg.chains[g]||[];
-  // 排序分层：usage 实测 > 估算 > weak > 没测过。
-  // 估算和实测差着好几倍口径，混着排会把真实测的压到估算的下面；
-  // 超快模型被 weak 标记后也不该垫底（比没测过的还靠后就太冤了）
-  // speed 快照的键是显示名，arr 里是 pid 串——按显示名查
+  var arr=S.cfg.chains[g]||[];
+  // 排序用的数必须和成员行显示的是同一个（spdPick：真实采样优先、手动兜底），
+  // 否则「按速度排」和眼皮底下看到的数字对不上。
+  // 分层：usage 实测 > 估算 > weak > 没测过。估算和实测差着口径，混着排会把
+  // 真实测的压到估算的下面；超快模型被 weak 标记后也不该垫底。
+  // speed 快照的键是显示名，arr 里是 pid 串——按显示名查。
+  var read=function(m){
+    var p=spdPick(dispName(m));
+    if(!p) return null;
+    if(p.k==="auto") return {tps:p.a.tps, est:!!p.a.est, weak:false};
+    return spdHas(p.v)?{tps:p.v.tps, est:!!p.v.est, weak:!!p.v.weak}:null;
+  };
   var tier=function(m){
-    var v=st[dispName(m)];
-    if(!v||v.err) return 3;
-    if(v.weak) return 2;
-    if(v.est) return 1;
+    var r=read(m);
+    if(!r) return 3;
+    if(r.weak) return 2;
+    if(r.est) return 1;
     return 0;
   };
   var meas=arr.filter(function(m){ return tier(m)<=1; });
@@ -2560,7 +2648,8 @@ function sortBySpeed(g){
   var sorted=arr.slice().sort(function(a,b){
     var ta=tier(a), tb=tier(b);
     if(ta!==tb) return ta-tb;          // 分层在前：实测永远排在估算前面
-    var va=(ta<=1)?(st[dispName(a)]||{}).tps||-1:-1, vb=(tb<=1)?(st[dispName(b)]||{}).tps||-1:-1;
+    var ra=(ta<=1)?read(a):null, rb=(tb<=1)?read(b):null;
+    var va=ra?ra.tps:-1, vb=rb?rb.tps:-1;
     if(va!==vb) return vb-va;          // 快的在前
     return idx[a]-idx[b];              // 一样快（或都没测）保持原来的先后
   });
@@ -3927,6 +4016,7 @@ function updateDynZones(){
     var hm=chainHmap();   // 一轮建一次，各组分区的 render 传下去复用
     Object.keys(S.cfg.chains).forEach(function(g){
       any=Zones.update("gmem:"+g, hm)||any; any=Zones.update("gtest:"+g)||any;
+      refreshGroupConcur(g);   // 组徽标在 card-h 里，不属于上面两个分区
     });
     any=Zones.update("logcard")||any;
   }else if(S.tab==="settings"){

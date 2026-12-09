@@ -64,7 +64,7 @@ RAW_SEQ = 0                  # 已分配的最大序号，0 表示一条都还�
 # 不随全局 calls.jsonl 轮转被挤掉。长期不用的成员靠它找回自己的速度记忆。
 # 只装真实流量（页面「测试/测一下」不进），口径同自动测速（成功、tok>0、ms>0）。
 MEMBER_SNAP = {}             # 成员 -> [row, ...]，新的在前，最多 MEMBER_SNAP_KEEP 条
-MEMBER_SNAP_KEEP = 12
+MEMBER_SNAP_KEEP = 50
 MEMBER_SNAP_LOCK = threading.Lock()
 MEMBERS_PATH = os.path.join(RUNTIME_DIR, "members.json")
 

@@ -23,13 +23,16 @@ class Up(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
         self.end_headers()
+        # 第一段内容前故意停 0.25 秒：让首字等待时间（ttft）是个明确的整数毫秒，
+        # 断言「calls.jsonl 里有正的 ttft」才有意义
+        time.sleep(0.25)
         frames = [{"content": "一二三四五六七八九十"}, {"content": "甲乙丙丁戊己庚辛"},
                   {"finish_reason": "stop"}]
         for f in frames:
             self.wfile.write(sse({"id": "x", "object": "chat.completion.chunk", "model": "m1",
                                   "choices": [{"index": 0, "delta": f,
                                                "finish_reason": f.get("finish_reason")}],
-                                  # 1200：低于 speed.AUTO_MIN_TOK(1000) 的样本会被自动测速
+                                  # 1200：低于 speed.AUTO_MIN_TOK(32) 的样本会被自动测速
                                   # 当"极短输出"滤掉，这里要够长才测得出读数
                                   "usage": {"completion_tokens": 1200} if f.get("finish_reason") else None}))
             self.wfile.flush()
@@ -88,6 +91,8 @@ try:
     rows = [json.loads(l) for l in open(cp, encoding="utf-8") if l.strip()]
     check("文件里 4 行", len(rows) == 4, str(len(rows)))
     check("文件里按时间正序（先发的在前）", rows[0]["ask"].startswith("第 0"))
+    check("calls.jsonl 里也写了 ttft", all(r.get("ttft", 0) > 0 for r in rows),
+          str([r.get("ttft") for r in rows]))
 
     sp = get("/_state")
     m = sp.get("speed", {}).get("fake/m1") or {}
@@ -95,6 +100,9 @@ try:
     check("自动测速出读数（4 次 ≥ 门槛 3）", isinstance(a.get("tps"), (int, float)) and a["tps"] > 0,
           str(a.get("tps")))
     check("自动读数 n=4", a.get("n") == 4, str(a.get("n")))
+    check("自动读数带平均首字 ttft", isinstance(a.get("ttft"), int) and a["ttft"] >= 200, str(a.get("ttft")))
+    check("自动读数带 raw_tps（老口径）", isinstance(a.get("raw_tps"), (int, float)) and a["raw_tps"] > 0,
+          str(a.get("raw_tps")))
 finally:
     proc.terminate()
     try: out = proc.communicate(timeout=5)[0].decode("utf-8", "replace")
