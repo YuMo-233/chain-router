@@ -253,7 +253,7 @@ def strip_reasoning_from_history(body):
 
 def split_embedded_think(data):
     """非流式版分离：message.content 里的 <think> 段挪进 reasoning_content。
-    分离后正文为空时不分离（保持原样），交给 fill_thinking 的兜底逻辑。"""
+    分离后正文为空时不分离（保持原样），正文空着就空着。"""
     if not CONFIG.get("split_embedded_think", True):
         return
     try:
@@ -283,9 +283,8 @@ def split_embedded_think(data):
         if not think_join:
             return
         if not body:
-            # 整段只有思考：挪进 reasoning_content 并清空正文，让接着跑的
-            # fill_thinking 按「思考内容当正文」开关决定要不要补回正文——
-            # 跟流式的行为对齐（以前这里直接原样返回，原始标签就漏给客户端了）
+            # 整段只有思考：挪进 reasoning_content 并清空正文——不再补回正文
+            # （以前这里直接原样返回，原始标签就漏给客户端了）
             msg["content"] = ""
             msg["reasoning_content"] = think_join
             ch["message"] = msg
@@ -510,34 +509,3 @@ def apply_system_inject(body, cfg, group):
         log("已注入系统提示词（%s，%d 字）" % (group or "默认组", len(t)))
     except Exception:
         pass
-
-
-def fill_thinking(data):
-    """
-    思考型模型可能只给思考内容、正文是空的。
-    这时候直接把思考内容填进 content——否则客户端显示一片空白，
-    你以为模型坏了，其实它想了半天只是没落到正文。
-    """
-    if not CONFIG.get("thinking_as_content", True):
-        return
-    if not thinking_forwardable():
-        # 「思考不下发」开着时也别把思考补进正文——那等于换了个地方污染上下文
-        return
-    try:
-        ch = (data.get("choices") or [])[0]
-        msg = ch.get("message") or {}
-        if (msg.get("content") or "").strip():
-            return
-        if msg.get("tool_calls"):
-            # 这一轮是在调工具，不是「只想了没落正文」：工具调用就是它的输出。
-            # 再补一遍正文等于把思考原样复制给客户端，正文里会重复整段思考。
-            return
-        t = thinking_text(msg)
-        if t.strip():
-            msg["content"] = t.strip()
-            msg.setdefault("x-filled-from", "reasoning")
-            ch["message"] = msg
-    except Exception:
-        pass
-
-

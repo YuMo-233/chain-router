@@ -564,9 +564,8 @@ def thinking_mode_of(cfg):
 
 def apply_thinking_mode(cfg):
     """模式 → 内部生效键的统一映射。旧配置只覆写与模式强冲突的两个键
-    （drop/merge），thinking_as_content 等保留原值——pure 下 fill 本来就
-    会被 thinking_forwardable 拦住、compat 下 merge 分支替代 fill，
-    行为都正确，不必覆盖用户显式改过的值。"""
+    （drop/merge）；其余与思考显示相关的高级键保留原值，不必覆盖用户
+    显式改过的值。"""
     m = thinking_mode_of(cfg)
     cfg["thinking_mode"] = m
     if m == "pure":
@@ -587,7 +586,7 @@ def apply_thinking_mode(cfg):
 UI_KEYS = ("listen_port", "listen_key", "providers", "chains", "aliases",
            "default_chain", "silent_timeout", "plain_first_timeout",
            "request_timeout", "chain_timeout", "queue_timeout",
-           "max_concurrency", "open_browser", "show_prompt", "thinking_as_content",
+           "max_concurrency", "open_browser", "show_prompt",
            "split_embedded_think", "listen_key_auto", "reasoning_field",
            "drop_thinking", "keep_reasoning_in_history", "merge_reasoning_content",
            "thinking_mode", "dsml_wakeup",
@@ -755,7 +754,6 @@ def public_config():
                           else CONFIG.get("chain_timeout")),
         "show_prompt": "full" if sp is True else ("off" if sp in (False, "off", "none") else "short"),
         "open_browser": CONFIG.get("open_browser", True),
-        "thinking_as_content": CONFIG.get("thinking_as_content", True),
         "split_embedded_think": CONFIG.get("split_embedded_think", True),
         "reasoning_field": (CONFIG.get("reasoning_field") or "reasoning_content"),
         "drop_thinking": CONFIG.get("drop_thinking", False),
@@ -1033,7 +1031,6 @@ def config_from_ui(raw, old):
     # 设的 false 一保存就被洗回 true
     cfg["session_affinity"] = bool(raw.get("session_affinity",
                                            old.get("session_affinity", True)))
-    cfg["thinking_as_content"] = bool(raw.get("thinking_as_content", True))
     cfg["split_embedded_think"] = bool(raw.get("split_embedded_think", True))
     # DSML 残片自动唤醒：模型想调工具、标记没发干净就收场时，再要一次「接着说」。
     # 默认开——它只在「整轮只剩残片、没有任何产出」时触发，正常轮碰不到。

@@ -337,7 +337,8 @@ class Handler(BaseHTTPRequestHandler):
         return max(3.0, left) if left > 0 else 3.0
 
     def fail(self, code, msg, tried=None, extra=None, kind=""):
-        text = msg if not tried else msg + " | 试过：" + "；".join(tried)
+        text = clean_reason(msg) if not tried else (
+            clean_reason(msg) + " | 试过：" + "；".join(clean_tried(tried)))
         etype = KIND_TO_TYPE.get(kind or "", "upstream_error")
         # 关键：给客户端一个它认识的形状。
         # 客户端把错误染成红字、决定要不要退避，看的是状态码 + error.type 这个
@@ -2203,7 +2204,7 @@ class Handler(BaseHTTPRequestHandler):
         split_embedded_think(data)      # <think> 内嵌正文 → reasoning_content
         # DSML 残片（DeepSeek 系的内部工具标记漏进正文）：先删干净。删完正文
         # 什么都不剩、也没有工具调用，就是这一轮白跑了——唤醒一次让它接着说。
-        # 必须放在 fill_thinking 之前：否则思考会被当成正文补进来，把问题盖住。
+        # 顺序不能反：先清残片、正文确认为空，再往下走。
         try:
             chd = (data.get("choices") or [{}])[0]
             msgd = chd.get("message") or {}
@@ -2223,11 +2224,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.try_plain(member, dsml_wake_body(body, ""), deliver=deliver)
         except Exception:
             pass
-        # Anthropic 客户端同理：思考必须是独立 thinking block，不能包进 content
+        # 反向合并（LiteLLM 同款）：思考包进 content——只给 merge 模式。
+        # Anthropic 客户端走独立 thinking block，不合并。
         if merge_reasoning_on() and not getattr(self, "_anthropic_mode", False):
-            merge_thinking_into_content(data)   # 反向合并：思考包进 content（替代 fill）
-        else:
-            fill_thinking(data)
+            merge_thinking_into_content(data)
         # 思考字段单选收敛（形状收敛，与供应商无关）：分离/规范化后统一收敛到
         # 设置页选定的字段名（reasoning_content 默认 / reasoning），绝不双发——
         # 「思考不下发」打开时两个思考字段都剥掉，思考就地消化。
@@ -2298,7 +2298,7 @@ class Handler(BaseHTTPRequestHandler):
         total = mt["request"]
         t0 = time.time()          # 自动测速：请求真正发出的时刻
         started, buf = False, []
-        saw_content, think_buf, filled = False, [], False
+        saw_content, think_buf = False, []
         saw_tool = False         # 本轮出现过工具调用：工具调用也是「有输出」，不补正文
         auto_text, auto_think = [], []   # 自动测速：累计正文/思考原文（规范化前）
         # 首字等待：第一段正文到达的时间；整轮只有思考时退回第一段思考的时间
@@ -2540,6 +2540,7 @@ class Handler(BaseHTTPRequestHandler):
                     err = obj["error"]
                     msg = str(err.get("message") if isinstance(err, dict) else err)[:150]
                     sk = kind_from_error_obj(err)
+                    loop_err = is_reasoning_loop_text(msg)
                     # 流内 error 也可能是超长（枚举表把它归 request）：
                     # 认出来才能走裁剪重试，别跟 HTTPError 头部路径行为分裂
                     if (not sk or sk == "request") and is_context_exceeded(msg):
@@ -2547,6 +2548,9 @@ class Handler(BaseHTTPRequestHandler):
                     # 风控最优先：枚举说 transient、正文却在说封禁/违规时按风控走
                     if sk != "context" and (sk == "risk" or is_risk_text(msg)):
                         sk = "risk"
+                    # 思考死循环：软故障，换人重试即可；文案后面再收成一句人话
+                    if loop_err:
+                        sk = "transient"
                     if not started:
                         return False, msg, sk or classify_text(msg)
                     # 已经发过 200、字也吐出去了，换不了人。但能把上游的原话
@@ -2554,7 +2558,8 @@ class Handler(BaseHTTPRequestHandler):
                     # 让你以为它只是话说完了。
                     self.stream_error = {"message": msg,
                                          "type": KIND_TO_TYPE.get(sk or "transient", "server_error"),
-                                         "code": sk or "upstream_error"}
+                                         "code": ("reasoning_loop" if loop_err
+                                                  else (sk or "upstream_error"))}
                     log("上游在流里报错：%s" % msg)
                     self.stream_error_kind = sk or "transient"    # 健康记账用（truncated 分支取它）
                     break
@@ -2620,8 +2625,7 @@ class Handler(BaseHTTPRequestHandler):
                 # keep-alive 帧时复读计数不该丢，不然永远凑不满阈值
                 # 先捕获思考（merge 模式下面字段会被删掉，包装进 content）
                 think = thinking_text(delta)
-                # 工具调用也算「这一轮有输出」：模型想完直接调工具、不写正文时，
-                # 绝不能把思考当正文补发——客户端正文里会原样重复一遍思考
+                # 工具调用也算「这一轮有输出」：模型想完直接调工具、不写正文就不写。
                 if isinstance(delta, dict) and delta.get("tool_calls"):
                     saw_tool = True
                 # 字段规范化：①单选收敛——统一到设置页选定的字段名，对方字段
@@ -2793,16 +2797,12 @@ class Handler(BaseHTTPRequestHandler):
                         raise ClientGone("客户端在响应头阶段断开（%s）" % e.__class__.__name__)
                     buf = []
                 elif started:
-                    # 结束帧之前把思考内容补成正文。
-                    # 必须插在 finish_reason 之前——有些客户端收到 finish 就不读了。
-                    # 已经分离过 <think>（s_split_any）就不补：思考已作为
-                    # reasoning_content 发过，再补一遍就在正文里重复了。
                     fr = ((obj.get("choices") or [{}])[0] or {}).get("finish_reason")
                     # 结束帧前冲掉分离缓冲里扣着的标签残余
                     if fr and s_tail:
                         if s_in_think:
                             s_think_out += s_tail
-                            s_split_any = True     # 分离过思考：drop 时不发帧也不许 fill 补正文
+                            s_split_any = True     # 分离过思考：drop 时不发帧
                             if s_think_out.strip():
                                 tf = think_out_frame(s_think_out)
                                 if tf:
@@ -2813,19 +2813,6 @@ class Handler(BaseHTTPRequestHandler):
                             saw_content = True
                             self.write(piece2)
                         s_tail, s_in_think = "", False
-                    if (fr and not saw_content and not saw_tool and think_buf and not filled
-                            and not s_split_any and cfg.get("thinking_as_content", True)
-                            and thinking_forwardable()):
-                        filled = True
-                        text = "".join(think_buf).strip()
-                        if text:
-                            payload = {"id": "chatcmpl-chain",
-                                       "object": "chat.completion.chunk",
-                                       "model": getattr(self, "requested_model", ""),
-                                       "choices": [{"index": 0, "delta": {"content": text},
-                                                    "finish_reason": None}]}
-                            self.write(b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n")
-                            log("整段只有思考内容，已补成正文（在结束帧之前）")
                     self.write(line)
         finally:
             resp.close()
@@ -2840,22 +2827,6 @@ class Handler(BaseHTTPRequestHandler):
                 except ClientGone:
                     raise
                 saw_content = True
-            # 整段只有思考、没有一个字正文：补一帧，别让客户端显示空白
-            # （分离过的除外：思考已经以 reasoning_content 发出去了）
-            if (not saw_content and not saw_tool and not filled and not s_split_any
-                    and think_buf and cfg.get("thinking_as_content", True)
-                    and thinking_forwardable()):
-                text = "".join(think_buf).strip()
-                if text:
-                    payload = {"id": "chatcmpl-chain", "object": "chat.completion.chunk",
-                               "model": getattr(self, "requested_model", ""),
-                               "choices": [{"index": 0, "delta": {"content": text},
-                                            "finish_reason": None}]}
-                    try:
-                        self.write(b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n")
-                    except ClientGone:
-                        raise
-                    log("整段只有思考内容，已补成正文发给客户端")
             # 上游没发 finish 就断流：分离缓冲里扣着的尾巴（可能是半个标签）
             # 在这里冲出去，别让最后几个字跟着断流一起丢
             if s_tail:
@@ -2894,7 +2865,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.truncated = True
                 if self.stream_error:
                     log("流式以错误收场：%s" % self.stream_error.get("message", ""))
-                    payload = {"error": self.stream_error}
+                    shown = dict(self.stream_error)
+                    shown["message"] = clean_reason(shown.get("message", ""))
+                    payload = {"error": shown}
                 else:
                     log("上游中途断开，已发出的内容可能不完整")
                     payload = {"error": {

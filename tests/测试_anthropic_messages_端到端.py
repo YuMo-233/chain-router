@@ -158,7 +158,7 @@ def main():
                           "test-reject": ["fake/m-reject"],
                           "test2": ["fake2/m1"]},
                "aliases": {}, "default_chain": "test",
-               "thinking_as_content": False, "max_concurrency": 4, "fail_threshold": 99,
+               "max_concurrency": 4, "fail_threshold": 99,
                # 错误路径的上游是持续 429（软故障）：等位会一直等，靠保险丝
                # 5 秒收手，测试才不用陪跑半小时
                "chain_fuse": 5,

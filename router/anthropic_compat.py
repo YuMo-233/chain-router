@@ -438,7 +438,7 @@ def anthropic_to_openai_response(msg):
     comp = m["resp"](msg)
     d = comp.model_dump(exclude_none=True)
     # any-llm 把 thinking 签名塞在 extra_content.anthropic.signature：
-    # OpenAI 客户端不认这个键，而本项目 split_embedded_think/fill_thinking
+    # OpenAI 客户端不认这个键，而本项目 split_embedded_think
     # 走的是平铺 reasoning。这里拍平成 reasoning，跟方向A 的 _wrap_reasoning 对称。
     try:
         for ch in d.get("choices") or []:

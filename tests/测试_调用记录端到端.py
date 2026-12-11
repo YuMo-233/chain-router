@@ -65,7 +65,7 @@ json.dump({"listen_port": RT_PORT, "listen_key": "t0k", "silent_timeout": 10,
            "providers": {"fake": {"base": "http://127.0.0.1:%d/v1" % UP_PORT,
                                   "key": "x", "label": "fake"}},
            "chains": {"t1": ["fake/m1"]}, "aliases": {}, "default_chain": "t1",
-           "thinking_as_content": False, "max_concurrency": 4, "fail_threshold": 99},
+           "max_concurrency": 4, "fail_threshold": 99},
           open(os.path.join(tmp, "config.json"), "w", encoding="utf-8"),
           ensure_ascii=False, indent=1)
 

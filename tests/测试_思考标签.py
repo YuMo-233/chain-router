@@ -46,7 +46,6 @@ def msg_of(d):
 # ---------------------------------------------------------------- 纯逻辑
 T.CONFIG.update({
     "split_embedded_think": True,
-    "thinking_as_content": False,
     "drop_thinking": False,
     "merge_reasoning_content": False,
     "reasoning_field": "reasoning_content",
@@ -114,11 +113,10 @@ check("尾部 '</ana' 扣 5 字", T._tag_prefix_len_any("x</ana", closing=True) 
 check("整段标签不算前缀", T._tag_prefix_len_any("<analysis>") == 0,
       T._tag_prefix_len_any("<analysis>"))
 
-print("=== 4. 纯思考不补正文（thinking_as_content=False） ===")
+print("=== 4. 纯思考不补正文 ===")
 
 d = resp("<analysis>只有思考</analysis>")
 T.split_embedded_think(d)
-T.fill_thinking(d)
 m = msg_of(d)
 check("纯思考 → 正文仍空", not (m.get("content") or "").strip(), m.get("content"))
 check("纯思考 → 思考保留", m.get("reasoning_content") == "只有思考",
@@ -180,7 +178,6 @@ def run_router(tmp):
         "providers": {"fake": {"base": "http://127.0.0.1:%d/v1" % UP_PORT,
                                "key": "x", "label": "fake"}},
         "chains": {"t1": ["fake/m1"]},
-        "default_chain": "t1", "thinking_as_content": False,
         "split_embedded_think": True, "drop_thinking": False,
     })
     json.dump(c, open(cp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)

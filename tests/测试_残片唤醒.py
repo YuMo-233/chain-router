@@ -94,7 +94,7 @@ def run_router(tmp):
         "providers": {"fake": {"base": "http://127.0.0.1:%d/v1" % UP_PORT,
                                "key": "x", "label": "fake"}},
         "chains": {"t1": ["fake/m1"]},
-        "default_chain": "t1", "thinking_as_content": False, "dsml_wakeup": True,
+        "default_chain": "t1", "dsml_wakeup": True,
     })
     json.dump(c, open(cp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")

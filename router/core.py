@@ -491,6 +491,43 @@ def client_wants_stream(body):
 
 # 顺序有意义：风控最先（它和别的词撞车时永远优先），再鉴权，再额度，
 # 再模型缺失，再请求问题，最后才是临时故障。
+# ------------------------------------------------------------ 思考死循环（病态重复）
+# 有的上游自带「思考循环守卫」：模型在思考里原地打转（同一段话反复写）时，
+# 它会直接掐断这一轮，并回一大段带「去重率 / 连续循环体量」判据的中文说明。
+# 这不是请求写错了、也不是成员彻底坏了——重试一次或换个成员大概率就好。所以：
+#   · 归类 transient（软故障：降权 + 换人，不进长冷却、不记死局）；
+#   · 给客户端的文案收成一句人话——那段两万字的内部判据不该甩到 agent 终端上。
+# 判别放在最前面：那段说明末尾常带「额度 128000 token 中…」，不先认出来会被
+# 额度词表误判成 quota（硬故障 → 冷却 + 报「余额不足」），方向正好反了。
+REASONING_LOOP_MARKS = ("病态重复", "思考陷入", "去重率", "连续循环体量",
+                        "reasoning_loop", "reasoning loop")
+REASONING_LOOP_TEXT = "上游模型思考陷入死循环，已自动中断并换人重试（不是你的请求有问题）"
+
+
+def is_reasoning_loop_text(text):
+    """这段报错是不是上游的「思考死循环」中断说明。"""
+    low = (text or "").lower()
+    return any(w in low for w in REASONING_LOOP_MARKS)
+
+
+def clean_reason(text):
+    """给客户端看的原因：思考死循环的整段内部判据换成一句人话，其余原样。"""
+    if is_reasoning_loop_text(text):
+        return REASONING_LOOP_TEXT
+    return text
+
+
+def clean_tried(items):
+    """失败明细（"成员（原因）"）里，把思考死循环的原因换成短句，保留成员名。"""
+    out = []
+    for s in items or ():
+        if is_reasoning_loop_text(s):
+            head = s.split("（", 1)[0]
+            out.append(head + "（思考死循环，已自动换人）")
+        else:
+            out.append(s)
+    return out
+
 ERROR_WORDS = [
     # 风控：平台/账号不让你过了。跟 quota 的区别是「等多久都白搭，要么换家、
     # 要么去申诉」；跟 request 的区别是「不是你参数写错了」。
@@ -590,6 +627,8 @@ ERROR_TYPE_MAP = {
     "server_error": "transient", "api_error": "transient", "internal_server_error": "transient",
     "overloaded_error": "transient", "service_unavailable": "transient",
     "upstream_error": "transient", "timeout": "transient",
+    # 思考死循环（本机 OFM 等渠道包自带的守卫）：软故障，换人重试即可
+    "reasoning_loop": "transient", "reasoningloop": "transient",
 }
 
 
@@ -699,6 +738,9 @@ def is_risk_text(text, cfg=None):
 
 
 def classify_text(text, cfg=None):
+    # 思考死循环先认：它的判据说明里会夹带「额度」字样，别让它被误判成额度用尽
+    if is_reasoning_loop_text(text):
+        return "transient"
     low = (text or "").lower()
     for kind, words in ERROR_WORDS:
         if any(w in low for w in words):
@@ -810,6 +852,8 @@ def judge(data):
         # context_length_exceeded 归 request，两条路径行为会分裂）
         if is_context_exceeded(msg):
             return False, "context", msg
+        if is_reasoning_loop_text(msg):
+            return False, "transient", REASONING_LOOP_TEXT
         # 上游自己说了 type/code，就不用猜文本了
         kind = kind_from_error_obj(err) or classify_text(msg)
         # 风控最优先：结构体 type 说是 risk、或正文含风控词
@@ -910,6 +954,8 @@ def classify_exc(err):
         # 只在这个「上游已明确报错」的口子里认，正常正文永不经过这里。
         if struct == "risk" or is_risk_text(body):
             return "risk", "HTTP %d 风控/账号受限" % err.code
+        if is_reasoning_loop_text(body):
+            return "transient", "HTTP %d 思考死循环" % err.code
 
         if err.code in (401, 403):
             return "auth", "HTTP %d" % err.code
@@ -975,6 +1021,8 @@ def explain(err):
     kind, short = classify_exc(err)
     if isinstance(err, urllib.error.HTTPError):
         raw = _http_body(err).decode("utf-8", "ignore")
+        if is_reasoning_loop_text(raw):
+            return REASONING_LOOP_TEXT
         # 上游多半回的是 JSON。把 error.message 拆出来给人看，
         # 整段 {"error": {...}} 甩在页面上没人读得下去
         try:
@@ -988,7 +1036,8 @@ def explain(err):
         if raw.strip():
             return "%s %s" % (short, raw.strip().replace("\n", " ")[:160])
         return "%s %s" % (short, err.reason or "")
-    return "%s %s" % (short, err)
+    s = "%s %s" % (short, err)
+    return clean_reason(s)
 
 
 # ------------------------------------------------------------ 用量
