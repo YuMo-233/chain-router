@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="38" viewBox="0 0 480 38" role="img" aria-labelledby="title">
+  <title id="title">Python · OpenAI API · Anthropic Messages</title>
+  <g font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="700">
+    <rect x=".5" y=".5" width="116" height="37" rx="8" fill="#192b28" stroke="#45685e"/>
+    <path d="m14 14 5 5-5 5m8 0h6" fill="none" stroke="#9eeccf" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="39" y="24" fill="#e0f6ed">Python</text>
+
+    <rect x="126.5" y=".5" width="144" height="37" rx="8" fill="#1d2936" stroke="#475e7b"/>
+    <path d="M143 13h7l4 6-4 6h-7l-4-6z" fill="none" stroke="#add3ff" stroke-width="2" stroke-linejoin="round"/>
+    <circle cx="146.5" cy="19" r="2" fill="#add3ff"/>
+    <text x="165" y="24" fill="#eaf3ff">OpenAI API</text>
+
+    <rect x="280.5" y=".5" width="199" height="37" rx="8" fill="#33251e" stroke="#785846"/>
+    <path d="M295 13h14v10h-6l-4 4v-4h-4z" fill="none" stroke="#fcc7a1" stroke-width="2" stroke-linejoin="round"/>
+    <text x="321" y="24" fill="#ffede0">Anthropic Messages</text>
+  </g>
+</svg>

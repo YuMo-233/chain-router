@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="430" viewBox="0 0 1200 430" role="img" aria-labelledby="title description">
+  <title id="title">Chain Router</title>
+  <desc id="description">A local LLM gateway routes a client between primary and fallback upstreams.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#171d25"/>
+      <stop offset="1" stop-color="#090f13"/>
+    </linearGradient>
+    <radialGradient id="light" cx=".72" cy=".52" r=".55">
+      <stop stop-color="#214b47" stop-opacity=".6"/>
+      <stop offset="1" stop-color="#214b47" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="signal" gradientUnits="userSpaceOnUse" x1="643" y1="196" x2="1096" y2="196">
+      <stop stop-color="#37958c"/>
+      <stop offset=".5" stop-color="#9cf8d4"/>
+      <stop offset="1" stop-color="#68dfbe"/>
+    </linearGradient>
+    <pattern id="grid" width="33" height="33" patternUnits="userSpaceOnUse">
+      <path d="M33 0H0v33" fill="none" stroke="#a0decf" stroke-opacity=".12"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1200" height="430" rx="24"/></clipPath>
+  </defs>
+
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="430" fill="url(#background)"/>
+    <rect x="509" width="691" height="430" fill="url(#grid)"/>
+    <rect width="1200" height="430" fill="url(#light)"/>
+    <path d="M76 72H1118M76 360H1118" stroke="#a0decf" stroke-opacity=".21"/>
+
+    <g fill="#92ebce" stroke="#92ebce" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M77 115h9l8-8h12M86 115l8 8h12" fill="none"/>
+      <circle cx="77" cy="115" r="3"/>
+      <circle cx="106" cy="107" r="3"/>
+      <circle cx="106" cy="123" r="3"/>
+    </g>
+    <g font-family="ui-monospace, Consolas, Liberation Mono, monospace">
+      <text x="127" y="121" fill="#92ebce" font-size="16" font-weight="700" letter-spacing="3">LOCAL LLM GATEWAY</text>
+      <text x="77" y="297" fill="#b2c7ca" font-size="20" letter-spacing=".8">One endpoint. Multiple upstreams.</text>
+      <text x="77" y="397" fill="#a6c3c0" font-size="14" letter-spacing="2">CHAT COMPLETIONS  /  MESSAGES</text>
+    </g>
+    <g font-family="Segoe UI, Arial, sans-serif" font-size="77" font-weight="800" letter-spacing="-3">
+      <text x="72" y="210" fill="#f0f7f6">Chain</text>
+      <text x="72" y="271" fill="#a2f5d6">Router</text>
+    </g>
+
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M678 218h48m126 0h43l39-70h48" stroke="#527779" stroke-width="2" stroke-dasharray="4 7"/>
+      <path d="M678 218h48m126 0h43l39 76h48" stroke="#73f0c4" stroke-opacity=".16" stroke-width="11"/>
+      <path d="M678 218h48m126 0h43l39 76h48" stroke="url(#signal)" stroke-width="3.5"/>
+      <circle cx="895" cy="218" r="5" fill="#a2f5d6"/>
+      <circle cx="934" cy="148" r="4" fill="#7c9b9e"/>
+      <circle cx="934" cy="294" r="4" fill="#a2f5d6"/>
+    </g>
+
+    <g font-family="ui-monospace, Consolas, Liberation Mono, monospace" font-weight="700">
+      <rect x="551" y="193" width="127" height="50" rx="10" fill="#182629" stroke="#507174"/>
+      <path d="M564 214l4 4-4 4m7 0h6" fill="none" stroke="#acc9c9" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="586" y="223" fill="#dcebea" font-size="16">CLIENT</text>
+
+      <rect x="726" y="169" width="126" height="98" rx="15" fill="#162a2b" stroke="#9af9d6" stroke-width="1.5"/>
+      <rect x="735" y="178" width="108" height="80" rx="10" fill="none" stroke="#9af9d6" stroke-opacity=".28"/>
+      <path d="M772 208h9l11-11h15m-26 11 11 11h15" fill="none" stroke="#a2f5d6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="772" cy="208" r="3.5" fill="#a2f5d6"/>
+      <circle cx="807" cy="197" r="3.5" fill="#a2f5d6"/>
+      <circle cx="807" cy="219" r="3.5" fill="#a2f5d6"/>
+      <text x="789" y="245" text-anchor="middle" fill="#c8f7e7" font-size="15" letter-spacing="1">ROUTER</text>
+
+      <rect x="982" y="119" width="142" height="58" rx="10" fill="#19272a" stroke="#5c757b"/>
+      <circle cx="1001" cy="139" r="4" fill="#f6bf85"/>
+      <text x="1015" y="144" fill="#ecf3f2" font-size="15">PRIMARY</text>
+      <text x="1001" y="162" fill="#b4c6c8" font-size="12">TEMPORARY ERROR</text>
+
+      <rect x="982" y="265" width="142" height="58" rx="10" fill="#17312f" stroke="#8fefcd"/>
+      <circle cx="1001" cy="285" r="4" fill="#a2f5d6"/>
+      <text x="1015" y="290" fill="#eefcf7" font-size="15">FALLBACK</text>
+      <text x="1001" y="308" fill="#b4eada" font-size="12">STREAM RESUMED</text>
+    </g>
+  </g>
+  <rect x=".5" y=".5" width="1199" height="429" rx="23.5" fill="none" stroke="#527073"/>
+</svg>

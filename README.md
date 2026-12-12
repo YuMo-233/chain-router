@@ -1,31 +1,80 @@
-# chain_router
+# Chain Router
 
-纯 Python 标准库实现的 OpenAI 兼容路由网关（无任何第三方依赖）。
-多个上游供应商 + 多个模型组成「路由组」，客户端请求组名，网关按顺序试成员、
-自动冷却坏成员、自动换人、自动重试，并把思考字段规范化后转发。
+**上游模型限流、超时，或者回答到一半断了？Chain Router 自动重试或切到备用模型。**
+
+客户端只配一个地址和一个组名，背后可以接多个供应商。断流满足接手条件时，备用模型能从已发出的正文接着写。
+
+![Chain Router 将请求从出现临时故障的首选模型切换到备用模型](docs/images/chain-router.svg)
+
+<p align="center">
+  <img src="docs/images/badges.svg" width="430" alt="Python · OpenAI 兼容 API · 可选 Anthropic Messages">
+  <a href="LICENSE"><img src="docs/images/mit.svg" width="120" alt="MIT 许可证"></a>
+</p>
+
+<p align="center">
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#管理界面">界面</a> ·
+  <a href="#主要功能">功能</a> ·
+  <a href="#配置">配置</a> ·
+  <a href="开发文档.md">开发文档</a>
+</p>
 
 ## 快速开始
 
+OpenAI 兼容入口使用 Python 标准库。下载仓库后，用下面的命令启动。
+
 ```bash
-python chain_router.py          # 默认 127.0.0.1:18800，首次启动会弹浏览器
-python chain_router.py --port 18800 --no-browser
+python chain_router.py
 ```
 
-- 管理页：`http://127.0.0.1:18800/`
-- OpenAI 兼容接口：`http://127.0.0.1:18800/v1/chat/completions`（用 `listen_key` 鉴权）
-- Windows 可双击 `启动.bat` / `重启.bat`
+1. 首次运行会生成 `config.json` 和随机的接口口令。填好供应商的 `base`、`key` 和路由组里的模型名，再运行一次。
+2. 打开管理页 `http://127.0.0.1:18800/`。Windows 也可以双击 [启动.bat](启动.bat)，命令行可加 `--no-browser` 跳过打开浏览器。
+3. 客户端按下表填写。客户端的模型名填**路由组名**，例如 `demo`，切换上游时客户端配置可以继续用。
+
+| 客户端设置 | 填写内容 |
+| --- | --- |
+| OpenAI 兼容 Base URL | `http://127.0.0.1:18800/v1` |
+| API Key | `config.json` 里的 `listen_key` |
+| 模型名 | 路由组名或别名，例如 `demo` |
+
+<details>
+<summary>使用 Anthropic Messages</summary>
+
+```bash
+python -m pip install "any-llm-sdk[anthropic,openai]"
+```
+
+用同一个 Python 环境启动网关。Anthropic 客户端的 Base URL 填 `http://127.0.0.1:18800`，请求会走 `/v1/messages`。若**上游供应商**使用 Anthropic 协议，在对应供应商的配置中加 `"protocol": "anthropic"`。
+
+</details>
+
+## 管理界面
+
+![Chain Router 实际管理页，展示两个路由组、成员状态和成功调用数，全部使用演示数据](docs/images/dashboard.webp)
+
+在页面里拖动成员调整优先级，按组停用或临时置顶模型，也能发测试请求、测速和查调用记录。截图由本地网关搭配假上游生成。
+
+## 主要功能
+
+| 功能 | 网关会做什么 |
+| --- | --- |
+| 🔀 路由与回切 | 把多个供应商的模型排成一条链。按健康状态重试、冷却和切换，优先成员恢复后可以回切。 |
+| ⚡ 流式接手 | 遇到临时断流时，可保留已发正文并交给下一个成员接续。残缺的工具调用留在网关内，已经交付的工具调用受重放保护。 |
+| 🚦 并发与测速 | 自动学习成员的并发上限，记录手动测速和真实调用的速度。 |
+| 💭 思考字段 | 识别 `<think>` 等标签，清理 DSML 残片，统一思考字段。 |
+| 🔎 调用记录与取证 | 查看成员尝试明细和历史。可按 `x-router-request-id` 对照断流事件，取证文件只保存元数据和分片指纹。 |
 
 ## 配置
 
-首次启动没有 `config.json` 时会自动生成一份示例（内容中性，照着改成你的上游即可）：
+下面定义了一个 `demo` 路由组，先尝试上游 A，再尝试上游 B。把示例地址、密钥和模型名替换成你自己的值。
 
 ```json
 {
   "listen_port": 18800,
-  "listen_key": "sk-my-router",
+  "listen_key": "替换为你的接口口令",
   "providers": {
     "provider-a": {"base": "https://api.example-a.com/v1", "key": "", "label": "上游 A"},
-    "local":      {"base": "http://127.0.0.1:8000/v1", "key": "", "label": "本机服务"}
+    "provider-b": {"base": "https://api.example-b.com/v1", "key": "", "label": "上游 B"}
   },
   "chains": {
     "demo": ["provider-a/model-x", "provider-b/model-y"]
@@ -34,47 +83,19 @@ python chain_router.py --port 18800 --no-browser
 }
 ```
 
-改完保存即可——配置文件支持热重载，不用重启。
+> **密钥与配置**　`config.json` 含密钥，由 `.gitignore` 排除。供应商和路由配置保存后会热重载，改监听端口要重启服务。Windows 可用 [重启.bat](重启.bat)。
 
-**`config.json` 含真实密钥，已在 `.gitignore` 排除，不要提交。**
+## 开发与测试
 
-## 主要功能
-
-- **路由组与换人**：一个组名背后是一条成员链，失败自动换下一个，支持别名（`gpt-4o` → 组名）
-- **健康与冷却**：按错误类型（额度/限流/超时/断流…）冷却坏成员，恢复后自动回切
-- **并发上限学习**：撞车后自动记住这家最多同时跑几个，存 `runtime/concurrency.json`
-- **测速**：手动测速存 `runtime/speed.json`；平时没测过也会从真实流量自动算（样本不足时回落到快照并标注「旧数据」）
-- **成员快照**：每个成员保留最近 50 条成功记录（含夹杂的失败详情），长期不用的模型也能恢复速度记忆；点成员名可看完整历史（分页）
-- **思考字段规范化**：`<think>` 分离、DSML 残片清理、reasoning_content 收敛
-- **运行日志页签**：终端里滚出来的字在网页上也能看（只存内存，重启清空）
-
-## 目录结构
-
-```
-chain_router.py      入口（一行转发）
-router/              全部实现
-  state.py             全局态单点
-  core.py              日志/组解析/错误识别/上游请求
-  thinking.py          思考字段处理链
-  health.py            冷却/并发/健康
-  speed.py             测速
-  members.py           成员快照
-  config.py            配置加载/热重载/规范化
-  server.py            HTTP Handler + 全部端点
-  page.py              管理页（单文件 HTML+JS）
-runtime/             运行产物（gitignore）：calls.jsonl / members.json /
-                     speed.json / concurrency.json / backups/
-tests/               冒烟测试（python -I tests/测试_xxx.py 或 node tests/测试_xxx.js）
-docs/adr/            架构决策记录
-CONTEXT.md           领域词汇表
-开发文档.md           给后续接手者的项目说明书（读这页就能开工）
-```
-
-## 测试
+- [`chain_router.py`](chain_router.py) 是启动入口，[`router/`](router/) 包含网关和管理页。
+- [`tests/`](tests/) 包含各自独立运行的回归脚本，`runtime/` 保存本地运行记录。
+- [开发文档](开发文档.md) · [项目词汇](CONTEXT.md) · [架构决策](docs/adr/)
 
 ```bash
-python -I tests/测试_调用记录.py        # 每个文件独立可跑，全绿为过
+python -I tests/测试_断流接手.py
 node tests/测试_分页.js
 ```
 
-详见 `开发文档.md` 第九节「冒烟测试要点」。
+## 许可证
+
+Chain Router 使用 [MIT 许可证](LICENSE)。管理页随附的 SortableJS 保留其[原始许可证](router/vendor/SortableJS.LICENSE.txt)。
