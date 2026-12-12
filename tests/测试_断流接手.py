@@ -130,7 +130,9 @@ class RecoveryTest(unittest.TestCase):
         path = '/v1/messages' if messages else '/v1/chat/completions'
         req = urllib.request.Request(self.url + path, data=json.dumps(body).encode(),
                                      headers={'Authorization': 'Bearer test', 'Content-Type': 'application/json'})
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        # 首次调用 Messages 入口会加载协议转换依赖，测试客户端要等它加载完。
+        with urllib.request.urlopen(req, timeout=45 if messages else 20) as resp:
+            self.request_id = resp.headers.get('x-router-request-id')
             raw = resp.read().decode()
         self.calls = [self.up.calls.get(k, []) for k in models]
         self.assertNotIn('HTTP/1.', raw)
@@ -169,6 +171,9 @@ class RecoveryTest(unittest.TestCase):
     def test_tool_error(self):
         self.request([[frame(SAID), PART, RESET], [PART, RESET]])
         self.check_tool()
+        events = self.trace('model request failed: read ECONNRESET', '{"city":"断', 'weather')
+        self.assertEqual(sum(e['event'] == 'error' and e['stage'] == 'upstream' for e in events), 2)
+        self.assertEqual(sum(e['event'] == 'error' and e['stage'] == 'downstream' for e in events), 0)
         self.assertEqual(list(map(len, self.calls)), [2, 1, 0])
 
     def test_empty_wake(self):
@@ -279,6 +284,11 @@ class RecoveryTest(unittest.TestCase):
         self.request([[*chunks, frame(reasoning_content='再检查场景'), *chunks, *FULL]])
         self.check_tool(''.join(TEXT_RUNS[0]))
         self.assertEqual(list(map(len, self.calls)), [1, 0, 0])
+        events = self.trace('再检查场景')
+        fingerprints = {stage: [f['fp'] for e in events if e['stage'] == stage
+                                for f in e.get('fragments', []) if f['kind'] == 'text']
+                        for stage in ('upstream', 'downstream')}
+        self.assertEqual(fingerprints['upstream'], fingerprints['downstream'] * 2)
 
     def test_exact_replay_without_separator(self):
         chunks = [frame(text) for text in TEXT_RUNS[1]]
@@ -316,6 +326,76 @@ class RecoveryTest(unittest.TestCase):
                        frame('检查完成。', finish='stop'), DONE]])
         self.assertFalse(self.errors)
         self.assertEqual(self.text, ''.join(TEXT_RUNS[2]) + '<think>继续检查</think>检查完成。')
+
+    def trace(self, *private_strings):
+        self.assertTrue(self.request_id)
+        raw = (self.root / 'runtime' / 'stream-trace.jsonl').read_text(encoding='ascii')
+        rows = [r for r in map(json.loads, raw.splitlines()) if r['id'] == self.request_id]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row['dropped_events'], 0)
+        self.assertEqual([e['seq'] for e in row['events']], list(range(1, len(row['events']) + 1)))
+        for private in private_strings:
+            for ascii_only in (True, False):
+                self.assertNotIn(json.dumps(private, ensure_ascii=ascii_only)[1:-1], raw)
+        return row['events']
+
+    def test_trace_reset_and_replay_without_payload(self):
+        chunks = ['不要记录的正文甲', '不要记录的正文乙', '不要记录的正文丙。']
+        thought = 'private-thinking-canary'
+        extra = '这里是接手后的答案。'
+        self.request([[*(frame(s) for s in chunks), RESET_SOCKET]],
+                     [[*(frame(s) for s in chunks), frame(reasoning_content=thought),
+                       frame(extra, finish='length'), DONE]])
+        self.assertEqual(self.text, ''.join(chunks) + extra)
+        events = self.trace(*chunks, thought, extra, '查天气')
+        self.assertIn(self.request_id, (self.root / 'runtime' / 'calls.jsonl').read_text(encoding='utf-8'))
+        self.assertEqual([e['dispatch'] for e in events if e['event'] == 'dispatch'], [1, 2])
+        self.assertTrue(any(e.get('cause') == 'connection_reset' for e in events))
+        self.assertTrue(any(e.get('action') == 'continue' for e in events))
+        self.assertTrue(any(e['event'] == 'continuation_echo_removed' for e in events))
+        self.assertTrue(any(e.get('finish') == 'length' for e in events))
+
+        def fingerprints(stage, dispatch):
+            return [f['fp'] for event in events if event['stage'] == stage and event['dispatch'] == dispatch
+                    for f in event.get('fragments', []) if f['kind'] == 'text']
+
+        self.assertEqual(fingerprints('upstream', 1), fingerprints('upstream', 2)[:3])
+        self.assertEqual(fingerprints('downstream', 1), fingerprints('upstream', 1))
+        self.assertEqual(fingerprints('downstream', 2), fingerprints('upstream', 2)[3:])
+
+    def test_trace_native_protocol_translation(self):
+        config = self.root / 'config.json'
+        original = config.read_bytes()
+        self.addCleanup(config.write_bytes, original)
+        cfg = json.loads(original)
+        cfg['providers']['fake']['protocol'] = 'anthropic'
+        cfg['chain_timeout'] = 35
+        config.write_text(json.dumps(cfg), encoding='utf-8')
+        private = '协议转换取证专用正文'
+        canary = 'private-tool-input-canary'
+        self.request([[
+            {'type': 'message_start', 'message': {
+                'id': 'msg_test', 'type': 'message', 'role': 'assistant', 'model': 'fake',
+                'content': [], 'usage': {'input_tokens': 10, 'output_tokens': 0}}},
+            {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}},
+            {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': private}},
+            {'type': 'content_block_stop', 'index': 0},
+            {'type': 'content_block_start', 'index': 1,
+             'content_block': {'type': 'tool_use', 'id': 'tool_private', 'name': 'weather', 'input': {}}},
+            {'type': 'content_block_delta', 'index': 1,
+             'delta': {'type': 'input_json_delta', 'partial_json': json.dumps({'city': canary})}},
+            {'type': 'content_block_stop', 'index': 1},
+            {'type': 'message_delta', 'delta': {'stop_reason': 'tool_use'}, 'usage': {'output_tokens': 15}},
+            {'type': 'message_stop'},
+        ]], messages=True)
+        events = self.trace(private, canary, 'weather', 'tool_private', 'msg_test')
+        text_rows = [(e['stage'], f['fp']) for e in events for f in e.get('fragments', []) if f['kind'] == 'text']
+        self.assertEqual([stage for stage, _ in text_rows],
+                         ['upstream', 'after_upstream_translation', 'before_client_translation', 'downstream'])
+        self.assertEqual(len({fp for _, fp in text_rows}), 1)
+        self.assertTrue(any(e.get('finish') == 'tool_calls' for e in events if e['stage'] == 'downstream'))
+        self.assertTrue(any(f['kind'] == 'tool_input' for e in events for f in e.get('fragments', [])))
 
 
 if __name__ == '__main__':

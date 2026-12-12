@@ -23,6 +23,7 @@ from . import state
 from .core import *
 from .thinking import *
 from .recovery import StreamRecovery, TextReplay, ToolBatch
+from .stream_trace import StreamTrace, transport_failure
 from .thinking import _tag_prefix_len, _tag_prefix_len_any
 from . import anthropic_compat
 from .health import *
@@ -223,15 +224,22 @@ class Handler(BaseHTTPRequestHandler):
         # Anthropic 客户端的流式响应：先把 OpenAI SSE 帧翻成 Anthropic 事件，
         # 再写出去。translater 收到 [DONE] 时会自己补 message_delta + message_stop。
         tr = getattr(self, "_anthropic_translator", None)
+        trace = getattr(self, '_stream_trace', None) if not comment else None
         if tr is not None and data and not comment:
+            if trace is not None:
+                trace.output('before_client_translation', data)
             data = tr.feed(data)
         try:
             with self._response_lock:
                 self.wfile.write(data)
                 self.wfile.flush()
-        except _WRITE_GONE:
+        except _WRITE_GONE as exc:
+            if trace is not None:
+                trace.event('downstream', 'write_error', cause=transport_failure(exc))
             self.close_connection = True
             raise ClientGone()
+        if trace is not None:
+            trace.output('downstream', data)
 
     def client_gone(self, trust_half_close=True):
         """
@@ -267,7 +275,11 @@ class Handler(BaseHTTPRequestHandler):
                 headers.setdefault("Access-Control-Allow-Origin", "*")
                 headers.setdefault("Access-Control-Expose-Headers",
                                    "x-router-used, x-router-tries, x-router-chain, "
-                                   "x-router-error-kind, Retry-After")
+                                   "x-router-request-id, x-router-error-kind, Retry-After")
+                trace = getattr(self, '_stream_trace', None)
+                if trace is not None:
+                    headers['x-router-request-id'] = trace.request_id
+                    trace.event('downstream', 'http_status', status=code)
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(raw)))
@@ -1170,15 +1182,26 @@ class Handler(BaseHTTPRequestHandler):
                              % (float(CONFIG.get("queue_timeout") or 30),
                                 CONFIG.get("max_concurrency") or 64), None, {"retry_after": 1},
                              "transient")
+        trace = None
+        outcome = 'exception'
         try:
             # 接单就亮：拿到执行槽立刻登记一行进行中，finally 里随请求一起撤掉。
             self.live_id = live_begin(bool(body.get("stream")))
+            if body.get('stream'):
+                trace = StreamTrace(self.live_id, 'anthropic' if self._anthropic_mode else 'openai')
+            self._stream_trace = trace
             self.chat(body)
+            outcome = 'returned'
         except ClientGone:
+            outcome = 'client_disconnected'
             self.close_connection = True
         finally:
+            self._stream_trace = None
             live_end(getattr(self, "live_id", None))
             SLOTS.release()
+            if trace is not None:
+                trace.event('request', outcome)
+                trace.finish()
 
     def run_test(self):
         # 页面测试也占并发槽：以前绕过 SLOTS，max_concurrency 满了测试还能
@@ -1820,6 +1843,10 @@ class Handler(BaseHTTPRequestHandler):
                         t0 = time.time()
                         exc = None
                         recovery.action = None
+                        trace = self._stream_trace
+                        if trace is not None:
+                            trace.attempt = self.tries
+                            trace.event('router', 'attempt_start')
                         try:
                             ok, reason, kind = (self.try_stream(member, body) if stream
                                                 else self.try_plain(member, body))
@@ -1833,6 +1860,9 @@ class Handler(BaseHTTPRequestHandler):
                             ok = False
                             kind, _ = classify_exc(e)
                             reason = explain(e)
+                        if trace is not None:
+                            trace.event('router', 'attempt_end', ok=ok and not self.truncated,
+                                        action=recovery.action or 'none', error_kind=kind or None)
                         if recovery.action in ('wake', 'handoff', 'continue'):
                             # 每次派发都用独立的流解析器。只有已发正文和交付状态跨尝试保留。
                             body = recovery.request_body(body_base)
@@ -2331,7 +2361,7 @@ class Handler(BaseHTTPRequestHandler):
         一个字都没发（d_out 为空），所以补一条 user 提示是安全的。"""
         wb = dsml_wake_body(body, said)
         try:
-            resp = upstream(member, wb, True, budget=self.budget(), cfg=cfg)
+            resp = upstream(member, wb, True, budget=self.budget(), cfg=cfg, trace=self._stream_trace)
             read_timeout(resp, wait0)
             return resp
         except Exception as e:
@@ -2365,6 +2395,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def try_stream(self, member, body):
         recovery = self.recovery
+        trace = self._stream_trace
         cont_tail = recovery.prefix or None
         replay = TextReplay()
         log("试 %s（流式）" % member)
@@ -2473,7 +2504,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Connection", "close")
                     self.send_header("Access-Control-Allow-Origin", "*")
                     self.send_header("Access-Control-Expose-Headers",
-                                     "x-router-used, x-router-tries, x-router-chain")
+                                     "x-router-used, x-router-tries, x-router-chain, x-router-request-id")
+                    if trace is not None:
+                        self.send_header('x-router-request-id', trace.request_id)
                     for key, value in self.trace_headers(member).items():
                         self.send_header(key, value)
                     self.end_headers()
@@ -2481,6 +2514,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ClientGone("发送响应头时客户端断开") from exc
                 self.close_connection = True
                 self.headers_sent = True
+                if trace is not None:
+                    trace.event('downstream', 'http_status', status=200)
 
         def begin_stream():
             nonlocal started, buf
@@ -2498,6 +2533,8 @@ class Handler(BaseHTTPRequestHandler):
             held = "".join(cont_hold)
             rest = recovery.trim_echo(held)
             cont_cut = len(held) - len(rest)
+            if trace is not None and cont_cut:
+                trace.event('router', 'continuation_echo_removed', chars=cont_cut)
             cont_hold = []
             if rest:
                 # 不能用 rest.strip():纯空白的续写开头也是正文，丢了下游会少一段
@@ -2525,6 +2562,8 @@ class Handler(BaseHTTPRequestHandler):
             held_since = None
             begin_stream()
             recovery.delivered = True
+            if trace is not None:
+                trace.event('router', 'tool_delivery', frames=len(batch.frames))
             for frame in batch.frames:
                 self.write(frame)
             batch.frames.clear()
@@ -2583,6 +2622,8 @@ class Handler(BaseHTTPRequestHandler):
                 log("整组快到期，不再唤醒，直接收场")
                 return False
             woke += 1
+            if trace is not None:
+                trace.event('router', 'dsml_wake')
             log("%s 整轮只有 DSML 残片（%d 个标记），唤醒一次让它接着说"
                 % (member, d_flt.dropped))
             try:
@@ -2625,7 +2666,7 @@ class Handler(BaseHTTPRequestHandler):
         if tc_hold_on or recovery.error:
             threading.Thread(target=keep_stream_alive, daemon=True, name="sse-heartbeat").start()
         try:
-            resp = upstream(member, body, True, budget=self.budget(), cfg=cfg)
+            resp = upstream(member, body, True, budget=self.budget(), cfg=cfg, trace=trace)
             read_timeout(resp, wait0)
             while True:
                 if client_left.is_set():
@@ -2637,6 +2678,8 @@ class Handler(BaseHTTPRequestHandler):
                 #  · 已到期   → 立刻收手：没出过字就换人，出过字就按断流收尾。
                 remain = hard_end - time.time()
                 if remain <= 0:
+                    if trace is not None:
+                        trace.event('router', 'deadline', scope='member_or_chain')
                     if not started and not batch.frames and not cont_hold:
                         return False, "整轮 %ds 没出字" % int(total), "transient"
                     # 消息报真实耗时而不是 total：出字流畅的成员会续期，到点
@@ -2657,6 +2700,8 @@ class Handler(BaseHTTPRequestHandler):
                         # 本次读超时用的是整轮剩余预算，回到上面的整轮收尾。
                         hard_end = time.time()
                         continue
+                    if trace is not None:
+                        trace.event('upstream', 'read_error', cause='timeout')
                     # 读超时：注意 http.client 的坑——socket 一旦超时，这条连接就废了，
                     # 再读只会抛 OSError「cannot read from timed out object」，
                     # 所以这里没有「再等等」的余地。没出过字就换人；出过字就按
@@ -2666,6 +2711,8 @@ class Handler(BaseHTTPRequestHandler):
                     log("流式读超时，连接不可再读，按断流收尾")
                     break
                 except (http.client.HTTPException, OSError) as e:
+                    if trace is not None:
+                        trace.event('upstream', 'read_error', cause=transport_failure(e))
                     # 上游把连接掰断（RST / IncompleteRead / chunked 解码炸）：这和
                     # 「读完了却没收到 finish 帧」是同一件事——话只说了一半。以前它
                     # 一路逃到主循环，而主循环在「头已发」时既不能原地重试也不能
@@ -2677,6 +2724,8 @@ class Handler(BaseHTTPRequestHandler):
                     log("上游连接中断（%s），按断流收尾" % e.__class__.__name__)
                     break
                 if not line:
+                    if trace is not None and trace.upstream_protocol == 'openai':
+                        trace.event('upstream', 'eof')
                     # 上游没发 [DONE] 就断：先看要不要唤醒，不唤醒再往下收场
                     if dsml_wake_now():
                         continue
@@ -2696,7 +2745,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not line.startswith(b"data:"):
                     continue
                 chunk = line[5:].strip()
+                if trace is not None:
+                    trace_stage = ('after_upstream_translation' if trace.upstream_protocol == 'anthropic'
+                                   else 'upstream')
                 if chunk == b"[DONE]":
+                    if trace is not None:
+                        trace.frame(trace_stage, chunk)
                     saw_finish = True
                     emit_body(replay.flush())
                     cont_release()
@@ -2739,8 +2793,12 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     obj = json.loads(chunk)
                 except Exception:
-                    log("上游有一帧不是合法 JSON，已跳过：%s" % chunk[:60])
+                    if trace is not None:
+                        trace.event(trace_stage, 'invalid_frame', bytes=len(chunk))
+                    log("上游有一帧不是合法 JSON，已跳过（%d 字节）" % len(chunk))
                     continue
+                if trace is not None:
+                    trace.frame(trace_stage, chunk, obj)
                 # 流里塞 error：这是上游明确说自己错了，比任何文本猜测都可靠
                 if isinstance(obj, dict) and obj.get("error"):
                     err = obj["error"]
@@ -3049,6 +3107,8 @@ class Handler(BaseHTTPRequestHandler):
         emit_body(replay.flush())
         cont_release()
         if replay.discarded:
+            if trace is not None:
+                trace.event('router', 'same_stream_replay_removed', segments=replay.discarded)
             log("%s 跳过 %d 段逐帧重放的正文" % (member, replay.discarded))
         if started:
             if d_flt.dropped:

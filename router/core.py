@@ -22,6 +22,7 @@ from .state import *
 from . import state        # 亲和表 AFFINITY 要跨函数就地读写，用模块属性引用
 from . import members      # 成员快照：每条成功真实流量顺手记一份
 from . import anthropic_compat  # protocol="anthropic" 的供应商要翻请求/响应
+from .stream_trace import transport_failure
 
 def _raw_add(ts, msg, kind):
     """把一行塞进网页镜像用的环形缓冲。序号单调递增，页面按序号增量拉。"""
@@ -1201,7 +1202,7 @@ def member_timeout(member, cfg=None):
 NO_STREAM_OPTIONS = set()
 
 
-def upstream(member, body, stream, budget=None, cfg=None):
+def upstream(member, body, stream, budget=None, cfg=None, trace=None):
     # cfg 是这个请求进入时的配置快照：中途在页面上保存新配置，
     # 不能把正在跑的这次请求换成另一套 base/key/超时。
     cfg = cfg if cfg is not None else CONFIG
@@ -1256,8 +1257,23 @@ def upstream(member, body, stream, budget=None, cfg=None):
     if budget:
         # 整组只剩 20 秒了，就别让这一个成员独占整个请求超时
         wait = max(2, min(wait, budget))
+    def open_response(request):
+        if trace is None:
+            return urllib.request.urlopen(request, timeout=wait)
+        trace.connect('anthropic' if is_anthropic else 'openai')
+        try:
+            response = urllib.request.urlopen(request, timeout=wait)
+        except urllib.error.HTTPError as exc:
+            trace.event('upstream', 'http_status', status=exc.code)
+            raise
+        except (OSError, http.client.HTTPException) as exc:
+            trace.event('upstream', 'connect_error', cause=transport_failure(exc))
+            raise
+        trace.event('upstream', 'http_status', status=response.status)
+        return response
+
     try:
-        resp = urllib.request.urlopen(req, timeout=wait)
+        resp = open_response(req)
     except urllib.error.HTTPError as e:
         body_bytes = _http_body(e)
         # 只有我们主动加的 stream_options 才会触发自动去掉重发
@@ -1271,11 +1287,11 @@ def upstream(member, body, stream, budget=None, cfg=None):
                 headers=headers,
                 method="POST",
             )
-            resp = urllib.request.urlopen(req, timeout=wait)
+            resp = open_response(req)
         else:
             raise
     if is_anthropic:
-        return _AnthropicRespWrapper(resp, stream, model)
+        return _AnthropicRespWrapper(resp, stream, model, trace)
     return resp
 
 
@@ -1286,10 +1302,11 @@ class _AnthropicRespWrapper:
     关键：read_timeout(resp, ...) 会写 resp.fp.raw._sock，所以把 fp 等属性透传。
     """
 
-    def __init__(self, resp, stream, model):
+    def __init__(self, resp, stream, model, trace=None):
         self._resp = resp
         self._stream = stream
         self._model = model
+        self._trace = trace
         self._buf = b""          # 非流式：翻译后的完整 JSON 缓冲
         self._eof = False
         self._pending = []       # 流式：翻译后待发的 SSE 帧队列
@@ -1348,6 +1365,8 @@ class _AnthropicRespWrapper:
                 return b""
             line = self._resp.readline()
             if not line:
+                if self._trace is not None:
+                    self._trace.event('upstream', 'eof')
                 # 上游断连。分两种：
                 #   ① 见过收尾帧（_seen_finish）→ 这是真正常结束，补 [DONE] 收场。
                 #   ② 没见过收尾帧 → 半截断连。绝不能补 [DONE]，否则上层 saw_finish
@@ -1373,6 +1392,11 @@ class _AnthropicRespWrapper:
                 d = json.loads(payload)
             except Exception:
                 d = {}
+                if self._trace is not None:
+                    self._trace.event('upstream', 'invalid_frame', bytes=len(payload))
+            else:
+                if self._trace is not None:
+                    self._trace.frame('upstream', payload, d)
             # 记住「上游确实给了收尾」：message_stop，或 message_delta 里带了非空
             # stop_reason（tool_use/end_turn/max_tokens…）。EOF 分支据此区分
             # 「正常说完」与「半截断连」——后者绝不能补 [DONE] 伪装成正常收尾。
