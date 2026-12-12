@@ -22,6 +22,7 @@ from .state import *
 from . import state
 from .core import *
 from .thinking import *
+from .recovery import StreamRecovery, TextReplay, ToolBatch
 from .thinking import _tag_prefix_len, _tag_prefix_len_any
 from . import anthropic_compat
 from .health import *
@@ -185,10 +186,17 @@ def group_concur(rows):
 _WRITE_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
                socket.timeout, TimeoutError, OSError)
 
+TOOL_HEARTBEAT_DELAY = 8.0
+HEARTBEAT_INTERVAL = 5.0
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "chain-router/1.2"
+
+    def setup(self):
+        super().setup()
+        self._response_lock = threading.RLock()
 
     def handle(self):
         # 客户端休眠、强杀、拔网线，都会留下半开连接。一个连接一个线程，
@@ -211,15 +219,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def write(self, data):
+    def write(self, data, *, comment=False):
         # Anthropic 客户端的流式响应：先把 OpenAI SSE 帧翻成 Anthropic 事件，
         # 再写出去。translater 收到 [DONE] 时会自己补 message_delta + message_stop。
         tr = getattr(self, "_anthropic_translator", None)
-        if tr is not None and data:
+        if tr is not None and data and not comment:
             data = tr.feed(data)
         try:
-            self.wfile.write(data)
-            self.wfile.flush()
+            with self._response_lock:
+                self.wfile.write(data)
+                self.wfile.flush()
         except _WRITE_GONE:
             self.close_connection = True
             raise ClientGone()
@@ -358,6 +367,10 @@ class Handler(BaseHTTPRequestHandler):
             # 于是明明说了"60 秒后再来"，客户端还是立刻重试。
             if extra.get("retry_after"):
                 headers["Retry-After"] = str(int(extra["retry_after"]))
+        if getattr(self, "headers_sent", False):
+            self.recovery.error = self.recovery.error or body
+            self.finish_truncated()
+            return
         self.send_json(code, body, headers=headers)
 
     def _anthropic_error(self, code, msg, kind=""):
@@ -1608,13 +1621,13 @@ class Handler(BaseHTTPRequestHandler):
         # 拿次数去报会变成"试了 3 个"其实只碰过 1 个成员。
         self.tries_member = 0
         self.truncated = False    # 流没跑完（上游断在半截 / 以错误帧收场）——真截断
-        # 响应头是否已经发给客户端。一旦发出，这个请求就只能走"不可重来"那条路：
-        # 不能再进 try_stream 写第二个 200，也不能换人重放。和 truncated 分开，
-        # 是因为"头已发"比"内容不完整"更早成立（正常流式成功也是头已发）。
+        # 发头后只允许在同一条 SSE 流内接手。工具一旦交付，整个请求禁止重放。
         self.headers_sent = False
         self.stream_error = None   # 上游在流里报的错，原样转给客户端
         self.stream_error_kind = ""  # keep-alive 下 Handler 实例跨请求复用，不重置会把上一请求的记账类型带过来
         self._dsml_woke = False    # 同上：DSML 唤醒每请求最多一次
+
+        self.recovery = StreamRecovery()
         self.last_tok = 0          # 本轮成功时上游报的输出 token 数（写进调用记录供自动测速）
         self.last_est = False      # 那个 token 数是上游给的还是我们自己估的
         # 首字等待（秒）：真实请求里第一个「真正发给客户端」的字节到达的时间
@@ -1721,6 +1734,8 @@ class Handler(BaseHTTPRequestHandler):
         no_hope = False        # 组里只剩死局（额度真尽/key 坏/模型没了…），等也不会好
         dead_set = {}          # 本轮已确认「换谁都没用」的成员（余额/鉴权/模型/请求）
         fired_any = 0          # 整个请求一共真打出去几次（跨轮计数）
+        recovery = self.recovery
+        body_base = body
         last_request = None    # 上游说"你这个请求本身不行"时记下来，最后再透给客户端
         last_kind = ""         # 最后一次失败的类别，决定最后回给客户端的错误形状
         while True:
@@ -1756,7 +1771,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 这个"自己没给够时间"造成的超时记成它坏了、冻它一下——这是最冤的一种。
                 # 「至少放过一个」（fired_any==0）是防呆：总时限设得比耐心值还小时，
                 # 不能让请求一个都不试就直接报错。
-                if self.deadline and fired_any > 0:
+                if self.deadline and fired_any > 0 and not recovery.error:
                     left = self.deadline - time.time()
                     need = member_timeout(member, cfg)["silent" if stream else "plain_first"]
                     if left < need:
@@ -1791,6 +1806,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 连打这个成员好几次。次数 0 = 关掉，退回「一抖就换人」的老行为。
                 inline_total, inline_wait = inline_retry_policy(cfg)
                 attempt_no = 0
+                waking = False
                 try:
                     while True:
                         attempt_no += 1
@@ -1803,6 +1819,7 @@ class Handler(BaseHTTPRequestHandler):
                             self.tries_member += 1
                         t0 = time.time()
                         exc = None
+                        recovery.action = None
                         try:
                             ok, reason, kind = (self.try_stream(member, body) if stream
                                                 else self.try_plain(member, body))
@@ -1816,6 +1833,32 @@ class Handler(BaseHTTPRequestHandler):
                             ok = False
                             kind, _ = classify_exc(e)
                             reason = explain(e)
+                        if recovery.action in ('wake', 'handoff', 'continue'):
+                            # 每次派发都用独立的流解析器。只有已发正文和交付状态跨尝试保留。
+                            body = recovery.request_body(body_base)
+                            if recovery.action == 'wake':
+                                self.attempts.append({'member': member, 'ok': False,
+                                                      'kind': kind, 'why': reason,
+                                                      'ms': int((time.time() - t0) * 1000)})
+                                if self.client_gone():
+                                    raise ClientGone('工具唤醒前客户端已断开')
+                                if self.deadline and time.time() >= self.deadline:
+                                    timed_out = True
+                                    break
+                                log('%s 工具尚未交付，丢弃残片，唤醒一次' % member)
+                                waking = True
+                                continue
+                            log('%s 断流，保留已发正文 %d 字，换人接手' % (member, len(recovery.prefix)))
+                        elif not ok and recovery.delivered:
+                            # 交付后的解析或连接异常也不能进入通用重试路径。
+                            self.stream_error_kind = kind
+                            self.stream_error = {'message': clean_reason(reason), 'type': 'server_error',
+                                                 'code': 'upstream_error'}
+                            recovery.error = {'error': self.stream_error}
+                            self.truncated = ok = True
+                        elif waking and not ok and not recovery.prefix:
+                            # 纯工具轮唤醒连不上或返回空流，下一位只拿原始请求。
+                            body = body_base
                         if ok:
                             if self.truncated:
                                 # 内容发出去了，但只发了一半（或以错误帧收场）。这一次没法
@@ -1835,6 +1878,7 @@ class Handler(BaseHTTPRequestHandler):
                                           "member": member, "result": "截断",
                                           "ms": int((time.time() - t0) * 1000), "ask": ask, "sess": sess,
                                           "ok": False, "attempts": self.attempts})
+                                self.finish_truncated()
                                 return
                             HEALTH.settle(member, True, tok=tok, cfg=self.cfg, inflight=inf0)
                             record_affinity(sess + "\x00" + group, member)
@@ -1844,7 +1888,10 @@ class Handler(BaseHTTPRequestHandler):
                             row_ok = {"time": time.strftime("%H:%M:%S"), "id": getattr(self, "live_id", None),
                                       "group": group,
                                       "member": member,
-                                      "result": "成功（已裁剪重试）" if trimmed else "成功",
+                                      "result": ("成功（工具唤醒）" if waking else
+                                                 "成功（断流重试）" if recovery.woke else
+                                                 "成功（断流续写）" if recovery.hops else
+                                                 "成功（已裁剪重试）" if trimmed else "成功"),
                                       "ms": int((time.time() - t0) * 1000), "ask": ask, "sess": sess,
                                       "ok": True, "attempts": self.attempts}
                             # 自动测速读的就是这些行：有 token 数才算得出 tps
@@ -1886,7 +1933,7 @@ class Handler(BaseHTTPRequestHandler):
                                 break
                         retry_affordable = retry_fits(self.deadline, inline_wait, nxt_need)
                         if (kind in SOFT_KINDS and attempt_no <= inline_total
-                                and not self.headers_sent and not over_deadline
+                                and not recovery.error and not self.headers_sent and not over_deadline
                                 and retry_affordable):
                             if exc is not None and isinstance(exc, urllib.error.HTTPError):
                                 try:
@@ -1953,9 +2000,10 @@ class Handler(BaseHTTPRequestHandler):
                             # 超长：裁历史降级重试（LiteLLM trim_messages 同思路）。
                             # system 与尾部工具链保留，中段从头丢。裁一次就够——
                             # 再超就是真放不下，别无限裁
-                            nb = trim_messages_to_budget(body)
+                            nb = trim_messages_to_budget(body_base)
                             if nb is not None:
-                                body = nb
+                                body_base = nb
+                                body = recovery.request_body(body_base)
                                 trimmed = True
                                 log("上下文超长：已裁剪历史到 %.0f%%，后续成员按裁剪版重试"
                                     % (TRIM_RATIO * 100))
@@ -1964,11 +2012,6 @@ class Handler(BaseHTTPRequestHandler):
                             # 换一个成员还有救。以前这里直接掐断整组，结果组里那个
                             # 128k 的模型永远轮不到。先记下，全组都不行再把它透出去。
                             last_request = (getattr(exc, "code", 400), reason)
-                            remember({"time": time.strftime("%H:%M:%S"), "id": getattr(self, "live_id", None),
-                                      "group": group,
-                                      "member": member, "result": "请求被拒",
-                                      "ms": int((time.time() - t0) * 1000), "ask": ask, "sess": sess,
-                                      "ok": False, "attempts": list(self.attempts)})
                         break
                 finally:
                     HEALTH.release(member, tok)
@@ -2004,11 +2047,15 @@ class Handler(BaseHTTPRequestHandler):
                 log("组 %s 暂时没有可用成员（%s），继续等（%s）" % (group, why, tail))
                 last_wait_log = time.time()
             ended = time.time() + wait_s
+            heartbeat_at = time.monotonic() + HEARTBEAT_INTERVAL
             while time.time() < ended:
                 if self.client_gone():
                     raise ClientGone("客户端在等待成员恢复时断开")
                 if self.deadline and time.time() > self.deadline:
                     break
+                if time.monotonic() >= heartbeat_at:
+                    self.queue_keepalive()
+                    heartbeat_at = time.monotonic() + HEARTBEAT_INTERVAL
                 time.sleep(0.05)
             members = order_by_demote(members)
             tried = []
@@ -2019,12 +2066,16 @@ class Handler(BaseHTTPRequestHandler):
         sat = HEALTH.saturated(members)
         remember({"time": time.strftime("%H:%M:%S"), "id": getattr(self, "live_id", None),
                   "group": group, "member": "",
-                  "result": ("没有可用成员" if no_hope else
+                  "result": ("截断" if recovery.error and self.headers_sent else
+                             "没有可用成员" if no_hope else
                              "全部冷却" if left else
                              "恢复中" if probing else
                              "全部占满" if sat else "全部失败"),
                   "ms": int((time.time() - t_start) * 1000), "ask": ask, "sess": sess,
                   "ok": False, "attempts": list(self.attempts)})
+        if recovery.error and self.headers_sent:
+            self.finish_truncated()
+            return
         # 这一轮真的打过上游（fired>0）却全挂了：要把它真实的原因告诉客户端。
         # 额度用尽就回 429，key 错了就回 401——正是它们刚才把成员打进冷却的。
         # 如果此时先判「全在冷却」，客户端只会收到一句 503「服务器错误」，
@@ -2113,6 +2164,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(last_request[0], "上游拒绝了这个请求：" + last_request[1],
                              tried, None, "request")
         return self.fail(502, "组 %s 里所有模型都失败了" % group, tried, None, last_kind or "other")
+
+    def queue_keepalive(self):
+        if self.headers_sent:
+            self.write(b": keep-alive\n\n", comment=True)
 
     # ---- 非流式 ----
     def sample_speed(self, member, tok, ms, est, ttft=0.0, ttft_c=0.0):
@@ -2289,10 +2344,37 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return None
 
+    def _truncate_error(self, pending_tool):
+        """只有工具帧仍留在网关时，才能确认这次调用没有执行。"""
+        if pending_tool:
+            return {"error": {
+                "message": "上游中途断开，工具调用被切断、没有执行；以上内容不完整，"
+                           "请重新发起这次工具调用",
+                "type": "server_error", "code": "upstream_truncated"}}
+        return {"error": {
+            "message": "上游中途断开，以上内容可能不完整",
+            "type": "server_error", "code": "upstream_truncated"}}
+
+    def finish_truncated(self):
+        """只在没有下一次派发时结束当前 SSE 响应。"""
+        payload = self.recovery.error
+        self.recovery.error = None
+        if payload:
+            self.write(b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n")
+            self.write(b"data: [DONE]\n\n")
+
     def try_stream(self, member, body):
+        recovery = self.recovery
+        cont_tail = recovery.prefix or None
+        replay = TextReplay()
         log("试 %s（流式）" % member)
         cfg = self.cfg or CONFIG
-        # 这个成员的单独耐心值（"能用但慢"的模型不能跟全局一起被掐死）
+        # 这三个都是「这一趟」的结论，每趟开头清零：续写是第二趟，上一趟的截断
+        # 不清掉的话，第二趟跑通了也会被主循环当成截断（truncated 还是 True）
+        self.truncated = False
+        self.stream_error = None
+        self.stream_error_kind = ""
+        tc_reject = False
         mt = member_timeout(member, cfg)
         silent = mt["silent"]
         total = mt["request"]
@@ -2300,6 +2382,14 @@ class Handler(BaseHTTPRequestHandler):
         started, buf = False, []
         saw_content, think_buf = False, []
         saw_tool = False         # 本轮出现过工具调用：工具调用也是「有输出」，不补正文
+        # 工具调用先扣住：碎帧不实时下发，收到「上游说完了」（finish_reason 或 [DONE]）
+        # 再一次性放出去。
+        tc_hold_on = bool(cfg.get("hold_tool_calls", True))
+        batch = ToolBatch()
+        held_since = None
+        last_heartbeat = time.monotonic()
+        attempt_done = threading.Event()
+        client_left = threading.Event()
         auto_text, auto_think = [], []   # 自动测速：累计正文/思考原文（规范化前）
         # 首字等待：第一段正文到达的时间；整轮只有思考时退回第一段思考的时间
         ttft_content, ttft_think = 0.0, 0.0
@@ -2311,6 +2401,9 @@ class Handler(BaseHTTPRequestHandler):
         auto_use = {}                    # 流末那一帧的完整 usage（输入/输出/合计）
         saw_finish = False
         rep_last, rep_n = "", 0     # 复读检测：上一块内容 / 连续相同计数
+        # 续写开头：上游常把已经说过的话重说一遍，所以先把开头扣住比对，裁掉复述的部分。
+        # cont_cut < 0 = 还没比完；cont_tail 为 None 表示这一趟不是续写。
+        cont_hold, cont_cut = [], -1
         # <think> 分离状态机：s_tail 扣着可能被切半的标签、s_in_think 在标签里、
         # s_split_any = 已经分离出过思考（补正文的兜底就别再掺和，免得思考重复）
         s_tail, s_in_think, s_split_any = "", False, False
@@ -2369,18 +2462,104 @@ class Handler(BaseHTTPRequestHandler):
                  "choices": [{"index": 0, "delta": {"content": txt},
                               "finish_reason": None}]},
                 ensure_ascii=False).encode("utf-8") + b"\n\n"
+        def send_stream_headers():
+            with self._response_lock:
+                if self.headers_sent:
+                    return
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.send_header("Access-Control-Expose-Headers",
+                                     "x-router-used, x-router-tries, x-router-chain")
+                    for key, value in self.trace_headers(member).items():
+                        self.send_header(key, value)
+                    self.end_headers()
+                except _WRITE_GONE as exc:
+                    raise ClientGone("发送响应头时客户端断开") from exc
+                self.close_connection = True
+                self.headers_sent = True
+
+        def begin_stream():
+            nonlocal started, buf
+            send_stream_headers()
+            for frame in buf:
+                self.write(frame)
+            buf = []
+            started = True
+
+        def cont_release():
+            """续写开头扣着的那段：按比对结果发出去，被复述的部分裁掉。"""
+            nonlocal cont_cut, cont_hold
+            if cont_cut >= 0 or cont_tail is None:
+                return
+            held = "".join(cont_hold)
+            rest = recovery.trim_echo(held)
+            cont_cut = len(held) - len(rest)
+            cont_hold = []
+            if rest:
+                # 不能用 rest.strip():纯空白的续写开头也是正文，丢了下游会少一段
+                begin_stream()      # 整段都被扣着时头还没发，先发头再写正文
+                self.write(body_tail_frame(rest))
+                d_out.append(rest)      # 真正发出去的正文，续写前缀要算上它
+
+        def emit_body(text):
+            if not text:
+                return
+            if cont_tail is not None and cont_cut < 0:
+                cont_hold.append(text)
+                if recovery.echo_ready(''.join(cont_hold)):
+                    cont_release()
+            else:
+                begin_stream()
+                self.write(body_tail_frame(text))
+                d_out.append(text)
+
+        def release_tc_hold():
+            nonlocal held_since
+            # 开始写入后即使后面的帧写失败，也不能重放。
+            if not batch.complete():
+                return False
+            held_since = None
+            begin_stream()
+            recovery.delivered = True
+            for frame in batch.frames:
+                self.write(frame)
+            batch.frames.clear()
+            return True
+
+        def keep_stream_alive():
+            nonlocal last_heartbeat
+            try:
+                while not attempt_done.wait(0.5):
+                    with self._response_lock:
+                        if attempt_done.is_set():
+                            return
+                        now = time.monotonic()
+                        if self.headers_sent:
+                            due = (held_since is not None or recovery.error) and (
+                                now - last_heartbeat >= HEARTBEAT_INTERVAL)
+                        else:
+                            due = held_since is not None and now - held_since >= TOOL_HEARTBEAT_DELAY
+                        if due:
+                            send_stream_headers()
+                            self.queue_keepalive()
+                            last_heartbeat = now
+            except ClientGone:
+                client_left.set()
+
         # 首字等待也受整组 deadline 约束：组只剩 3 秒，就别让成员用满 45 秒静默额
         # deadline 不够时在 upstream() 之前就退出——先建连再检查会把已经发出
         # 请求的连接整个漏掉（旧版就栽在这，try_plain 用 with 是成对的）
         wait0 = float(silent)
         if self.hard_deadline:
             left = self.hard_deadline - time.time()
-            if left <= 2:
+            if left <= 0 or (left <= 2 and not recovery.error):
                 return False, "整组时间不够等这个成员出字", "transient"
-            wait0 = max(2.0, min(wait0, left))
-        resp = upstream(member, body, True, budget=self.budget(), cfg=cfg)
-        read_timeout(resp, wait0)
-        t_conn = time.time()
+            wait0 = min(wait0, left)
+        resp = None
 
         def dsml_wake_now():
             """这一轮是不是「只漏了几个 DSML 标记、什么都没干」。
@@ -2443,8 +2622,14 @@ class Handler(BaseHTTPRequestHandler):
         hard_end = t0 + total
         if self.hard_deadline:
             hard_end = min(hard_end, self.hard_deadline)
+        if tc_hold_on or recovery.error:
+            threading.Thread(target=keep_stream_alive, daemon=True, name="sse-heartbeat").start()
         try:
+            resp = upstream(member, body, True, budget=self.budget(), cfg=cfg)
+            read_timeout(resp, wait0)
             while True:
+                if client_left.is_set():
+                    raise ClientGone("等待接手时客户端已断开")
                 # 每轮先把 readline 的超时收敛到「整轮还剩多少」：
                 #  · 还剩很多 → 仍是 silent，两帧间隔照旧只受静默约束；
                 #  · 快到期   → 缩到剩余秒数，到点必然抛超时，不会因为上游一直
@@ -2452,7 +2637,7 @@ class Handler(BaseHTTPRequestHandler):
                 #  · 已到期   → 立刻收手：没出过字就换人，出过字就按断流收尾。
                 remain = hard_end - time.time()
                 if remain <= 0:
-                    if not started:
+                    if not started and not batch.frames and not cont_hold:
                         return False, "整轮 %ds 没出字" % int(total), "transient"
                     # 消息报真实耗时而不是 total：出字流畅的成员会续期，到点
                     # 掐断时实际已经跑了 4 倍总时长，报 total 会让人看不懂
@@ -2464,17 +2649,32 @@ class Handler(BaseHTTPRequestHandler):
                         "type": "server_error", "code": "member_timeout"}
                     self.stream_error_kind = "transient"
                     break
-                read_timeout(resp, max(2.0, min(float(silent), remain)))
+                read_timeout(resp, min(float(silent), remain))
                 try:
                     line = resp.readline()
                 except (TimeoutError, socket.timeout):
+                    if remain <= float(silent):
+                        # 本次读超时用的是整轮剩余预算，回到上面的整轮收尾。
+                        hard_end = time.time()
+                        continue
                     # 读超时：注意 http.client 的坑——socket 一旦超时，这条连接就废了，
                     # 再读只会抛 OSError「cannot read from timed out object」，
                     # 所以这里没有「再等等」的余地。没出过字就换人；出过字就按
                     # 断流收尾（下面的收尾逻辑会补截断错误帧 + [DONE]）
-                    if not started:
+                    if not started and not batch.frames and not cont_hold:
                         return False, "静默 %ds 没出字" % silent, "transient"
                     log("流式读超时，连接不可再读，按断流收尾")
+                    break
+                except (http.client.HTTPException, OSError) as e:
+                    # 上游把连接掰断（RST / IncompleteRead / chunked 解码炸）：这和
+                    # 「读完了却没收到 finish 帧」是同一件事——话只说了一半。以前它
+                    # 一路逃到主循环，而主循环在「头已发」时既不能原地重试也不能
+                    # 换人，最后会往同一个还活着的响应里再写一个 200 状态行，报文
+                    # 直接坏掉。在这儿接住，它就能和别的断流一样走收尾（并交给
+                    # 续写逻辑）。客户端偏偏在这会儿走了才是另一回事，那必须照旧外抛。
+                    if self.client_gone():
+                        raise ClientGone("客户端在读流途中断开")
+                    log("上游连接中断（%s），按断流收尾" % e.__class__.__name__)
                     break
                 if not line:
                     # 上游没发 [DONE] 就断：先看要不要唤醒，不唤醒再往下收场
@@ -2498,6 +2698,11 @@ class Handler(BaseHTTPRequestHandler):
                 chunk = line[5:].strip()
                 if chunk == b"[DONE]":
                     saw_finish = True
+                    emit_body(replay.flush())
+                    cont_release()
+                    if batch.frames and not release_tc_hold():
+                        tc_reject = True
+                        break
                     # 有的上游不发 finish_reason 帧直接 [DONE]：分离缓冲里扣着的
                     # 尾巴（可能正好是半个标签前缀，比如正文以 "<th" 结尾）要在这
                     # 里冲出去，不然正文的最后几个字就悄悄丢了
@@ -2518,6 +2723,7 @@ class Handler(BaseHTTPRequestHandler):
                             saw_content = True
                             if started:
                                 self.write(cf)
+                                d_out.append(s_tail)
                             else:
                                 buf.append(cf)
                         s_tail, s_in_think = "", False
@@ -2551,17 +2757,20 @@ class Handler(BaseHTTPRequestHandler):
                     # 思考死循环：软故障，换人重试即可；文案后面再收成一句人话
                     if loop_err:
                         sk = "transient"
-                    if not started:
-                        return False, msg, sk or classify_text(msg)
-                    # 已经发过 200、字也吐出去了，换不了人。但能把上游的原话
-                    # 按标准错误帧转过去——客户端会显示成红色的错误，而不是
-                    # 让你以为它只是话说完了。
+                    code = err.get("code") if isinstance(err, dict) else None
+                    sk = sk or classify_text(msg)
+                    if sk == "other" and (code == "upstream_truncated" or re.search(
+                            r"\b(?:ECONNRESET|ETIMEDOUT|EPIPE)\b|connection reset|socket hang up",
+                            msg, re.IGNORECASE)):
+                        sk = "transient"
+                    if not started and not batch.frames and not cont_hold:
+                        return False, msg, sk
                     self.stream_error = {"message": msg,
-                                         "type": KIND_TO_TYPE.get(sk or "transient", "server_error"),
+                                         "type": KIND_TO_TYPE.get(sk, "server_error"),
                                          "code": ("reasoning_loop" if loop_err
-                                                  else (sk or "upstream_error"))}
+                                                  else code if isinstance(code, str) else sk)}
                     log("上游在流里报错：%s" % msg)
-                    self.stream_error_kind = sk or "transient"    # 健康记账用（truncated 分支取它）
+                    self.stream_error_kind = sk
                     break
                 delta = ((obj.get("choices") or [{}])[0] or {}).get("delta") or {}
                 # 自动测速：在字段规范化之前累计原始 usage / 正文 / 思考。
@@ -2602,6 +2811,7 @@ class Handler(BaseHTTPRequestHandler):
                 fr_now = ((obj.get("choices") or [{}])[0] or {}).get("finish_reason")
                 if fr_now:
                     saw_finish = True
+                    # 本帧也可能含最后一段参数。处理完 delta 才能校验和放行。
                     if fr_now == "tool_calls":
                         saw_tool = True
                 # 复读检测（LiteLLM raise_on_model_repetition 同思路）：上游
@@ -2626,8 +2836,19 @@ class Handler(BaseHTTPRequestHandler):
                 # 先捕获思考（merge 模式下面字段会被删掉，包装进 content）
                 think = thinking_text(delta)
                 # 工具调用也算「这一轮有输出」：模型想完直接调工具、不写正文就不写。
-                if isinstance(delta, dict) and delta.get("tool_calls"):
+                calls = delta.get("tool_calls")
+                legacy_call = delta.get("function_call")
+                if legacy_call and not calls:
+                    calls = [{"function": legacy_call}]
+                if calls:
                     saw_tool = True
+                terminal_frame = bool(calls or fr_now)
+                if think and not delta.get("content"):
+                    if replay.matched:
+                        emit_body(replay.flush())
+                    replay.boundary()
+                if terminal_frame and not delta.get("content"):
+                    emit_body(replay.flush())
                 # 字段规范化：①单选收敛——统一到设置页选定的字段名，对方字段
                 # 剥掉，绝不双发；②「思考不下发」与「反向合并」都是两个思考
                 # 字段都剥（drop 是就地消化；merge 是换到 content，见下方注入）
@@ -2650,20 +2871,12 @@ class Handler(BaseHTTPRequestHandler):
                     if changed:
                         obj["choices"][0]["delta"] = delta
                         line = b"data: " + json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n\n"
-                # merge 模式：思考已开、正文还没出现，这是首个正文帧——前面补
-                # </think> 收口（此后正文帧原样透传）
-                if (merge_mode and mst["open"] and not mst["body"]
-                        and isinstance(delta, dict)
-                        and isinstance(delta.get("content"), str) and delta.get("content")):
-                    delta["content"] = "</think>" + delta["content"]
-                    mst["body"] = True
-                    obj["choices"][0]["delta"] = delta
-                    line = b"data: " + json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n\n"
                 piece = delta.get("content")
                 # <think> 内嵌标签分离：正文 piece 先过状态机，
                 # 思考部分以 reasoning_content 帧发给客户端（标准 DeepSeek 形状）
                 think_frame = None
                 text_piece = piece
+                d_added = False
                 if isinstance(piece, str) and piece:
                     out = []
                     s_buf = s_tail + piece
@@ -2710,18 +2923,16 @@ class Handler(BaseHTTPRequestHandler):
                     # DSML 残片：漏进正文的 DeepSeek 内部工具标记，删掉再发。
                     # 尾巴上可能是半个标记，先扣着（下一帧拼全再判）
                     if isinstance(text_piece, str) and text_piece:
+                        if not think:
+                            text_piece = replay.feed(text_piece)
+                        if terminal_frame:
+                            text_piece += replay.flush()
                         text_piece = d_flt.feed(text_piece)
                         if text_piece:
                             d_out.append(text_piece)
+                            d_added = True
                     if text_piece != piece:
                         if text_piece:
-                            # merge 模式下思考可能是在本帧内刚分离出来的：open 要么
-                            # 已置 True（前帧分离），要么本帧就有 s_think_out（马上
-                            # 会走 think_out_frame 置 True、且思考帧写在正文帧之前）——
-                            # 两种都要给首段正文补 </think>，否则正文被客户端吞进思考区
-                            if merge_mode and (mst["open"] or s_think_out) and not mst["body"]:
-                                text_piece = "</think>" + text_piece
-                                mst["body"] = True
                             delta["content"] = text_piece
                         else:
                             delta.pop("content", None)
@@ -2755,10 +2966,49 @@ class Handler(BaseHTTPRequestHandler):
                         self.write(think_frame)   # 已经开始出字就直接写
                     else:
                         buf.append(think_frame)   # 还没开始就排进首帧缓冲
-                buf.append(line)
+                # 正文和结束标记同帧时，先完成正文去重，再交付工具或结束标记。
+                if terminal_frame and delta.get('content') and (tc_hold_on and calls or cont_cut < 0 and cont_tail):
+                    delta.pop('content')
+                    line = b'data: ' + json.dumps(obj, ensure_ascii=False).encode() + b'\n\n'
+                    if d_added:
+                        emit_body(d_out.pop())
+                if terminal_frame:
+                    cont_release()
+                if tc_hold_on and calls:
+                    if held_since is None:
+                        held_since = last_heartbeat = time.monotonic()
+                    batch.add(calls, line)
+                    if not fr_now:
+                        continue
+                if fr_now and tc_hold_on and (batch.frames or fr_now in ('tool_calls', 'function_call')):
+                    if not release_tc_hold():
+                        tc_reject = True
+                        break
+                    if calls:
+                        continue  # 包含 finish 的工具帧已经整批写出
+                if calls:
+                    recovery.delivered = True
+                if fr_now and recovery.error and not recovery.delivered and not ''.join(d_out).strip():
+                    continue
+                if cont_tail is not None and cont_cut < 0 and delta.get('content'):
+                    if d_added:
+                        d_out.pop()
+                    cont_hold.append(delta['content'])
+                    if recovery.echo_ready(''.join(cont_hold)):
+                        cont_release()
+                    continue
+                # 标签只加到实际发出的帧，比对和接手续写都使用原正文。
+                content = delta.get('content')
+                if merge_mode and mst['open'] and not mst['body'] and isinstance(content, str) and content:
+                    delta['content'] = '</think>' + content
+                    mst['body'] = True
+                    line = b'data: ' + json.dumps(obj, ensure_ascii=False).encode('utf-8') + b'\n\n'
+                if not started:
+                    buf.append(line)
                 if not started and (think_frame
                                     or (delta.get("content") or "").strip()
                                     or delta.get("tool_calls")
+                                    or delta.get("function_call")
                                     or delta.get("reasoning")
                                     or delta.get("reasoning_content")):
                     started = True
@@ -2766,36 +3016,9 @@ class Handler(BaseHTTPRequestHandler):
                     # 进行中行：等待中 → 流式（首内容帧到达才能说它真在出字）
                     live_phase(getattr(self, "live_id", None), "stream")
                     try:
-                        self.send_response(200)
-                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                        self.send_header("Cache-Control", "no-cache")
-                        self.send_header("Connection", "close")
-                        self.send_header("Access-Control-Allow-Origin", "*")
-                        self.send_header("Access-Control-Expose-Headers",
-                                         "x-router-used, x-router-tries, x-router-chain")
-                        for k, v in self.trace_headers(member).items():
-                            self.send_header(k, v)
-                        self.end_headers()
-                        self.close_connection = True
-                        # 头已经 flush 给客户端了（end_headers 即 flush）。从这里起，
-                        # 无论后面是收完收尾还是炸掉，响应都只能走"不能重发"这一条路：
-                        # 主循环里判断能不能原地重试 / 能不能换人，看的是 headers_sent。
-                        # 以前没有这个标记，只靠 truncated——但它表达的是"内容不完整"，
-                        # 正常成功时也是 False，于是"发完头之后立刻抛异常"的路径
-                        # （上游 RST / IncompleteRead / chunked 解码炸）会被主循环
-                        # 当成"还能重来"，再进 try_stream 写第二个 200 状态行。
-                        # 客户端已经收到半截 SSE，后面再接一段新响应头 = 报文损坏。
-                        # headers_sent 单独表示"头已发"，不受成功/失败影响。
-                        self.headers_sent = True
-                        for b in buf:
-                            self.write(b)
+                        begin_stream()
                     except ClientGone:
                         raise
-                    except (BrokenPipeError, ConnectionResetError, socket.timeout) as e:
-                        # 客户端偏偏在响应头这会儿断开：这是客户端的锅，
-                        # 不能按异常落进主循环把健康成员记一笔失败
-                        raise ClientGone("客户端在响应头阶段断开（%s）" % e.__class__.__name__)
-                    buf = []
                 elif started:
                     fr = ((obj.get("choices") or [{}])[0] or {}).get("finish_reason")
                     # 结束帧前冲掉分离缓冲里扣着的标签残余
@@ -2812,10 +3035,21 @@ class Handler(BaseHTTPRequestHandler):
                             piece2 = body_tail_frame(s_tail)
                             saw_content = True
                             self.write(piece2)
+                            d_out.append(s_tail)
                         s_tail, s_in_think = "", False
                     self.write(line)
         finally:
-            resp.close()
+            with self._response_lock:
+                attempt_done.set()
+            if resp is not None:
+                resp.close()
+        # 续写开头扣着的那段必须先放出去：整段都没攒够比对窗口时它一帧正文都没
+        # 发过，started 还是 False，而下面整段收尾全关在 if started: 里——不放，
+        # 这段正文就跟着断流一起丢了，客户端只拿到一条「一个字都没有」的半截流。
+        emit_body(replay.flush())
+        cont_release()
+        if replay.discarded:
+            log("%s 跳过 %d 段逐帧重放的正文" % (member, replay.discarded))
         if started:
             if d_flt.dropped:
                 log("%s 正文里删掉 %d 个 DSML 残片" % (member, d_flt.dropped))
@@ -2827,6 +3061,7 @@ class Handler(BaseHTTPRequestHandler):
                 except ClientGone:
                     raise
                 saw_content = True
+                d_out.append(rest)      # 同上：冲出去的尾巴也算已发正文
             # 上游没发 finish 就断流：分离缓冲里扣着的尾巴（可能是半个标签）
             # 在这里冲出去，别让最后几个字跟着断流一起丢
             if s_tail:
@@ -2847,6 +3082,7 @@ class Handler(BaseHTTPRequestHandler):
                     except ClientGone:
                         raise
                     saw_content = True
+                    d_out.append(s_tail)    # 同上：分离缓冲冲出的尾巴也算已发正文
                 s_tail, s_in_think = "", False
                 s_think_out = ""
             # merge 模式收尾：思考开了但全程没正文——补 </think> 闭合帧，
@@ -2857,30 +3093,37 @@ class Handler(BaseHTTPRequestHandler):
                 except ClientGone:
                     raise
                 mst["body"] = True
-            if not saw_finish or self.stream_error:
-                # 两种情况都要给客户端一帧明确的错误：①上游把连接掐了（半截内容）；
-                # ②上游发完 finish 帧之后又补了个 error 对象——看着说完了其实是故障
-                #   收尾，以前这帧被 saw_finish 拦掉，客户端什么都看不到，成员还被记账成功。
-                # 此时没法学非流式那样悄悄换模型——响应头早发出去了。
-                self.truncated = True
+        if started or batch.frames or tc_reject:
+            pending = bool(batch.frames or tc_reject) and not recovery.delivered
+            if not saw_finish or self.stream_error or pending:
                 if self.stream_error:
-                    log("流式以错误收场：%s" % self.stream_error.get("message", ""))
                     shown = dict(self.stream_error)
-                    shown["message"] = clean_reason(shown.get("message", ""))
-                    payload = {"error": shown}
+                    shown['message'] = clean_reason(shown.get('message', ''))
+                    payload = {'error': shown}
+                elif tc_reject:
+                    payload = {'error': {'message': '工具调用内容不完整，没有执行，请重新发起这次工具调用',
+                                         'type': 'server_error', 'code': 'tool_call_incomplete'}}
                 else:
-                    log("上游中途断开，已发出的内容可能不完整")
-                    payload = {"error": {
-                        "message": "上游中途断开，以上内容可能不完整",
-                        "type": "server_error", "code": "upstream_truncated"}}
-                try:
-                    self.write(b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n")
-                except ClientGone:
-                    raise
-            try:
-                self.write(b"data: [DONE]\n\n")
-            except ClientGone:
-                raise
+                    payload = self._truncate_error(pending)
+                kind = self.stream_error_kind or 'transient'
+                tool_retry = pending and (not self.stream_error or kind in SOFT_KINDS)
+                code = (self.stream_error or {}).get('code')
+                temporary = (not self.stream_error or code == 'upstream_truncated'
+                             or kind in SOFT_KINDS and code not in ('member_timeout', 'reasoning_loop', 'repetition'))
+                can_continue = (not saw_finish and temporary and not saw_tool
+                                and (recovery.retry_tool or cfg.get('continue_on_truncate', True)))
+                recovery.action = recovery.interrupt(payload, ''.join(d_out) if started else '',
+                                                     tool=tool_retry, can_continue=can_continue)
+                if recovery.action != 'stop':
+                    recovery.thought = ''.join(auto_think) if can_continue else ''
+                    return False, payload['error']['message'], kind
+                if not self.headers_sent:
+                    return False, payload['error']['message'], kind
+                self.truncated = True
+                return True, '', ''
+            if recovery.error and not recovery.delivered and not ''.join(d_out).strip():
+                return False, '接手成员没有补充正文或工具调用', 'transient'
+            self.write(b'data: [DONE]\n\n')
             # 自动测速：只在真正跑完整轮时采样；截断/流内错误的轮不算（ distort）
             if not self.truncated:
                 if auto_use:
@@ -3127,7 +3370,6 @@ def main():
             except Exception:
                 pass
         threading.Thread(target=_open, daemon=True).start()
-
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

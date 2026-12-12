@@ -273,7 +273,10 @@ class SSETranslator:
             return b""                      # 单帧翻不动就算了，别把整条流搞断
         out = b""
         for ev in events:
-            out += _sse(ev.type, ev.model_dump(exclude_none=True))
+            payload = ev.model_dump(exclude_none=True)
+            if ev.type == "content_block_start" and payload.get("content_block", {}).get("type") == "tool_use":
+                self._stop = self._stop or "tool_use"
+            out += _sse(ev.type, payload)
         return out
 
     # ---- 用量累积（OpenAI 口径 → 拆成 Anthropic 三段）----

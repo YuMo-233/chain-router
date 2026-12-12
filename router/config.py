@@ -616,6 +616,10 @@ DEFAULTS = {
     "demote_seconds": 60,
     # 抖动时同一成员原地重试几次再换人：0 = 关掉（一抖就换人）
     "inline_retry": 0, "inline_retry_wait": 2,
+    # 正文遇到断流或临时故障时，在同一条流里换人续写。
+    "continue_on_truncate": True,
+    # 工具调用在完整交付前可以重新生成，先唤醒一次，再交给同组成员。
+    "hold_tool_calls": True,
     # 整组保险丝（chain_timeout=0 时才生效）：只防"卡死的连接永远占着并发槽"。
     # 默认半小时——等位是「还有希望就一直等」，10 分钟连一次限流窗口都盖不住
     "chain_fuse": 1800,
@@ -1035,6 +1039,8 @@ def config_from_ui(raw, old):
     # DSML 残片自动唤醒：模型想调工具、标记没发干净就收场时，再要一次「接着说」。
     # 默认开——它只在「整轮只剩残片、没有任何产出」时触发，正常轮碰不到。
     cfg["dsml_wakeup"] = bool(raw.get("dsml_wakeup", old.get("dsml_wakeup", True)))
+    for key in ("hold_tool_calls", "continue_on_truncate"):
+        cfg[key] = bool(raw.get(key, old.get(key, True)))
     # 思考处理：页面只传模式单选（thinking_mode），drop/merge 两个键由
     # normalize 里的 apply_thinking_mode 按模式覆写。低频高级项页面不显示，
     # 从旧配置继承——用户手改 config.json 的值不会被页面保存冲掉。
