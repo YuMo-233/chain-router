@@ -324,6 +324,18 @@ class RecoveryTest(unittest.TestCase):
         self.assertFalse(self.errors)
         self.assertEqual(self.text, ''.join(TEXT_RUNS[2]))
 
+    def test_rechunked_replay(self):
+        original = TEXT_RUNS[2]
+        replayed = ('主人问', '了两件事，', '我自己查代码', '回答，不派活。')
+        self.assertEqual(''.join(replayed), ''.join(original))
+        self.request([[*(frame(text) for text in original), frame(reasoning_content='继续检查'),
+                       *(frame(text) for text in replayed), frame(finish='stop'), DONE]])
+        self.assertFalse(self.errors)
+        self.assertEqual(self.text, ''.join(original))
+        events = self.trace(''.join(original), '继续检查')
+        self.assertTrue(any(e['event'] == 'same_stream_replay_removed' and e.get('segments') == 1
+                            for e in events))
+
     def test_intentional_repeated_line(self):
         chunks = [frame(text) for text in TEXT_RUNS[2]]
         self.request([[*chunks, *chunks, frame(finish='stop'), DONE]])

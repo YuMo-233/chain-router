@@ -9,40 +9,55 @@ MAX_CONTINUATIONS = 12
 
 
 class TextReplay:
-    """过滤思考插回正文后，按原分片完整重放的上一段正文。"""
+    """过滤思考插回正文后，按字符完整重放的上一段正文。"""
 
     def __init__(self):
         self.current = []
         self.size = 0
-        self.previous = ()
+        self.previous = ''
         self.matched = 0
         self.discarded = 0
 
     def boundary(self):
         if self.size:
             if 16 <= self.size <= ECHO_WINDOW and len(self.current) > 1:
-                self.previous = tuple(self.current)
+                self.previous = ''.join(self.current)
             else:
-                self.previous = ()
+                self.previous = ''
             self.current.clear()
             self.size = 0
 
     def flush(self):
-        text = ''.join(self.previous[:self.matched])
-        self.previous = ()
+        text = self.previous[:self.matched]
+        self.previous = ''
         self.matched = 0
         return text
 
     def feed(self, text):
         if not text:
             return text
-        if self.previous and text == self.previous[self.matched]:
-            self.matched += 1
+        if self.previous:
+            remaining = self.previous[self.matched:]
+            limit = min(len(text), len(remaining))
+            matched = 0
+            while matched < limit and text[matched] == remaining[matched]:
+                matched += 1
+            self.matched += matched
             if self.matched == len(self.previous):
-                self.flush()
+                # 完整复述才丢弃；同一帧里跟在后面的新正文继续放行。
+                text = text[matched:]
+                self.previous = ''
+                self.matched = 0
                 self.discarded += 1
+            elif matched < len(text):
+                # 只复述了开头就分岔，扣住的前缀和新帧都不能丢。
+                text = self.previous[:self.matched] + text[matched:]
+                self.previous = ''
+                self.matched = 0
+            else:
+                return ''
+        if not text:
             return ''
-        text = self.flush() + text
         self.size += len(text)
         if self.size <= ECHO_WINDOW:
             self.current.append(text)
