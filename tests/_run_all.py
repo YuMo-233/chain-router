@@ -1,52 +1,72 @@
-import io
+"""统一运行 Python 和管理页的回归脚本。"""
+
+import argparse
 import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TDIR = os.path.join(ROOT, "tests")
-LOG = os.path.join(ROOT, "runtime", "_run_all.log")
-files = sorted(f for f in os.listdir(TDIR) if f.startswith("\u6d4b\u8bd5_") and f.endswith(".py"))
-LIMIT = int(os.environ.get("PER_TEST_TIMEOUT", "240"))
-logf = io.open(LOG, "w", encoding="utf-8", newline="\n")
-results = []
+
+ROOT = Path(__file__).resolve().parents[1]
+LOG = ROOT / "runtime" / "_run_all.log"
+LANGUAGES = {"python": ".py", "js": ".js"}
 
 
-def say(s):
-    logf.write(s + "\n")
-    logf.flush()
-    sys.stdout.write(s.encode("utf-8", "replace").decode("ascii", "replace") + "\n")
-    sys.stdout.flush()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("filters", nargs="*", metavar="关键词", help="只运行文件名包含任一关键词的测试")
+    parser.add_argument("--lang", choices=LANGUAGES, help="只运行一种语言的测试")
+    args = parser.parse_args()
+    suffixes = (LANGUAGES[args.lang],) if args.lang else LANGUAGES.values()
+    files = sorted(path for path in (ROOT / "tests").glob("测试_*")
+                   if path.is_file() and path.suffix in suffixes
+                   and (not args.filters or any(word in path.name for word in args.filters)))
+    if not files:
+        parser.error("没有匹配的测试文件")
 
-
-for i, f in enumerate(files, 1):
-    p = os.path.join(TDIR, f)
-    t0 = time.time()
+    commands = {".py": [sys.executable, "-I", "-X", "utf8"]}
+    if any(path.suffix == ".js" for path in files):
+        node = shutil.which("node")
+        if not node:
+            parser.error("运行管理页测试需要 Node.js。可用 --lang python 单独运行后端测试。")
+        commands[".js"] = [node]
     try:
-        r = subprocess.run([sys.executable, "-I", p], cwd=ROOT,
-                           capture_output=True, timeout=LIMIT,
-                           env=dict(os.environ, PYTHONIOENCODING="utf-8"))
-        out = (r.stdout or b"").decode("utf-8", "replace")
-        err = (r.stderr or b"").decode("utf-8", "replace")
-        code = r.returncode
-    except subprocess.TimeoutExpired:
-        out, err, code = "", "TIMEOUT", -99
-    dt = time.time() - t0
-    ok = (code == 0)
-    results.append((f, ok, code, dt))
-    say("[%02d/%02d] %s %s (%.1fs)" % (i, len(files), "PASS" if ok else "FAIL", f, dt))
-    logf.write("-------- stdout --------\n" + out + "\n")
-    if err.strip():
-        logf.write("-------- stderr --------\n" + err + "\n")
-    logf.flush()
+        limit = int(os.environ.get("PER_TEST_TIMEOUT", "240"))
+        if limit <= 0:
+            raise ValueError
+    except ValueError:
+        parser.error("PER_TEST_TIMEOUT 应为正整数秒数")
 
-say("")
-bad = [r for r in results if not r[1]]
-say("TOTAL %d  PASS %d  FAIL %d" % (len(results), len(results) - len(bad), len(bad)))
-for r in bad:
-    say("  FAIL " + r[0] + "  code=" + str(r[2]))
-badnames = [r[0] for r in bad]
-logf.write("\nFAILED: " + "\n".join(badnames) + "\n")
-logf.close()
-sys.exit(1 if bad else 0)
+    LOG.parent.mkdir(exist_ok=True)
+    failed = []
+    with LOG.open("w", encoding="utf-8", newline="\n") as log:
+        def say(message):
+            print(message, flush=True)
+            print(message, file=log, flush=True)
+
+        for index, path in enumerate(files, 1):
+            started = time.monotonic()
+            try:
+                result = subprocess.run([*commands[path.suffix], str(path)], cwd=ROOT,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=limit)
+                status = f"FAIL ({result.returncode})" if result.returncode else "PASS"
+                output = result.stdout
+            except subprocess.TimeoutExpired as exc:
+                status = f"FAIL (TIMEOUT {limit}s)"
+                output = exc.output or b""
+            if status != "PASS":
+                failed.append(path.name)
+            say(f"[{index:02}/{len(files):02}] {status} {path.name} ({time.monotonic() - started:.1f}s)")
+            print(output.decode("utf-8", errors="replace"), file=log, flush=True)
+
+        say(f"\nTOTAL {len(files)}  PASS {len(files) - len(failed)}  FAIL {len(failed)}")
+        for name in failed:
+            say(f"  FAIL {name}")
+        print(f"详细输出见 {LOG}", flush=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

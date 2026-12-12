@@ -10,7 +10,7 @@
 3. 续写有上限（cut → cut2）：两个成员都断在半截。续写不是无底洞：到
    CONT_MAX_HOPS 跳就收手，把欠的断流收尾补上（一个错误帧、一个 [DONE]）。
 
-跑法：python 测试_断流续写.py
+跑法：python -I tests/测试_断流续写.py
 """
 import io
 import json

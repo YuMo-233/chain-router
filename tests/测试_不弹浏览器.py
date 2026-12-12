@@ -10,7 +10,7 @@
 顺带盯着**测试自己**：任何 `subprocess.Popen(... "chain_router.py")` 没带
 `--no-browser` 就 FAIL——将来新写的测试忘了带，也不会再弹窗。
 
-跑法：python -I 测试_不弹浏览器.py
+跑法：python -I tests/测试_不弹浏览器.py
 """
 import glob
 import io
@@ -61,7 +61,9 @@ check("判据有被调用", "want_browser = want_open_browser()" in src)
 print("---- 测试自己别忘带 --no-browser ----")
 bad = []
 SELF = os.path.basename(__file__)      # 本文件里也写着这些字符串，别自己咬自己
-for p in sorted(glob.glob(os.path.join(ROOT, "测试_*.py"))):
+test_files = sorted(glob.glob(os.path.join(ROOT, "tests", "测试_*.py")))
+check("找到了测试文件", len(test_files) > 1)
+for p in test_files:
     if os.path.basename(p) == SELF:
         continue
     text = open(p, encoding="utf-8").read()

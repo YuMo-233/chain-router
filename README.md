@@ -64,6 +64,16 @@ python -m pip install "any-llm-sdk[anthropic,openai]"
 | 💭 思考字段 | 识别 `<think>` 等标签，清理 DSML 残片，统一思考字段。 |
 | 🔎 调用记录与取证 | 查看成员尝试明细和历史。可按 `x-router-request-id` 对照断流事件，取证文件只保存元数据和分片指纹。 |
 
+## 查一次断流
+
+从客户端响应头 `x-router-request-id` 或管理页调用记录拿到 ID，等请求结束后运行。把示例 ID 换成要查的那条。
+
+```bash
+python 查断流.py 1760000000000-42
+```
+
+输出包含断开的时间和原因、是否准备换模型、网关成功写出的正文分片数。命令只读现有取证文件和上一份轮转文件，输出只包含元数据。
+
 ## 配置
 
 下面定义了一个 `demo` 路由组，先尝试上游 A，再尝试上游 B。把示例地址、密钥和模型名替换成你自己的值。
@@ -88,13 +98,16 @@ python -m pip install "any-llm-sdk[anthropic,openai]"
 ## 开发与测试
 
 - [`chain_router.py`](chain_router.py) 是启动入口，[`router/`](router/) 包含网关和管理页。
-- [`tests/`](tests/) 包含各自独立运行的回归脚本，`runtime/` 保存本地运行记录。
 - [开发文档](开发文档.md) · [项目词汇](CONTEXT.md) · [架构决策](docs/adr/)
 
+在仓库根目录运行测试。默认跑 Python 和管理页测试，后者需要 Node.js。
+
 ```bash
-python -I tests/测试_断流接手.py
-node tests/测试_分页.js
+python -I -X utf8 tests/_run_all.py
+python -I -X utf8 tests/_run_all.py 断流
 ```
+
+可以用 `--lang python` 或 `--lang js` 只跑一种，详细输出在 `runtime/_run_all.log`。
 
 ## 许可证
 

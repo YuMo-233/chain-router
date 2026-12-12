@@ -1,4 +1,7 @@
-"""回归测试。用本地假上游切断真实 HTTP 流，检查客户端和下一次上游请求。"""
+"""用本地假上游切断真实 HTTP 流，检查客户端和下一次上游请求。
+
+跑法：python -I tests/测试_断流接手.py
+"""
 import json
 import shutil
 import socket
