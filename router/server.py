@@ -3060,7 +3060,7 @@ class Handler(BaseHTTPRequestHandler):
                     line = b'data: ' + json.dumps(obj, ensure_ascii=False).encode() + b'\n\n'
                     if d_added:
                         emit_body(d_out.pop())
-                if terminal_frame:
+                if fr_now or (calls and not tc_hold_on):
                     cont_release()
                 if tc_hold_on and calls:
                     if held_since is None:
@@ -3131,10 +3131,13 @@ class Handler(BaseHTTPRequestHandler):
                 attempt_done.set()
             if resp is not None:
                 resp.close()
-        # 续写开头扣着的那段必须先放出去：整段都没攒够比对窗口时它一帧正文都没
-        # 发过，started 还是 False，而下面整段收尾全关在 if started: 里——不放，
-        # 这段正文就跟着断流一起丢了，客户端只拿到一条「一个字都没有」的半截流。
+        # 工具帧可能一直扣着，这次尝试即使还没开始下发，也要先收齐正文尾巴。
+        # 尾巴和续写开头一起去重，实际下发后才计入下一次接手的前缀。
         emit_body(replay.flush())
+        emit_body(d_flt.flush())
+        if s_tail and not s_in_think:
+            emit_body(s_tail)
+            s_tail = ""
         cont_release()
         if replay.discarded:
             if trace is not None:
@@ -3143,38 +3146,10 @@ class Handler(BaseHTTPRequestHandler):
         if started:
             if d_flt.dropped:
                 log("%s 正文里删掉 %d 个 DSML 残片" % (member, d_flt.dropped))
-            # DSML 过滤扣下的尾巴：流到头了后面不会再来，能留的就吐出去
-            rest = d_flt.flush()
-            if rest:
-                try:
-                    self.write(body_tail_frame(rest))
-                except ClientGone:
-                    raise
-                saw_content = True
-                d_out.append(rest)      # 同上：冲出去的尾巴也算已发正文
-            # 上游没发 finish 就断流：分离缓冲里扣着的尾巴（可能是半个标签）
-            # 在这里冲出去，别让最后几个字跟着断流一起丢
             if s_tail:
-                if s_in_think:
-                    s_think_out += s_tail
-                    s_split_any = True     # 分离过思考：drop 时不发帧也不许 fill 补正文
-                    if s_think_out.strip():
-                        tf = think_out_frame(s_think_out)
-                        if tf:
-                            try:
-                                self.write(tf)
-                            except ClientGone:
-                                raise
-                    s_think_out = ""
-                elif s_tail.strip():
-                    try:
-                        self.write(body_tail_frame(s_tail))
-                    except ClientGone:
-                        raise
-                    saw_content = True
-                    d_out.append(s_tail)    # 同上：分离缓冲冲出的尾巴也算已发正文
-                s_tail, s_in_think = "", False
-                s_think_out = ""
+                tf = think_out_frame(s_think_out + s_tail)
+                if tf:
+                    self.write(tf)
             # merge 模式收尾：思考开了但全程没正文——补 </think> 闭合帧，
             # 保证客户端拿到的是完整闭合的标签（回传历史时请求侧清洗能剥）
             if merge_mode and mst["open"] and not mst["body"]:

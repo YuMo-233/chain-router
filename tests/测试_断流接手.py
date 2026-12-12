@@ -191,6 +191,25 @@ class RecoveryTest(unittest.TestCase):
                      [[frame(SAID, tool=tool('{"city":"北京"}', 'weather'), finish='tool_calls'), DONE]])
         self.check_tool()
 
+    def test_mixed_frame_text_survives_reset(self):
+        extra = '接下来查北京的天气。'
+        mixed = frame(extra, tool=tool('{"city":"断', 'weather'))
+        self.request([[frame(SAID), mixed, RESET_SOCKET], [PART]])
+        self.check_tool(SAID + extra)
+        self.assertEqual(list(map(len, self.calls)), [2, 1, 0])
+        for call in (self.calls[0][1], self.calls[1][0]):
+            self.assertEqual(call['messages'][-2], {'role': 'assistant', 'content': SAID + extra})
+
+    def test_mixed_frame_buffered_text_survives_handoff(self):
+        prefix = '我先检查这个表达式：x '
+        partial = tool('{"city":"断', 'weather')
+        self.request([[frame(prefix), PART, RESET_SOCKET], [frame('<', tool=partial), RESET_SOCKET]],
+                     [[frame(' y。'), *FULL]])
+        self.check_tool(prefix + '< y。')
+        self.assertEqual(list(map(len, self.calls)), [2, 1, 0])
+        self.assertEqual(self.calls[0][1]['messages'][-2], {'role': 'assistant', 'content': prefix})
+        self.assertEqual(self.calls[1][0]['messages'][-2], {'role': 'assistant', 'content': prefix + '<'})
+
     def test_thinking(self):
         self.request([[frame(reasoning_content='只用于本次生成'), PART], [PART]])
         self.check_tool('')
