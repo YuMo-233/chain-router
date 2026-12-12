@@ -445,6 +445,93 @@ def dsml_wake_body(body, said=""):
     return nb
 
 
+# ------------------------------------------------------------ 工具调用唤醒
+# 扣住的工具调用不完整（上游掐断 / 参数是半截 JSON）：半成品一律丢掉，向同一个
+# 成员干净地重拨一次。和残片唤醒同一套路——只是这里把已发出去的正文递过去、
+# 思考不递（那是催出半成品的那段思路，也是思考死循环的饲料）。
+
+TOOL_WAKE_NOTE = ("（系统提示：你刚才的工具调用没有完整发出，"
+                  "也没有执行。）\n"
+                  "请接着继续完成任务：需要调用工具就直接调用，"
+                  "不需要就直接写出正文。")
+
+
+def tool_wake_body(body, said=""):
+    """造一个「工具调用重拨」请求：把上一轮已经发出去的正文（如果有）补成
+    assistant 消息，再追一条 user 提示。只动这一次请求，不回写、不落盘。
+
+    思考（reasoning_content）不递：它属于没跑成的那一段前情，递过去既污染
+    上下文，又是思考死循环的饲料。"""
+    nb = dict(body)
+    msgs = list(body.get("messages") or [])
+    if isinstance(said, str) and said.strip():
+        msgs.append({"role": "assistant", "content": said})
+    msgs.append({"role": "user", "content": TOOL_WAKE_NOTE})
+    nb["messages"] = msgs
+    return nb
+
+
+# ------------------------------------------------------------ 断流续写
+# 上游把连接掐了、话只说了一半：响应头早发出去了，没法像非流式那样悄悄换模型，
+# 所以把已经发出去的正文补成 assistant 消息，让下一个成员接着说完（最多一次）。
+
+def continue_body(body, said, thought=""):
+    """造一个「接着说完」的请求：把已经发出去的正文（连同它对应的思考）补成
+    assistant 消息。只动这一次请求，不回写、不落盘。
+
+    正文续写不加「接着写」这类 user 提示：实测上游把 assistant 结尾当成「话还没说完」
+    自然续上，加提示反而容易换来一句「好的，我接着」或者把开头复述一遍。
+
+    思考挂不挂：带工具的请求本来就回传 assistant 的 reasoning_content
+    （见 strip_reasoning_from_history 的工具轮豁免），这条路是走熟了的；
+    正文为空时思考也一并留空，等于让新成员重新答一轮。"""
+    nb = dict(body)
+    msgs = list(body.get("messages") or [])
+    am = {"role": "assistant", "content": said if isinstance(said, str) else ""}
+    if isinstance(thought, str) and thought.strip():
+        am["reasoning_content"] = thought
+    msgs.append(am)
+    nb["messages"] = msgs
+    return nb
+
+
+CONT_MIN_MATCH = 12      # 少于此字数不算重复：太短容易误伤正常的接续
+CONT_MAX_WINDOW = 300    # 比对窗口：能裁掉多长的复述。上游换个成员重写一段，复述常在
+                         # 100~300 字（一段话、一段代码），只给 60 就会漏出一大截重复。
+                         # 这个值同时也是「续写开头先扣多少字再定裁多少」的阈值。
+
+
+def cut_repeated_head(sent, new):
+    """续写开头把已经说过的话重说一遍时，返回 new 里该从哪个字接着发。
+
+    上游续写常把「1, 2, 3,」写成「1,2,3,」——分隔空白不一样，所以比对时忽略
+    空白，裁剪按原文位置来。撞不上返回 0（原样发）。
+
+    只认「已发内容的结尾」被「续写的开头」逐字复述这一种形态；正文正常接续
+    （换个话题、接着列下一条）撞不上，不会被裁。"""
+    if not isinstance(sent, str) or not isinstance(new, str) or not sent:
+        return 0
+    a = re.sub(r"\s+", "", sent)
+    if len(a) < CONT_MIN_MATCH:
+        return 0
+    a = a[-CONT_MAX_WINDOW:]
+    top = min(len(a), CONT_MAX_WINDOW)
+    # 原文下标与「去空白后的字数」的对应表：第 j 个非空白字停在原文的哪个位置
+    idx = []
+    i = 0
+    while i < len(new) and len(idx) < top:
+        if new[i].strip():
+            idx.append(i)
+        i += 1
+    if len(idx) < CONT_MIN_MATCH:
+        return 0
+    for k in range(min(top, len(idx)), CONT_MIN_MATCH - 1, -1):
+        # new 开头 k 个非空白字拼起来（忽略空白），跟已发内容的结尾 k 个字比
+        head = "".join(c for c in new[:idx[k - 1] + 1] if c.strip())
+        if a[-k:] == head:
+            return idx[k - 1] + 1
+    return 0
+
 # ------------------------------------------------------------ 系统提示词注入（嘱咐）
 # 路由器把请求转给上游之前，往 system 段末尾悄悄追加一段嘱咐（词表
 # 「系统提示词注入」）。客户端看不到、不写进历史、不落盘；会话指纹的

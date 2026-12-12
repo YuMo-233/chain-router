@@ -45,6 +45,12 @@ MEMBERS = ["fake/m%d" % i for i in range(1, 9)]
 state.CONFIG.clear()
 state.CONFIG.update({"chains": {"g": MEMBERS}, "providers": {}})
 
+# 前提：「抖一下只降权」说的是**最近跑通过**的成员。没有成功记录（进程刚起、
+# 一次都没通）的成员算「久未跑通」，抖动照样记账、照样冷却——那是我这次补的
+# 上限（见 测试_久未跑通冷却.py）。所以这里先给每个成员造一条「刚刚跑通过」。
+for _m in MEMBERS:
+    HEALTH.settle(_m, True, tok=None, cfg={"demote_seconds": 60})
+
 
 def settle_once(member, ok, kind="", reason="", cfg=None):
     """走一遍 acquire→settle→release，和真实请求同序。"""

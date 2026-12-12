@@ -1202,6 +1202,21 @@ def member_timeout(member, cfg=None):
 NO_STREAM_OPTIONS = set()
 
 
+# developer 是 OpenAI 自家才认的角色（客户端按新规范把系统提示词发成它）。
+# 兼容 OpenAI 的服务端基本只认 system/user/assistant/tool，见到 developer 直接
+# 400（报文就是 unsupported message role: developer）；测速/页面测试
+# 自己拼的请求体只有 user，所以从来没撞上。出口处只改这一个角色名。
+def normalize_roles(payload):
+    msgs = payload.get("messages")
+    if not isinstance(msgs, list):
+        return
+    if not any(isinstance(m, dict) and m.get("role") == "developer" for m in msgs):
+        return
+    payload["messages"] = [dict(m, role="system")
+                           if isinstance(m, dict) and m.get("role") == "developer" else m
+                           for m in msgs]
+
+
 def upstream(member, body, stream, budget=None, cfg=None, trace=None):
     # cfg 是这个请求进入时的配置快照：中途在页面上保存新配置，
     # 不能把正在跑的这次请求换成另一套 base/key/超时。
@@ -1218,6 +1233,7 @@ def upstream(member, body, stream, budget=None, cfg=None, trace=None):
     else:
         payload["model"] = model
         payload["stream"] = stream
+        normalize_roles(payload)
         if conf.get("cache_breakpoints"):
             # provider 级高级开关：给 system+最后一条消息打 Anthropic 提示缓存断点
             payload = with_cache_breakpoints(payload)

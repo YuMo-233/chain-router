@@ -601,6 +601,8 @@ UI_KEYS = ("listen_port", "listen_key", "providers", "chains", "aliases",
            "risk_marks_extra",
            # 每个成员的耐心值 + 整组保险丝（2026-11-20 批三）
            "timeout_by_member", "chain_fuse",
+           # 工具调用先扣住、攒完整再放（2026-12-12）
+           "hold_tool_calls",
            # 系统提示词注入（嘱咐）（2026-11-24）
            "system_inject", "system_inject_by_chain")
 
@@ -784,6 +786,7 @@ def public_config():
                               (CONFIG.get("timeout_by_member") or {}).items()
                               if isinstance(v, dict)},
         "chain_fuse": int(CONFIG.get("chain_fuse") or 0),
+        "hold_tool_calls": bool(CONFIG.get("hold_tool_calls", True)),
         # 系统提示词注入（嘱咐）
         # 预设文案：从没配过时下发默认文案作为框里的真实内容（可编辑），不是
         # placeholder——placeholder 是灰的、点不到，用户没法直接改默认。

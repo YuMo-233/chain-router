@@ -101,6 +101,48 @@ check("历史开头 analysis 块被剥", body["messages"][0]["content"] == "接�
 check("历史中间的字面量不动",
       body["messages"][1]["content"] == "中间<analysis>字面量</analysis>不动",
       body["messages"][1]["content"])
+print("=== 2b. 历史清洗：tools 豁免（DeepSeek thinking 模式硬要求） ===")
+
+T.CONFIG.update({"keep_reasoning_in_history": False})
+
+# 1) 带 tools：始终豁免——思考字段收敛保留，其余私货照剥
+body = {"messages": [
+    {"role": "assistant", "content": "干完了",
+     "reasoning_content": "reasoning_content 想的"},
+    {"role": "assistant", "content": "<analysis>旧思考</analysis>接着聊",
+     "reasoning": "reasoning 字段想的", "thinking": "私货", "zzz": 1},
+], "tools": [{"type": "function", "function": {"name": "f"}}]}
+T.strip_reasoning_from_history(body)
+check("tools 豁免 → reasoning_content 保留",
+      body["messages"][0].get("reasoning_content") == "reasoning_content 想的",
+      body["messages"][0])
+check("tools 豁免 → reasoning 收敛成 reasoning_content",
+      body["messages"][1].get("reasoning_content") == "reasoning 字段想的"
+      and "reasoning" not in body["messages"][1], body["messages"][1])
+check("tools 豁免 → 其余私货照剥",
+      "thinking" not in body["messages"][1] and "zzz" not in body["messages"][1],
+      body["messages"][1])
+check("tools 豁免 → content 里混的思考块照样剥",
+      body["messages"][1]["content"] == "接着聊", body["messages"][1]["content"])
+
+# 2) 无 tools 且开关关：照旧剥（治「旧会话挂」）
+body = {"messages": [
+    {"role": "assistant", "content": "你好", "reasoning_content": "不带回去"},
+]}
+T.strip_reasoning_from_history(body)
+check("无 tools 开关关 → 思考剥掉",
+      "reasoning_content" not in body["messages"][0], body["messages"][0])
+
+# 3) 无 tools 但开关开：保留（keep_reasoning_in_history 直连 DeepSeek 用）
+T.CONFIG.update({"keep_reasoning_in_history": True})
+body = {"messages": [
+    {"role": "assistant", "content": "你好", "reasoning_content": "要回传的"},
+]}
+T.strip_reasoning_from_history(body)
+check("无 tools 开关开 → 思考保留",
+      body["messages"][0].get("reasoning_content") == "要回传的",
+      body["messages"][0])
+T.CONFIG.update({"keep_reasoning_in_history": False})
 
 print("=== 3. 流式前缀扣留 ===")
 

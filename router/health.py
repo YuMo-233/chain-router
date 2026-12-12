@@ -133,6 +133,14 @@ BUSY_KINDS = ("transient", "other")
 DEMOTE_AVOID = 5
 SOFT_KINDS = ("transient",)   # 只降权的类别；quota/auth/risk/missing 是硬故障，照常冷却
 
+# 但「抖一下」有个前提：它最近跑通过。
+# SOFT_KINDS 只降权、不累加 fails，而冷却阈值是靠 fails 攒出来的——所以这类
+# 错误永远攒不到阈值，等于没有上限。线上实测：loomy 一个成员被当"抖一下"
+# 处理了 82 次，一次都没冷却，直到它偶然回 400（request 类）才停。
+# 距离最后一次真跑通超过这么久，就不再当抖动：照样排到队尾，但同时按真失败
+# 记账，攒够 fail_threshold 次就按 transient 曲线冷却。
+SOFT_STALE = 3600
+
 
 def demote_seconds(cfg):
     """降权持续多久。0 = 关掉降权，退回「一次失败就记一笔」的老行为。"""
@@ -141,6 +149,15 @@ def demote_seconds(cfg):
     except Exception:
         n = 60
     return max(0, min(n, 600))
+
+
+def soft_stale(st, now):
+    """这个成员是不是已经很久没跑通过了（久到不能再拿「抖一下」解释）。"""
+    last = st.get("ok_at") or 0.0
+    # ok_at 是内存态，进程重启后为 0：这时「有没有成功过」是未知，按未知=久未跑通
+    # 处理。宁可让它在连续失败 fail_threshold 次后冻十几秒（探针会去试、成功即回血），
+    # 也不要它无限重试——后者才是没有上限的那个 bug。
+    return last <= 0 or (now - last) >= SOFT_STALE
 
 
 # 「等位」：组里暂时没有能接的成员时，只要还有「过一会儿会自己好」的，
@@ -154,6 +171,10 @@ HOPELESS_KINDS = ("risk", "auth", "quota", "missing", "request")
 # 冷却解冻时间已知，按它等；并发位什么时候空出来不可预知，一秒看一次。
 # 节拍也别太稀：保险丝到点、客户端断开都靠这个粒度及时收手。
 WAIT_TICK = 1.0
+
+# 愿意为一个「马上解冻、记录干净」的成员多等几秒。组里只剩免费池这种 64 秒必死的
+# 名额时，宁可等健康成员解冻，也别见缝就钻——省那几秒换个截断不划算。
+HEALTHY_WAIT = 10.0
 
 
 INLINE_RETRY_MAX = 5      # 抖动时同一成员原地重试的上限（再多就该换人了）
@@ -619,18 +640,22 @@ class Health(object):
                 # 排到队尾（demote）、先歇几秒（until，但 cooling 保持 False，
                 # 页面上是黄灯「避让」而不是红灯「冷却」）。
                 dsec = demote_seconds(cfg)
+                stale = kind in SOFT_KINDS and soft_stale(st, now)
                 if kind in SOFT_KINDS and dsec > 0 and not give_up_busy:
                     st["demote"] = now + dsec
                     st["demote_why"] = (reason or "")[:120]
-                    if st["until"] <= now:
-                        # 已经在长冷却里的别动它的 until/cooling——那是硬故障
-                        # 留下的，改掉会变成"避让 3600 秒"这种自相矛盾的读数
-                        st["until"] = now + DEMOTE_AVOID
-                        st["cooling"] = False
-                        st["kind"] = kind
-                        st["last"] = ("刚抖了一下（%s）→ 歇 %d 秒，之后排到队尾；不记故障"
-                                      % ((reason or "")[:70], DEMOTE_AVOID))
-                    return
+                    if not stale:
+                        if st["until"] <= now:
+                            # 已经在长冷却里的别动它的 until/cooling——那是硬故障
+                            # 留下的，改掉会变成"避让 3600 秒"这种自相矛盾的读数
+                            st["until"] = now + DEMOTE_AVOID
+                            st["cooling"] = False
+                            st["kind"] = kind
+                            st["last"] = ("刚抖了一下（%s）→ 歇 %d 秒，之后排到队尾；不记故障"
+                                          % ((reason or "")[:70], DEMOTE_AVOID))
+                        return
+                    # 久未跑通：仍然只是排到队尾（上面已写 demote），但往下按真失败
+                    # 记账——它已经不能用"几秒后就好了"解释，再当抖动就是无限重试。
                 # 并发风暴：第一个失败已经把 until 推到未来，同一瞬间进来的其他会话
                 # 会陆续带回同样的错误。这时候再累加 fails，就等于"N 个并发把 60 秒
                 # 冷却撞成半小时"——自己吓自己，还会把本来能用很久的恢复时间拖爆。
@@ -656,15 +681,17 @@ class Health(object):
                 if kind != "risk" and st["fails"] < thr:
                     # 还没到阈值：只记账、不冷却，下一个请求照常可以试它。
                     # 以前这里是"失败一次立刻冷却"，对偶发抖动的线路太狠了。
-                    st["last"] = ("第 %d 次失败（连续 %d 次才冷却）：%s"
-                                  % (st["fails"], thr, (reason or "")[:80]))
+                    st["last"] = ("%s第 %d 次失败（连续 %d 次才冷却）：%s"
+                                  % ("久未跑通，" if stale else "",
+                                     st["fails"], thr, (reason or "")[:80]))
                     return
                 wait = cooldown_wait(cfg, member, kind, st["fails"])
                 st["until"] = now + wait
                 st["cooling"] = True
                 st["kind"] = kind or "other"
                 st["last"] = (reason or "")[:120]
-                msg = "%s 冷却 %ds（%s，连续第 %d 次失败）" % (member, wait, st["kind"], st["fails"])
+                msg = "%s 冷却 %ds（%s，连续第 %d 次失败%s）" % (
+                    member, wait, st["kind"], st["fails"], "，久未跑通" if stale else "")
         # 日志放到锁外面打。Windows 控制台被鼠标选中（QuickEdit）时 print 会卡住，
         # 卡在锁里等于整个健康表一起停摆，所有请求跟着假死。
         if msg:
@@ -734,6 +761,31 @@ class Health(object):
                 return 0.0, ""
             soon = min(soon, room)
         return max(0.05, soon), why
+
+    def healthy_thaw(self, members, exclude=None, now=None):
+        """组里「马上解冻」且记录干净的成员还要几秒？返回 (left, member)，没有就 (None, "")。
+
+        干净 = 没失败记录（fails 为 0）、类别不是死局。这个判据只看「值不值得为它等」：
+        死局等一万年也一样；fails 已经记过的成员说明它自己出过事，拿它当理由让人干等
+        就本末倒置了。
+        """
+        now = time.time() if now is None else now
+        best = None
+        with self.lock:
+            for m in members:
+                if exclude and m in exclude:
+                    continue
+                st = self._get(m)
+                left = st["until"] - now
+                if left <= 0 or left > HEALTHY_WAIT:
+                    continue
+                if st.get("fails", 0):
+                    continue
+                if (st.get("kind") or "") in HOPELESS_KINDS:
+                    continue
+                if best is None or left < best[0]:
+                    best = (left, m)
+        return best if best else (None, "")
 
     def snapshot(self):
         now = time.time()

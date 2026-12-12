@@ -2119,7 +2119,7 @@ function viewSettings(){
   // 用户刚展开、读着读着就自己收回去了（原生 details 的 open 只活在这一份 DOM 上）。
   h+='<div class="card" data-oc="高级"><div class="card-h"><b>高级</b><span class="grow"></span>'+
       '<span class="dim2" style="font-size:11.5px">低频、偏技术，不确定就别动</span></div>'+
-    '<div class="card-b"><details id="advbox"'+advOpenAttr()+'><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">展开看（9 项）</summary>'+
+    '<div class="card-b"><details id="advbox"'+advOpenAttr()+'><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">展开看（10 项）</summary>'+
       '<div style="margin-top:14px">'+
         row("单次读取超时","一个成员整轮最多读多久。出字流畅（帧间隔没超静默限制、且不超过 10 秒）会自动续期，总时长最多 4 倍封顶；整组有时限时以组为先。慢模型排前面时可以给大点","request_timeout","秒")+
         row("整组总时限","一组试下来最多花多久，超了就不试了。填 0 = <b>不限</b>（慢模型排在后面时不会被前面的人吃光时间），兜底交给下面的「保险丝」","chain_timeout","秒")+
@@ -2128,6 +2128,8 @@ function viewSettings(){
           '<label class="sw"><input type="checkbox" '+P("split_embedded_think")+'" '+((c.split_embedded_think!==false)?"checked":"")+'><i></i></label></div>'+
         '<div class="swrow"><div class="txt"><b>残片自动唤醒</b><span>模型想把一半的话说成内部指令、标记没发完就收场，导致整轮什么都没产出。打开后会自动再要一次「接着说」（改完要保存）</span></div>'+
           '<label class="sw"><input type="checkbox" '+P("dsml_wakeup")+'" '+((c.dsml_wakeup!==false)?"checked":"")+'><i></i></label></div>'+
+      '<div class="swrow"><div class="txt"><b>工具调用拼完整再发</b><span>上游是边算边把工具调用拆成碎片传下来的。打开后这些碎片先扣在网关里，等上游说完了再一次性交给客户端——放出去之前还会校验每个工具调用的参数是不是完整 JSON。上游半路断了或者参数是半截的，半成品一律丢掉、让同一个模型干净地重来一次（一次请求只重来一次），客户端拿不到半截 JSON。关掉＝边收边发，断了只能报错（改完要保存）</span></div>'+
+          '<label class="sw"><input type="checkbox" '+P("hold_tool_calls")+'" '+((c.hold_tool_calls!==false)?"checked":"")+'><i></i></label></div>'+
         row("抖动后排队尾多久","抖一下不算故障，只是这段时间它排在队尾、最后才轮到。0 = 关掉（抖一下就按失败记一笔）","demote_seconds","秒")+
         row("抖动时原地重试次数","抖一下（限流 / 超时 / 5xx / 连不上）时，同一个模型先原地重试几次再换下一个。0 = 关掉（一抖就换人）。适合「额度多但不稳」的上游模型，少浪费它的额度、也少把提示缓存炸掉","inline_retry","次")+
         row("原地重试间隔","每次原地重试前先歇几秒。0 = 不等待、立刻连打（上游可能更反感这个刚被限流的模型）","inline_retry_wait","秒")+

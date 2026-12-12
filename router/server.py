@@ -1757,6 +1757,7 @@ class Handler(BaseHTTPRequestHandler):
         no_hope = False        # 组里只剩死局（额度真尽/key 坏/模型没了…），等也不会好
         dead_set = {}          # 本轮已确认「换谁都没用」的成员（余额/鉴权/模型/请求）
         fired_any = 0          # 整个请求一共真打出去几次（跨轮计数）
+        defer_budget = HEALTHY_WAIT   # 愿为「马上解冻的健康成员」让出的等待总量（秒）
         recovery = self.recovery
         body_base = body
         last_request = None    # 上游说"你这个请求本身不行"时记下来，最后再透给客户端
@@ -1804,6 +1805,26 @@ class Handler(BaseHTTPRequestHandler):
                         tried.append("%s（%s）" % (member, why))
                         self.note_skip(member, why)
                         continue
+                # 见缝就钻会吃亏：这一轮就是差 4 秒有个健康成员解冻，我们却立刻上了
+                # 个 64 秒必死的免费池，整单白跑。这里反过来——只要组里有个「记录干净、
+                # 马上解冻」的成员，就宁可这次先不占这种没把握的名额，等它出来。
+                # 「没把握」= 有失败记录，或者一次都没跑通过（进程刚起、免费池、试过就
+                # 死的那种）。有成功记录且没失败记录的才算「值得为它让位」。
+                # fired == 0 是防呆：已经派出去过就别为了一个成员再拖一轮。defer_budget
+                # 防止它一直让——健康成员的到期时间自己可能被推后，让到预算用完就用上。
+                if fired == 0 and defer_budget > 0:
+                    wleft, wmember = HEALTH.healthy_thaw(members, exclude=dead_set)
+                    st_now = HEALTH.snapshot().get(member) or {}
+                    weak = (st_now.get("fails", 0) or 0) > 0 or not st_now.get("ok_at")
+                    if wmember and weak:
+                        room = self.deadline - time.time() if self.deadline else None
+                        if room is None or room > wleft + 1.0:
+                            defer_budget -= wleft
+                            why = "先不占：%s 只差 %s解冻，等它（省这次白跑）" % (
+                                wmember, human_left(wleft))
+                            tried.append("%s（%s）" % (member, why))
+                            self.note_skip(member, why)
+                            continue
                 tok = HEALTH.acquire(member)
                 if tok is None:
                     st = HEALTH.snapshot().get(member, {})
@@ -2064,7 +2085,12 @@ class Handler(BaseHTTPRequestHandler):
             # 客户端自己断开。等的时候全局并发槽仍然占着——这是有意的：
             # 拿到槽的请求本来就该排到有成员可用，而不是被中间层提前判死。
             # 唯一不等的是死局（no_hope，见下面的失败分支）。
-            wait_s, why = HEALTH.wait_plan(members, self.deadline, dead_set)
+            # 保险丝只在「派发 / 读上游」时走表：排队等成员自己好不算在内——
+            # 客户端还在、成员过会儿就会解冻，这时候把请求判死没有意义。
+            # 整组总时限（chain_timeout>0）是用户明说的上限，照常算。
+            fuse_mode = getattr(self, "deadline_kind", "") == "保险丝"
+            wait_s, why = HEALTH.wait_plan(
+                members, None if fuse_mode else self.deadline, dead_set)
             if wait_s <= 0:
                 no_hope = True
                 break
@@ -2077,16 +2103,20 @@ class Handler(BaseHTTPRequestHandler):
                 log("组 %s 暂时没有可用成员（%s），继续等（%s）" % (group, why, tail))
                 last_wait_log = time.time()
             ended = time.time() + wait_s
-            heartbeat_at = time.monotonic() + HEARTBEAT_INTERVAL
+            wait_began = time.time()
+            hb_next = time.time() + HEARTBEAT_INTERVAL
             while time.time() < ended:
                 if self.client_gone():
                     raise ClientGone("客户端在等待成员恢复时断开")
-                if self.deadline and time.time() > self.deadline:
+                if self.deadline and not fuse_mode and time.time() > self.deadline:
                     break
-                if time.monotonic() >= heartbeat_at:
+                if time.time() >= hb_next:
                     self.queue_keepalive()
-                    heartbeat_at = time.monotonic() + HEARTBEAT_INTERVAL
+                    hb_next = time.time() + HEARTBEAT_INTERVAL
                 time.sleep(0.05)
+            if fuse_mode and self.deadline:
+                # 把刚才排队等的这段从保险丝预算里退回去，留给真正派发/读上游用
+                self.deadline += time.time() - wait_began
             members = order_by_demote(members)
             tried = []
             continue
@@ -3430,6 +3460,21 @@ def main():
             except Exception:
                 pass
         threading.Thread(target=_open, daemon=True).start()
+    # 预热 anthropic SDK：首次 import 要 7～8 秒（拉 pydantic/httpx 那一串）。
+    # 放在请求路径里就会把这 8 秒算进整组时限——实测 chain_timeout=8 的组第一次
+    # 调 anthropic 供应商必报「整组时间不够读完这个成员的返回」，其实是网关自己
+    # 在 import，跟上游一点关系都没有。所以开服时一次性把它导入，请求路径里只
+    # 命中内存缓存；没装 anthropic 就一条异常，无副作用。
+    if any((p or {}).get("protocol") == "anthropic"
+           for p in (CONFIG.get("providers") or {}).values()):
+        _t = time.time()
+        try:
+            import anthropic  # noqa: F401
+            raw(" 预热 anthropic SDK 完成（%.1f 秒，之后调这个供应商不再等 import）"
+                % (time.time() - _t))
+        except Exception:
+            raw(" 没装 anthropic SDK，协议翻译退回内置实现")
+
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
