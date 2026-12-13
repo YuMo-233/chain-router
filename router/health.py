@@ -696,6 +696,7 @@ class Health(object):
         # 卡在锁里等于整个健康表一起停摆，所有请求跟着假死。
         if msg:
             log(msg)
+        RUNTIME_STATE_DIRTY.set()
 
     def hold(self, member, seconds, kind="", reason="", tok=None):
         """上游给了 Retry-After，就照着它来，别自己瞎猜退避曲线。"""
@@ -716,6 +717,31 @@ class Health(object):
             st["last"] = (reason or "")[:120]
             left = int(st["until"] - now)
         log("%s 按上游要求冷却 %ds（Retry-After）" % (member, left))
+        RUNTIME_STATE_DIRTY.set()
+
+    def clear_cooldown(self, member):
+        """人手动点「取消冷却」：立刻解冻，不经过测试。返回 True 表示原本有冷却记录。
+
+        只清冷却相关字段（until/cooling/fails/kind/last/busy_streak）；
+        降权（demote，抖动排队尾）是另一回事，不动；ok_at 留着，页面还能看上次成功。
+        probing 不动：正在飞的探针回来照常 settle，凭证代际不受影响。
+        """
+        with self.lock:
+            if not self._known(member):
+                return False
+            st = self._get(member)
+            was = (st.get("until", 0.0) > time.time() or st.get("cooling")
+                   or bool(st.get("fails")))
+            st["until"] = 0.0
+            st["cooling"] = False
+            st["fails"] = 0
+            st["kind"] = ""
+            st["last"] = ""
+            st["busy_streak"] = 0
+        RUNTIME_STATE_DIRTY.set()
+        save_runtime_state()   # 手动动作立即落盘：点完就重启也不丢
+        return bool(was)
+
 
     def wait_plan(self, members, deadline=None, dead=None):
         """组里还有没有「过一会儿会自己好」的成员？有就返回 (等多久, 说明)。
@@ -952,3 +978,157 @@ def worst_kind(kinds, last_kind="", strict=False):
         if k in pool:
             return k
     return ""
+
+
+# ---------------- 运行状态落盘 ----------------
+# 存什么：健康表里的冷却/降权（都是「到期的绝对时间戳」）、失败计数、上次成功时间、
+# 临时置顶、会话亲和。不存 inflight/probing/gen 这类只在本次进程里有意义的瞬时值。
+# 为什么存绝对时间戳：重启时拿当前时间一比就知道还有效没有——今天冻的，明天重启
+# 自然解冻，不会把昨天的冷却背到今天。
+
+def save_runtime_state():
+    """原子写 runtime_state.json。写坏了不影响运行，下次状态变化还会再写。"""
+    now = time.time()
+    with HEALTH.lock:
+        health = {}
+        for m, st in HEALTH.state.items():
+            rec = {"until": st.get("until", 0.0), "cooling": bool(st.get("cooling")),
+                   "fails": st.get("fails", 0), "kind": st.get("kind", ""),
+                   "last": st.get("last", ""), "ok_at": st.get("ok_at", 0.0),
+                   "demote": st.get("demote", 0.0),
+                   "demote_why": st.get("demote_why", "")}
+            if rec["until"] > now or rec["demote"] > now or rec["fails"] or rec["ok_at"]:
+                health[m] = rec
+    with PINS_LOCK:
+        pins = {g: {"member": p.get("member"), "until": p.get("until", 0.0)}
+                for g, p in PINS.items() if p.get("until", 0.0) > now}
+    with AFFINITY_LOCK:
+        affinity = {k: {"member": v.get("member"), "at": v.get("at", 0.0)}
+                    for k, v in AFFINITY.items()
+                    if now - v.get("at", 0.0) <= AFFINITY_TTL}
+    data = json.dumps({"version": 1, "health": health, "pins": pins,
+                       "affinity": affinity}, ensure_ascii=False, indent=2) + "\n"
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".runtime-state-", suffix=".tmp",
+                                   dir=os.path.dirname(RUNTIME_STATE_PATH) or ".")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(data)
+        os.replace(tmp, RUNTIME_STATE_PATH)
+        tmp = None
+    except Exception as e:
+        log("运行状态没存下来（不影响使用）：%s" % e)
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+
+
+def load_runtime_state(mapping=None):
+    """启动读回运行状态。坏文件当没有；已过期的一律丢弃；改名按 mapping 翻键。
+
+    只恢复当前配置里还存在的成员：删掉/改名认不出的成员不重建幽灵记录。
+    """
+    try:
+        with open(RUNTIME_STATE_PATH, "r", encoding="utf-8") as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        return
+    except Exception as e:
+        log("runtime_state.json 读不出来（%s），本次按没有历史状态启动" % e)
+        return
+    if not isinstance(d, dict):
+        return
+    now = time.time()
+    live = {m for ms in (CONFIG.get("chains") or {}).values() for m in ms}
+
+    def mapped(k):
+        return (mapping or {}).get(k, k)
+
+    n_cool = 0
+    with HEALTH.lock:
+        for k, rec in (d.get("health") or {}).items():
+            if not isinstance(k, str) or not isinstance(rec, dict):
+                continue
+            m = mapped(k)
+            if m not in live:
+                continue
+            try:
+                until = float(rec.get("until") or 0.0)
+                demote = float(rec.get("demote") or 0.0)
+                ok_at = float(rec.get("ok_at") or 0.0)
+                fails = int(rec.get("fails") or 0)
+            except (TypeError, ValueError):
+                continue
+            # 绝对时间戳：停机期间已到期的冷却/降权直接作废
+            if until <= now:
+                until = 0.0
+            if demote <= now:
+                demote = 0.0
+            st = HEALTH._get(m)
+            st["until"] = until
+            st["cooling"] = bool(rec.get("cooling"))
+            st["fails"] = max(0, fails)
+            st["kind"] = str(rec.get("kind") or "")
+            st["last"] = str(rec.get("last") or "")
+            st["ok_at"] = ok_at
+            st["demote"] = demote
+            st["demote_why"] = str(rec.get("demote_why") or "")
+            if until > now:
+                n_cool += 1
+    n_pin = 0
+    with PINS_LOCK:
+        for g, rec in (d.get("pins") or {}).items():
+            if not isinstance(rec, dict):
+                continue
+            try:
+                until = float(rec.get("until") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if until <= now:
+                continue
+            PINS[g] = {"member": mapped(str(rec.get("member") or "")), "until": until}
+            n_pin += 1
+    n_aff = 0
+    with AFFINITY_LOCK:
+        for k, rec in (d.get("affinity") or {}).items():
+            if not isinstance(rec, dict):
+                continue
+            try:
+                at = float(rec.get("at") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if now - at > AFFINITY_TTL:
+                continue
+            m = mapped(str(rec.get("member") or ""))
+            if m not in live:
+                continue
+            AFFINITY[k] = {"member": m, "at": at}
+            n_aff += 1
+    if n_cool or n_pin or n_aff:
+        log("读回运行状态：%d 条冷却未到期、%d 条置顶、%d 条会话亲和"
+            % (n_cool, n_pin, n_aff))
+
+
+_SAVER_STARTED = False
+
+
+def state_saver_loop(interval=2.0):
+    """后台落盘：谁改了状态谁把 RUNTIME_STATE_DIRTY 置上，这里批量写，
+    免得每次请求成功都同步写一次盘。"""
+    while True:
+        RUNTIME_STATE_DIRTY.wait(interval)
+        if RUNTIME_STATE_DIRTY.is_set():
+            RUNTIME_STATE_DIRTY.clear()
+            save_runtime_state()
+
+
+def start_state_saver():
+    global _SAVER_STARTED
+    if _SAVER_STARTED:
+        return
+    _SAVER_STARTED = True
+    t = threading.Thread(target=state_saver_loop, name="runtime-state-saver", daemon=True)
+    t.start()

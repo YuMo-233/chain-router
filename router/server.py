@@ -68,10 +68,12 @@ def set_pin(group, member, minutes):
     with PINS_LOCK:
         if not member or minutes <= 0:
             PINS.pop(group, None)
-            return 0.0
-        until = time.time() + max(1, minutes) * 60
-        PINS[group] = {"member": member, "until": until}
-        return until
+            until = 0.0
+        else:
+            until = time.time() + max(1, minutes) * 60
+            PINS[group] = {"member": member, "until": until}
+    RUNTIME_STATE_DIRTY.set()      # 置顶是运行状态，落盘线程会把它存下来
+    return until
 
 
 def pins_snapshot():
@@ -1097,6 +1099,32 @@ class Handler(BaseHTTPRequestHandler):
             log("组「%s」取消临时置顶" % group)
         return self.send_json(200, {"ok": True, "until": until, "pins": pins_snapshot()})
 
+    def clear_cooldown_route(self):
+        """手动取消一个成员的冷却：不等自动到期、也不用先测一发。
+
+        只清冷却，降权/置顶/亲和都不动；如果上游其实还没好，下一次失败
+        会按正常规则重新记冷却——所以这个操作不需要担心「骗了路由器」。
+        """
+        try:
+            body = json.loads(self.body_raw.decode("utf-8") or "{}")
+        except Exception:
+            return self.fail(400, "请求体不是合法 JSON")
+        group = (body.get("group") or "").strip()
+        member = (body.get("member") or "").strip()
+        chains = CONFIG.get("chains") or {}
+        if group not in chains:
+            return self.fail(404, "没有叫「%s」的组" % group)
+        member = to_pid_member(member, name_map(CONFIG)) or member
+        if member not in chains[group]:
+            return self.fail(400, "「%s」不在组「%s」里"
+                             % (display_member(member), group))
+        was = HEALTH.clear_cooldown(member)
+        if was:
+            log("手动取消冷却：%s（组「%s」），新请求立即恢复试它"
+                % (display_member(member), group))
+        return self.send_json(200, {"ok": True, "was_cooling": bool(was)})
+
+
     def export_config(self):
         """把真正的 config.json（含明文密钥）下载走，方便自己留底。"""
         try:
@@ -1185,6 +1213,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
             return self.pin_member()
+        if path == "/_clear_cooldown":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            return self.clear_cooldown_route()
         if path == "/_concur":
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
@@ -3548,6 +3580,8 @@ def main():
     members.backfill_from_calls(LOG)   # 升级首次启动：从现有记录给每个成员补 50 条
     sessions.load_sessions()   # 会话登记表：重启后老会话还能认出同一个短号
     load_concur(_mapping)         # 自己学到的并发上限也读回来：重启不该忘掉撞过的车
+    load_runtime_state(_mapping)  # 冷却/降权/置顶/会话亲和：没到期的接着算
+    start_state_saver()           # 状态变了由后台线程批量落盘
 
     SLOTS.reset(int(CONFIG.get("max_concurrency") or 64))
     port = int(CONFIG.get("listen_port") or 18800)
