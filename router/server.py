@@ -3173,8 +3173,11 @@ class Handler(BaseHTTPRequestHandler):
                 kind = self.stream_error_kind or 'transient'
                 tool_retry = pending and (not self.stream_error or kind in SOFT_KINDS)
                 code = (self.stream_error or {}).get('code')
+                # 只发过思考、还没正文时，思考死循环仍可换人；
+                # 正文已经发出去则保持原行为，只收尾，避免把回答重说一遍。
                 temporary = (not self.stream_error or code == 'upstream_truncated'
-                             or kind in SOFT_KINDS and code not in ('member_timeout', 'reasoning_loop', 'repetition'))
+                             or (kind in SOFT_KINDS and code not in ('member_timeout', 'repetition')
+                                 and (code != 'reasoning_loop' or not saw_content)))
                 can_continue = (not saw_finish and temporary and not saw_tool
                                 and (recovery.retry_tool or cfg.get('continue_on_truncate', True)))
                 recovery.action = recovery.interrupt(payload, ''.join(d_out) if started else '',
