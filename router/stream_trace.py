@@ -14,7 +14,9 @@ from .state import RUNTIME_DIR
 
 TRACE_PATH = os.path.join(RUNTIME_DIR, 'stream-trace.jsonl')
 TRACE_BYTES = 32 * 1024 * 1024
-TRACE_EVENTS = 12000
+# 只保留末尾 1024 个元数据事件。实测满 12000 事件约占 7.8 MB，
+# 64 路长思考仅诊断缓存就会多吃约 500 MB；截断点后的接手看末尾窗口足够。
+TRACE_EVENTS = 1024
 FRAME_TOOLS = 8
 _FILE_LOCK = threading.Lock()
 
