@@ -16,6 +16,7 @@
   <a href="#管理界面">界面</a> ·
   <a href="#主要功能">功能</a> ·
   <a href="#配置">配置</a> ·
+  <a href="项目规则.md">项目规则</a> ·
   <a href="开发文档.md">开发文档</a>
 </p>
 
@@ -98,7 +99,7 @@ python 查断流.py 1760000000000-42
 ## 开发与测试
 
 - [`chain_router.py`](chain_router.py) 是启动入口，[`router/`](router/) 包含网关和管理页。
-- [开发文档](开发文档.md) · [项目词汇](CONTEXT.md) · [架构决策](docs/adr/)
+- [项目规则](项目规则.md)（命名·铁律·改完怎么做·已知坑）· [开发文档](开发文档.md) · [项目词汇](CONTEXT.md) · [架构决策](docs/adr/)
 
 在仓库根目录运行测试。默认跑 Python 和管理页测试，后者需要 Node.js。
 
