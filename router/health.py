@@ -548,7 +548,7 @@ class Health(object):
             return max(0.0, self._get(member).get("demote", 0.0) - time.time())
 
     def settle(self, member, ok, kind="", reason="", tok=None, cfg=None, manual=False,
-               inflight=None):
+               inflight=None, note=None):
         """
         inflight：调用方在 acquire 之后立刻取的「此刻本机有几个请求在跑它」，
         **含自己这一票**。为什么不在这里现数：settle 回来时自己的名额还没
@@ -580,13 +580,16 @@ class Health(object):
                 if manual:
                     # 人手动点「测试」点通了，就是真通了：冷却直接解除，
                     # 失败计数也清零（自动调度的 heal 策略不掺和进来）。
+                    # note 给「取消冷却」这类不走测试的解冻用，徽标/日志别写「测试通过」——
+                    # 没真打上游却显示测试通过是骗人；默认（不传 note）仍是「手动测试通过」。
                     st["ok_at"] = now
                     was_cooling = st["until"] > now or st["cooling"]
+                    label = note or "手动测试通过"
                     st.update({"fails": 0, "until": 0.0, "kind": "",
-                               "last": "手动测试通过" + ("，冷却已提前解除" if was_cooling else ""),
+                               "last": label + ("，冷却已提前解除" if was_cooling else ""),
                                "cooling": False})
                     if was_cooling:
-                        msg = "%s 手动测试通过，冷却已提前解除" % member
+                        msg = "%s %s，冷却已提前解除" % (member, label)
                     return
                 # 记下"最后一次真跑通"的时间：页面据此区分「没测过」和「刚刚可用」，
                 # 否则刚启动、一次请求都没发过，也会全绿显示"正常"。

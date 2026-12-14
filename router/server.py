@@ -1123,6 +1123,52 @@ class Handler(BaseHTTPRequestHandler):
             log("组「%s」取消临时置顶" % group)
         return self.send_json(200, {"ok": True, "until": until, "pins": pins_snapshot()})
 
+    def clear_cooldown_route(self):
+        """人手动点「取消冷却」：立刻解冻一个成员，不发上游请求、也不用先测一发。
+
+        复用 settle(manual=True) 的成功分支——清冷却、失败计数、原因，副作用跟
+        「测试/测速」点通了完全一致（顺带清排队尾、放宽自学并发上限、把上次成功
+        时间设成现在）。note 让徽标/日志显示「手动取消冷却」而不是「手动测试通过」：
+        没真打上游却写测试通过是骗人。手动动作要立即生效，这里补一次同步落盘——
+        settle 的 manual 分支是锁内 return，跳过了末尾的 RUNTIME_STATE_DIRTY.set()。
+
+        只清冷却，置顶/会话亲和不动；上游其实还没好的话，下次失败照正常规则重新
+        记冷却，所以不用怕「骗了路由器」。
+        """
+        def bad(code, msg):
+            # 前端消费的是 {ok, errors} 形状（同 /_test /_speed /_pin）；fail() 的
+            # {"error": …} 形状前端拿不到 errors，服务端写的具体原因全被吞掉
+            return self.send_json(code, {"ok": False, "errors": [msg]})
+        try:
+            body = json.loads((getattr(self, "body_raw", b"") or b"{}").decode("utf-8") or "{}")
+        except Exception as e:
+            return bad(400, "请求体不是合法 JSON：%s" % e)
+        if not isinstance(body, dict):
+            return bad(400, "请求体要是一个 JSON 对象")
+        group = str(body.get("group") or "").strip()
+        member = str(body.get("member") or "").strip()
+        if not group:
+            return bad(400, "缺少 group（要解冻哪个组）")
+        if not member:
+            return bad(400, "缺少 member（解冻哪个成员）")
+        # 和 pin_member 一个口径：直接用内存里的 CONFIG（页面「保存」会就地更新它），
+        # 不去重读磁盘——手动动作就该立刻作用在眼前这份配置上。
+        cfg = CONFIG
+        chains = cfg.get("chains") or {}
+        if group not in chains:
+            return bad(404, "没有叫「%s」的组" % group)
+        # 前端可能传 pid 串（正常路径）或显示名（旧缓存/手写请求）：统一翻成 pid
+        member = to_pid_member(member, pid_map(cfg)) or member
+        if member not in chains[group]:
+            return bad(400, "「%s」不在组「%s」里" % (display_member(member), group))
+        # settle 会立刻把冷却清掉，所以「本来有没有冷却」得先问
+        was_cooling = "冷却" in (HEALTH.block_reason(member) or "")
+        HEALTH.settle(member, True, cfg=cfg, manual=True, note="手动取消冷却")
+        save_runtime_state()
+        log("手动取消冷却：%s（组「%s」），新请求立即恢复试它"
+            % (display_member(member), group))
+        return self.send_json(200, {"ok": True, "was_cooling": bool(was_cooling)})
+
 
 
 
@@ -1215,6 +1261,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
             return self.pin_member()
+        if path == "/_clear_cooldown":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            return self.clear_cooldown_route()
         if path == "/_concur":
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")

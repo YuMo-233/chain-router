@@ -195,5 +195,118 @@ class RuntimeStateTest(unittest.TestCase):
 
 
 
+
+
+class ClearCooldownRouteTest(unittest.TestCase):
+    """页面「取消冷却」按钮背后的路由：复用 settle(manual=True) 解冻，不发上游请求。
+
+    直接拿假 handler 调 clear_cooldown_route——这方法只碰 body_raw / send_json，
+    不依赖真实 HTTP 往返，比起另起一个网关实例又轻又稳。
+    """
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix=".tmp-clear-", dir=str(ROOT))
+        self.addCleanup(self.tmp.cleanup)
+        self.old_path = health.RUNTIME_STATE_PATH
+        health.RUNTIME_STATE_PATH = str(Path(self.tmp.name) / "runtime_state.json")
+        self.addCleanup(setattr, health, "RUNTIME_STATE_PATH", self.old_path)
+        self.old_cfg = dict(state.CONFIG)
+        set_config(CFG)
+        self.addCleanup(set_config, self.old_cfg)
+        self.old_health = dict(health.HEALTH.state)
+        health.HEALTH.state.clear()
+        self.addCleanup(self._restore_dict, health.HEALTH.state, self.old_health)
+
+    @staticmethod
+    def _restore_dict(d, old):
+        d.clear()
+        d.update(old)
+
+    @staticmethod
+    def _cool(member=MEMBER, until_offset=300, fails=3):
+        st = health.HEALTH._get(member)
+        st.update(until=time.time() + until_offset, cooling=True, fails=fails,
+                  kind="transient", last="boom")
+
+    @staticmethod
+    def _call(payload=None, raw=None):
+        """拿假 handler 调路由，返回 (status_code, obj)。"""
+        from router.server import Handler
+        h = Handler.__new__(Handler)          # 不走 __init__：没有真实 socket
+        h.body_raw = raw if raw is not None else json.dumps(payload or {}).encode("utf-8")
+        got = {}
+
+        def fake_send_json(code, obj, headers=None, etag=False):
+            got["code"] = code
+            got["obj"] = obj
+
+        h.send_json = fake_send_json
+        h.clear_cooldown_route()
+        return got["code"], got["obj"]
+
+    def test_empty_group_400(self):
+        code, obj = self._call(payload={"member": MEMBER})
+        self.assertEqual(code, 400)
+        self.assertEqual(obj["errors"], ["缺少 group（要解冻哪个组）"])
+
+    def test_empty_member_400(self):
+        code, obj = self._call(payload={"group": "g"})
+        self.assertEqual(code, 400)
+        self.assertEqual(obj["errors"], ["缺少 member（解冻哪个成员）"])
+
+    def test_bad_group_404(self):
+        code, obj = self._call(payload={"group": "没有这个组", "member": MEMBER})
+        self.assertEqual(code, 404)
+        self.assertIn("没有这个组", obj["errors"][0])
+
+    def test_member_not_in_group_400(self):
+        code, obj = self._call(payload={"group": "g", "member": "p1/别的"})
+        self.assertEqual(code, 400)
+        self.assertIn("不在组「g」里", obj["errors"][0])
+
+    def test_bad_json_400(self):
+        code, obj = self._call(raw=b"{not json")
+        self.assertEqual(code, 400)
+        self.assertTrue(obj["errors"][0].startswith("请求体不是合法 JSON"))
+
+    def test_clears_cooldown_and_reports_was_cooling(self):
+        self._cool()
+        self.assertTrue(health.HEALTH.state[MEMBER]["cooling"])
+        code, obj = self._call(payload={"group": "g", "member": MEMBER})
+        self.assertEqual(code, 200)
+        self.assertTrue(obj["ok"])
+        self.assertTrue(obj["was_cooling"], "本来在冷却，回包应报 True")
+        st = health.HEALTH.state[MEMBER]
+        self.assertFalse(st["cooling"], "解冻后不应还在冷却")
+        self.assertEqual(st["until"], 0.0)
+        self.assertEqual(st["fails"], 0)
+
+    def test_accepts_pid_passthrough(self):
+        # 页面「保存」后成员串是 pid：路由用 to_pid_member 归一化，已是 pid 的原样返回
+        self._cool()
+        code, obj = self._call(payload={"group": "g", "member": "p1/m1"})
+        self.assertEqual(code, 200)
+        self.assertTrue(obj["ok"])
+
+    def test_was_cooling_false_when_never_cooled(self):
+        # 从没冷却过的成员点取消冷却：不报错，如实报「本来就没有冷却」
+        code, obj = self._call(payload={"group": "g", "member": MEMBER})
+        self.assertEqual(code, 200)
+        self.assertFalse(obj["was_cooling"])
+
+    def test_persists_immediately(self):
+        # 手动动作立即落盘：settle 的 manual 分支提前 return、不置 DIRTY，
+        # 路由补了 save_runtime_state()，所以点完就重启也不丢
+        self._cool()
+        self._call(payload={"group": "g", "member": MEMBER})
+        self.assertTrue(Path(health.RUNTIME_STATE_PATH).exists(), "手动解冻应立即落盘")
+        health.HEALTH.state.clear()
+        health.load_runtime_state()
+        # 记录会留着（ok_at 是刚才，页面据此显示「可用」），但冷却状态必须读回为 False
+        st = health.HEALTH.state.get(MEMBER)
+        if st is not None:
+            self.assertFalse(st["cooling"], "读回后不应还在冷却")
+            self.assertEqual(st["until"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

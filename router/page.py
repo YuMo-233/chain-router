@@ -239,6 +239,11 @@ select.inp{appearance:none;background-image:url("data:image/svg+xml;utf8,<svg xm
   flex-basis:100%;margin-top:2px}   /* 永久独占第二行：「测试/测速/置顶/停用/删除」不跟状态挤一行 */
 .mem .ops .op.danger-gap{margin-left:7px}
 .mem:hover .ops{opacity:1}
+/* 冷却徽标旁边的「取消冷却」：跟红色冷却标签一组的小按钮，不混进右侧操作排 */
+.cool-clear{margin-left:6px;padding:1px 7px;font-size:11px;line-height:18px;border:1px solid #fecaca;
+ border-radius:6px;background:#fff;color:#b91c1c;cursor:pointer;vertical-align:1px}
+.cool-clear:hover{background:#fef2f2}
+.cool-clear:disabled{opacity:.5;cursor:default}
 /* 拖动排序：只有小把手能起拖。整行都能拖的话，手机上上下滑页面会误触成拖动。
    SortableJS（/_vendor/sortable.min.js）负责跟手幽灵行、避让动画、自动滚动、
    触屏指针捕获。这里只定义视觉：抓住的那行浮起来、其余行平滑滑开、原位置留虚线占位框。 */
@@ -1569,7 +1574,18 @@ function ago(ts){
   if(s<86400) return Math.floor(s/3600)+" 小时前";
   return Math.floor(s/86400)+" 天前";
 }
-function healthTag(m){
+function clearWhy(d, status){
+  // 「取消冷却」失败时给一句人话原因：页面接口统一回 {ok:false,errors:[...]}，
+  // 老后端可能回 OpenAI 形状的 {error:{message}}，两个都不给就按状态码说人话。
+  // 单独抽成函数是为了能被 tests/测试_取消冷却.js 抠出来真跑。
+  var why=(d&&d.errors&&d.errors[0])||(d&&d.error&&d.error.message)||"";
+  if(!why) why = status===403 ? "后端只接受本机页面发起的请求，换成 127.0.0.1 打开再点"
+                             : ("后端回 HTTP "+status);
+  return why;
+}
+function healthTag(m, g){
+  // g 缺省时（单参调用，如 tests/测试_用量展示.js）就不画「取消冷却」按钮——那按钮要
+  // 靠 data-group 告诉后端解冻哪个组，拿不到组名就不画，省得点了发个没组名的请求。
   // 避让：只是暂时让开（同一把 key 在别处被用了），不是故障，几秒后就回来。
   // 必须单独一档——判成红色「冷却」夸大了，判成绿色「可用」是骗人：
   // 灯是绿的、门是锁的，人就会问「明明还有一个可用，怎么全挂了」
@@ -1585,8 +1601,9 @@ function healthTag(m){
     // 和下面的每秒倒计时用同一套格式（X 分 Y 秒），不然初次渲染是「3 分钟」，
     // 一秒后突然变成「2 分 59 秒」，格式跳一下
     var txt = m.left>=60 ? "冷却 "+Math.floor(m.left/60)+" 分 "+(m.left%60)+" 秒" : "冷却 "+m.left+" 秒";
+    var clearBtn = (m.id && g) ? '<button class="cool-clear" data-act="clear-cooldown" data-group="'+esc(g)+'" data-member="'+esc(m.id)+'" title="立刻解除冷却，不用等倒计时、也不用先测一发；上游还没好的话下次失败会重新冷却">取消冷却</button>' : '';
     return '<span class="tag bad" data-coolleft="'+m.left+'" title="'+esc(m.last||"")+
-           '；预计 '+hh+' 自动解冻（点这行的「测试」，测通了也会提前解除）">'+txt+'</span>';
+           '；预计 '+hh+' 自动解冻（点「取消冷却」立刻解除；点这行的「测试」，测通了也会提前解除）">'+txt+'</span>'+clearBtn;
   }
   // 降权：刚抖过一次，不记故障，但短时间排到队尾。
   // 这里必须单独占一档、并且覆盖整个 demote 窗口（默认 60 秒）：
@@ -1763,7 +1780,7 @@ function chainRowsHtml(g, hmap){
       '<span class="name" data-act="member-history" data-member="'+esc(m)+'" title="点开看这个模型的全部调用历史（不受面板保留条数限制，按时间倒序、可翻页）">'+esc(dn)+(bad?' <span class="tag bad">供应商不存在</span>':'')+'</span>'+
       '<span class="tag brand ptag" title="只影响新的请求，不动配置里的顺序"'+(pn?'':' style="display:none"')+'>'+esc(pinTxt)+'</span>'+
       (isOff?'<span class="tag plain" title="保存后不再参与这个组">已停用</span>'
-            :(hm[m]?healthTag(hm[m])+(hm[m].last&&hm[m].last!=="正常"
+            :(hm[m]?healthTag(hm[m], g)+(hm[m].last&&hm[m].last!=="正常"
                 ?'<span class="why" title="'+esc(hm[m].last)+'">'+esc(hm[m].last)+'</span>':''):'') )+
       concurTag(dn)+
       spdHtml(dn)+
@@ -3583,6 +3600,41 @@ document.addEventListener("click", async function(ev){
   if(act==="test-one"){
     if(S.dirty){ toast("先保存再测：测的是已保存的配置","bad"); return; }
     testOne(b.dataset.group, b.dataset.member, b); return;
+  }
+  if(act==="clear-cooldown"){
+    // 手动解冻：二级确认后才发；跟「测试」「测速」完全独立，不发任何上游请求
+    var cm=b.dataset.member;
+    if(!cm) return;
+    // 组名必须带上：后端靠它校验「这个成员确实在这个组里」，缺了会直接 400
+    if(!b.dataset.group) return;
+    var cn=dispName(cm);
+    if(!confirm("确定取消「"+cn+"」的冷却吗？\n\n取消后新请求会立刻恢复试它，不用先测试。\n如果上游还没恢复，下次失败会按规则重新冷却。")) return;
+    b.disabled=true;
+    fetch("/_clear_cooldown",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({group:b.dataset.group,member:cm})})
+      .then(function(r){
+        // 回包可能不是 JSON（代理/旧版服务端），也可能干脆是空壳：
+        // 一律兜成一个对象，让下面按 ok 判，别让 r.json() 抛出去变成一句英文报错
+        return r.json().catch(function(){ return {}; }).then(function(d){
+          return {d:d||{}, status:r.status};
+        });
+      })
+      .then(function(res){
+        var d=res.d;
+        if(!d.ok){
+          var why=clearWhy(d, res.status);
+          toast("没取消成："+why,"bad"); return;
+        }
+        // 后端是复用「测试/测速」那段 settle(manual=True)：它把 demote 也清了、ok_at 设成
+        // 现在、自学并发上限还加了一分。本地只抹 left/cooling/fails/last 的话会跟后端
+        // 对不上（黄灯还在、上次成功还是旧时间），所以这里不手改 S.state，直接重拉状态，
+        // 跟 testOne 成功后的做法一致。
+        renderIfIdle();
+        toast(d.was_cooling?("已取消冷却："+cn+"，新请求会恢复试它"):(cn+" 本来就没有冷却"),"ok");
+      })
+      .catch(function(e2){ toast("没取消成："+(e2.message||e2),"bad"); })
+      .finally(function(){ b.disabled=false; });
+    return;
   }
   if(act==="speed-group"){
     if(S.dirty){ toast("先保存再测速：测的是已保存的配置","bad"); return; }
