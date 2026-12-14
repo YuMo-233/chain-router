@@ -235,9 +235,15 @@ select.inp{appearance:none;background-image:url("data:image/svg+xml;utf8,<svg xm
 .mem .name{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;flex:1;min-width:180px;word-break:break-all}
 .mem .why{font-size:11.5px;color:var(--dim2);max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* 删除按钮单独隔开：紧贴一排小按钮时手滑命中率高 */
-.mem .ops{display:flex;gap:1px;opacity:.8;transition:.12s;flex-wrap:wrap;justify-content:flex-end}
+.mem .ops{display:flex;gap:6px;opacity:.8;transition:.12s;flex-wrap:wrap;justify-content:flex-end;
+  flex-basis:100%;margin-top:2px}   /* 永久独占第二行：「测试/测速/置顶/停用/删除」不跟状态挤一行 */
 .mem .ops .op.danger-gap{margin-left:7px}
 .mem:hover .ops{opacity:1}
+/* 冷却徽标旁边的「取消冷却」：跟红色冷却标签一组的小按钮，不混进右侧操作排 */
+.cool-clear{margin-left:6px;padding:1px 7px;font-size:11px;line-height:18px;border:1px solid #fecaca;
+  border-radius:6px;background:#fff;color:#b91c1c;cursor:pointer;vertical-align:1px}
+.cool-clear:hover{background:#fef2f2}
+.cool-clear:disabled{opacity:.5;cursor:default}
 /* 拖动排序：只有小把手能起拖。整行都能拖的话，手机上上下滑页面会误触成拖动。
    SortableJS（/_vendor/sortable.min.js）负责跟手幽灵行、避让动画、自动滚动、
    触屏指针捕获。这里只定义视觉：抓住的那行浮起来、其余行平滑滑开、原位置留虚线占位框。 */
@@ -1159,7 +1165,7 @@ function mhistRowHtml(x, ri, sessMode){
     (sessMode?'<td class="mono">'+esc(x.member||"—")+'</td>':sessCell(x))+
     '<td><span class="tag '+(okk?"ok":"bad")+'">'+esc(x.result)+'</span>'+
       (m.badge?' <span class="dim2" style="font-size:11.5px">'+m.badge+'</span>':'')+'</td>'+
-    '<td class="num dim2">'+x.ms+'ms</td>'+
+    '<td class="num dim2">'+fmtMs(x.ms)+'</td>'+
     tokCell(tk&&tk.tin,"tokio",x,"输入")+
     tokCell(tk&&tk.tout,"tokio",x,"输出",estOut)+
     tokCell(tk&&tk.cache,"tokio",x,"缓存命中",false,tokCacheWhy(x))+
@@ -1378,7 +1384,7 @@ function attemptsRow(x, lp){
        '<span class="attm mono">'+esc(dispName(a.member||""))+'</span>'+
        '<span class="tag '+cls+'">'+tag+'</span>'+
        '<span class="attw" title="'+esc(a.why||"")+'">'+esc(show||"——")+'</span>'+
-       '<span class="dim2" style="white-space:nowrap">'+(a.ms?a.ms+"ms":"")+'</span></div>';
+       '<span class="dim2" style="white-space:nowrap">'+(a.ms?fmtMs(a.ms):"")+'</span></div>';
   });
   if(!list.length) h+='<div class="att dim2">这条记录没存内部明细（是本功能上线前的旧记录）</div>';
   return h+'</div></td></tr>';
@@ -1392,6 +1398,15 @@ function fmtElapsed(sec){
   sec=Math.max(0,sec);
   if(sec<60) return sec.toFixed(1)+"s";
   var m=Math.floor(sec/60), s=Math.floor(sec%60);
+  return m+"m "+("0"+s).slice(-2)+"s";
+}
+/* 已完成记录的耗时：10 秒以内用毫秒（快的就是要比出谁更快），
+   再长跟进行中的 fmtElapsed 一样用秒/分秒——「123456ms」没法一眼看懂 */
+function fmtMs(ms){
+  ms=Math.max(0,Number(ms)||0);
+  if(ms<10000) return Math.round(ms)+"ms";
+  if(ms<60000) return (ms/1000).toFixed(1)+"s";
+  var m=Math.floor(ms/60000), s=Math.floor(ms%60000/1000);
   return m+"m "+("0"+s).slice(-2)+"s";
 }
 function liveRowHtml(x, mode){
@@ -1575,8 +1590,9 @@ function healthTag(m){
     // 和下面的每秒倒计时用同一套格式（X 分 Y 秒），不然初次渲染是「3 分钟」，
     // 一秒后突然变成「2 分 59 秒」，格式跳一下
     var txt = m.left>=60 ? "冷却 "+Math.floor(m.left/60)+" 分 "+(m.left%60)+" 秒" : "冷却 "+m.left+" 秒";
+    var clearBtn = m.id ? '<button class="cool-clear" data-act="clear-cooldown" data-member="'+esc(m.id)+'" title="立刻解除冷却，不用等倒计时、也不用先测一发；上游还没好的话下次失败会重新冷却">取消冷却</button>' : '';
     return '<span class="tag bad" data-coolleft="'+m.left+'" title="'+esc(m.last||"")+
-           '；预计 '+hh+' 自动解冻（手动点「测试」测通了会提前解除）">'+txt+'</span>';
+           '；预计 '+hh+' 自动解冻（点「取消冷却」立刻解除；点「测试」测通了也会提前解除）">'+txt+'</span>'+clearBtn;
   }
   // 降权：刚抖过一次，不记故障，但短时间排到队尾。
   // 这里必须单独占一档、并且覆盖整个 demote 窗口（默认 60 秒）：
@@ -1688,7 +1704,7 @@ function logCardHtml(){
        sessCell(x)+'<td class="mono">'+esc(x.member||"—")+'</td>'+
        '<td><span class="tag '+(okk?"ok":"bad")+'">'+esc(x.result)+'</span>'+
          (m.badge?' <span class="dim2" style="font-size:11.5px">'+m.badge+'</span>':'')+'</td>'+
-       '<td class="num dim2">'+x.ms+'ms</td>'+
+       '<td class="num dim2">'+fmtMs(x.ms)+'</td>'+
        tokCell(tk&&tk.tin,"tokio",x,"输入")+
        tokCell(tk&&tk.tout,"tokio",x,"输出",estOut)+
        tokCell(tk&&tk.cache,"tokio",x,"缓存命中",false,tokCacheWhy(x))+
@@ -2356,7 +2372,7 @@ function testBox(g){
   if(r.results && r.results.length){
     var rows=r.results.map(function(x){
       if(x.skipped) return '<div class="trow tdim">'+esc(x.reason||"没测到")+'</div>';
-      var head=esc(x.member)+' <span class="tag '+(x.ok?"ok":"bad")+'">'+(x.ok?("通 ✓ "+x.ms+"ms"):"不通 ✗")+'</span>';
+      var head=esc(x.member)+' <span class="tag '+(x.ok?"ok":"bad")+'">'+(x.ok?("通 ✓ "+fmtMs(x.ms)):"不通 ✗")+'</span>';
       var tail="";
       if(x.cooling) tail+='<span class="why">'+esc(x.reason||"正在冷却，这次没测")+'</span>';
       else if(x.ok) tail+='<span class="why">回：'+esc(x.text||"（空）")+'</span>';
@@ -2368,7 +2384,7 @@ function testBox(g){
       : (r.ok
           ? '按顺序测完了，第一个通的是 <b>'+esc(r.member)+'</b>，真来请求时也按这个顺序挑'
           : '按顺序测完了，一个都没通');
-    return '<div class="note '+(r.ok?"":"bad")+'" style="margin:10px 0"><span>'+head2+'（'+r.ms+'ms）</span></div>'+
+    return '<div class="note '+(r.ok?"":"bad")+'" style="margin:10px 0"><span>'+head2+'（'+fmtMs(r.ms)+'）</span></div>'+
       '<div class="tlist">'+rows+'</div>';
   }
   // 兼容旧结构（万一）
@@ -3572,6 +3588,31 @@ document.addEventListener("click", async function(ev){
     if(S.dirty){ toast("先保存再测：测的是已保存的配置","bad"); return; }
     testOne(b.dataset.group, b.dataset.member, b); return;
   }
+  if(act==="clear-cooldown"){
+    // 手动解冻：二级确认后才发；跟「测试」「测速」完全独立，不发任何上游请求
+    var cm=b.dataset.member;
+    if(!cm) return;
+    var cn=dispName(cm);
+    if(!confirm("确定取消「"+cn+"」的冷却吗？\n\n取消后新请求会立刻恢复试它，不用先测试。\n如果上游还没恢复，下次失败会按规则重新冷却。")) return;
+    b.disabled=true;
+    fetch("/_clear_cooldown",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({group:b.dataset.group,member:cm})})
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        if(!d.ok){ toast("没取消成："+((d.errors||[""])[0]||"未知原因"),"bad"); return; }
+        // 本地立刻把倒计时抹掉再重绘，不用等下一轮轮询才看到变化
+        if(S.state) S.state.groups.forEach(function(gg){
+          gg.members.forEach(function(mm){
+            if(mm.id===cm){ mm.left=0; mm.cooling=false; mm.fails=0; mm.last=""; }
+          });
+        });
+        renderIfIdle();
+        toast(d.was_cooling?("已取消冷却："+cn+"，新请求会恢复试它"):(cn+" 本来就没有冷却"),"ok");
+      })
+      .catch(function(e2){ toast("没取消成："+(e2.message||e2),"bad"); })
+      .finally(function(){ b.disabled=false; });
+    return;
+  }
   if(act==="speed-group"){
     if(S.dirty){ toast("先保存再测速：测的是已保存的配置","bad"); return; }
     askSpeed({group:b.dataset.group}, b, b.dataset.group, "测速中…"); return;
@@ -3838,7 +3879,7 @@ document.addEventListener("click", async function(ev){
     return;
   }
   if(act==="pin"||act==="unpin"){
-    // 置顶不进配置文件，点一下就生效（服务重启就忘了）——所以这里不 touch()。
+    // 置顶不进配置文件，点一下就生效（重启后没到期的也会读回来）——所以这里不 touch()。
     var g5=b.dataset.group;
     var cur=((S.state&&S.state.pins)||{})[g5];
     var doPin=function(mem5, mins){

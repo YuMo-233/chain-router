@@ -1655,6 +1655,7 @@ def record_affinity(sess, member):
         for k in [k for k, v in state.AFFINITY.items()
                   if now - v.get("at", 0) > state.AFFINITY_TTL]:
             state.AFFINITY.pop(k, None)
+    state.RUNTIME_STATE_DIRTY.set()   # 亲和表也落盘，重启 10 分钟内还记得
 
 
 def with_cache_breakpoints(payload):

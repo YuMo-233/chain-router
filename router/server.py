@@ -1,5 +1,6 @@
 """server：HTTP Handler（全部端点 + chat 链路）、Server、模型列举、
 pin 管理、main 入口。"""
+import gc
 import hashlib
 import http.client
 import json
@@ -26,6 +27,7 @@ from .recovery import StreamRecovery, TextReplay, ToolBatch
 from .stream_trace import StreamTrace, transport_failure
 from .thinking import _tag_prefix_len, _tag_prefix_len_any
 from . import anthropic_compat
+from .memory_guard import memory_pressure
 from .health import *
 from . import health        # 存并发自学值那个函数是下划线开头的，import * 带不出来
 from .speed import *
@@ -66,10 +68,12 @@ def set_pin(group, member, minutes):
     with PINS_LOCK:
         if not member or minutes <= 0:
             PINS.pop(group, None)
-            return 0.0
-        until = time.time() + max(1, minutes) * 60
-        PINS[group] = {"member": member, "until": until}
-        return until
+            until = 0.0
+        else:
+            until = time.time() + max(1, minutes) * 60
+            PINS[group] = {"member": member, "until": until}
+    RUNTIME_STATE_DIRTY.set()      # 置顶是运行状态，落盘线程会把它存下来
+    return until
 
 
 def pins_snapshot():
@@ -199,6 +203,19 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
         self._response_lock = threading.RLock()
 
+        self._response_started = False
+
+    def handle_one_request(self):
+        # Handler 会随 keep-alive 跨请求复用，每条请求都重新判断是否已开口。
+        self._response_started = False
+        return super().handle_one_request()
+
+    def flush_headers(self):
+        # 真正要往 socket 刷响应头了才算“已开口”。send_response 只是先在内存
+        # 里排状态行，如果这时 MemoryError，还没给客户端任何字节，重试是安全的。
+        self._response_started = True
+        return super().flush_headers()
+
     def handle(self):
         # 客户端休眠、强杀、拔网线，都会留下半开连接。一个连接一个线程，
         # 没有读超时的话这些线程会永远卡在 readline 上，跑几天就攒一堆。
@@ -217,6 +234,14 @@ class Handler(BaseHTTPRequestHandler):
             # 不接住的话一路穿到 socketserver，每次断开刷一屏 traceback
             self.close_connection = True
 
+        except MemoryError:
+            # chat 的内部恢复已经兜过一轮；走到这里是最后的进程保命网。
+            # 不把内存压力变成一种新客户端错误，也不再尝试分配响应对象。
+
+            self.close_connection = True
+            self.body_raw = b""
+            self._stream_trace = None
+            gc.collect()
     def log_message(self, fmt, *args):
         pass
 
@@ -385,7 +410,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json(code, body, headers=headers)
 
-    def _anthropic_error(self, code, msg, kind=""):
+    def _anthropic_error(self, code, msg, kind="", headers=None):
         """Anthropic 客户端专用的错误响应。
 
         OpenAI 客户端认 {"error":{"message","type","code"}}，Anthropic 客户端认
@@ -393,11 +418,13 @@ class Handler(BaseHTTPRequestHandler):
         直接发 OpenAI 形状，Claude Code 之类的客户端只会报"未知错误"。
         """
         etype = anthropic_compat.openai_error_type(kind or "api_error")
+        merged = {"x-router-error-kind": kind or "upstream"}
+        merged.update(headers or {})
         self.send_bytes(code, "application/json; charset=utf-8",
                         json.dumps({"type": "error",
                                     "error": {"type": etype, "message": msg}},
                                    ensure_ascii=False).encode("utf-8"),
-                        headers={"x-router-error-kind": kind or "upstream"})
+                        headers=merged)
 
     def authed(self):
         want = (CONFIG.get("listen_key") or "").strip()
@@ -1072,6 +1099,32 @@ class Handler(BaseHTTPRequestHandler):
             log("组「%s」取消临时置顶" % group)
         return self.send_json(200, {"ok": True, "until": until, "pins": pins_snapshot()})
 
+    def clear_cooldown_route(self):
+        """手动取消一个成员的冷却：不等自动到期、也不用先测一发。
+
+        只清冷却，降权/置顶/亲和都不动；如果上游其实还没好，下一次失败
+        会按正常规则重新记冷却——所以这个操作不需要担心「骗了路由器」。
+        """
+        try:
+            body = json.loads(self.body_raw.decode("utf-8") or "{}")
+        except Exception:
+            return self.fail(400, "请求体不是合法 JSON")
+        group = (body.get("group") or "").strip()
+        member = (body.get("member") or "").strip()
+        chains = CONFIG.get("chains") or {}
+        if group not in chains:
+            return self.fail(404, "没有叫「%s」的组" % group)
+        member = to_pid_member(member, name_map(CONFIG)) or member
+        if member not in chains[group]:
+            return self.fail(400, "「%s」不在组「%s」里"
+                             % (display_member(member), group))
+        was = HEALTH.clear_cooldown(member)
+        if was:
+            log("手动取消冷却：%s（组「%s」），新请求立即恢复试它"
+                % (display_member(member), group))
+        return self.send_json(200, {"ok": True, "was_cooling": bool(was)})
+
+
     def export_config(self):
         """把真正的 config.json（含明文密钥）下载走，方便自己留底。"""
         try:
@@ -1089,6 +1142,41 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.clean_path()
         reload_config()          # 换过 listen_key 之后第一个请求就该认新的，别先 401 一次
+        # keep-alive 下同一个 Handler 复用，先把上一单的入口模式洗干净。
+        self._anthropic_mode = False
+        self._anthropic_translator = None
+        if path in ("/v1/chat/completions", "/v1/messages") and self.authed():
+            # 排队超时也要按入口协议回错：Anthropic /v1/messages 要 error 外壳，
+            # 不能因为在建立模式字段之前就等超时，漏成 OpenAI 形状。
+            self._anthropic_mode = (path == "/v1/messages")
+            # 高压时先等，不把压力翻译成客户端错误。请求体还留在内核缓冲区里，
+            # 没拿到执行槽之前绝不读进 Python 堆；门外等位不抱几十 MB 行李。
+            # 客户端在门外跑了也不白等，收手让路，不产生新错误。
+            while memory_pressure():
+                if self.client_gone(False):
+                    self.close_connection = True
+                    return
+                time.sleep(0.2)
+            if not SLOTS.acquire(timeout=float(CONFIG.get("queue_timeout") or 30)):
+                self.close_connection = True
+                message = ("本机排队超过 %g 秒还没轮到（max_concurrency=%s）"
+                           % (float(CONFIG.get("queue_timeout") or 30),
+                              CONFIG.get("max_concurrency") or 64))
+                if path == "/v1/messages":
+                    return self._anthropic_error(503, message, "transient",
+                                                 {"Retry-After": "1"})
+                return self.fail(503, message, None, {"retry_after": 1}, "transient")
+            # 槽所有权归本请求：内存重试等位时先交还座位，由 finally 唯一归还。
+            self._execution_slot_held = True
+            try:
+                return self._do_POST(path)
+            finally:
+                if getattr(self, "_execution_slot_held", False):
+                    SLOTS.release()
+                    self._execution_slot_held = False
+        return self._do_POST(path)
+
+    def _do_POST(self, path):
 
         # 先读 body：后面任何一条早退路径（401/403/404/501）都不会把 body
         # 留在连接里，keep-alive 复用才安全。
@@ -1125,6 +1213,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
             return self.pin_member()
+        if path == "/_clear_cooldown":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            return self.clear_cooldown_route()
         if path == "/_concur":
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
@@ -1148,14 +1240,25 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(404, "no route for POST " + self.path, None, None, "missing")
         if not self.authed():
             return self.fail(401, "密钥不对（config.json 里的 listen_key）", None, None, "auth")
-        try:
-            body = json.loads(raw.decode("utf-8") or "{}")
-        except Exception as e:
-            return self.fail(400, "请求体不是合法 JSON：%s" % e, None, None, "request")
+        parse_delay = 0.05
+        while True:
+            try:
+                body = json.loads(raw.decode("utf-8") or "{}")
+                break
+            except MemoryError:
+                # raw 还完整在手里，没必要重读连接；交出执行槽等余量再试。
+                self._memory_backoff(parse_delay)
+                parse_delay = min(parse_delay * 2, 1.0)
+            except Exception as e:
+                return self.fail(400, "请求体不是合法 JSON：%s" % e, None, None, "request")
         if not isinstance(body, dict):
             return self.fail(400, "请求体要是一个 JSON 对象，现在收到的是 %s"
                              % type(body).__name__, None, None, "request")
         # Anthropic 客户端走的是 Messages 协议：翻译成 OpenAI 请求，进同一条 chat()。
+        # 原始字节只用于这次 JSON 解码；管理端点已在上面早退，chat 不再用它。
+        # 大请求若一直把 raw 留到流结束，8 MB 请求会平白多背一份 8 MB。
+        raw = b""
+        self.body_raw = b""
         # 翻译失败（比如 any-llm 没装）就用 Anthropic 格式报错。
         # 注意 Handler 实例在 keep-alive 下跨请求复用，这两个字段每请求都要重置，
         # 否则上一个 Anthropic 请求会把状态漏给下一个 OpenAI 请求（响应被误翻译）。
@@ -1175,33 +1278,89 @@ class Handler(BaseHTTPRequestHandler):
                 # 流式：OpenAI SSE 帧进 write() 前逐帧翻成 Anthropic 事件
                 self._anthropic_translator = anthropic_compat.SSETranslator(
                     body.get("model") or "")
-        # 并发满了先排队等，而不是当场拒绝——外面的客户端看到莫名其妙的 503 最难受。
-        # 等太久（默认 30 秒）才认输。
-        if not SLOTS.acquire(timeout=float(CONFIG.get("queue_timeout") or 30)):
-            return self.fail(503, "本机排队超过 %g 秒还没轮到（max_concurrency=%s）"
-                             % (float(CONFIG.get("queue_timeout") or 30),
-                                CONFIG.get("max_concurrency") or 64), None, {"retry_after": 1},
-                             "transient")
-        trace = None
-        outcome = 'exception'
-        try:
-            # 接单就亮：拿到执行槽立刻登记一行进行中，finally 里随请求一起撤掉。
-            self.live_id = live_begin(bool(body.get("stream")))
-            if body.get('stream'):
-                trace = StreamTrace(self.live_id, 'anthropic' if self._anthropic_mode else 'openai')
-            self._stream_trace = trace
-            self.chat(body)
-            outcome = 'returned'
-        except ClientGone:
-            outcome = 'client_disconnected'
-            self.close_connection = True
-        finally:
-            self._stream_trace = None
-            live_end(getattr(self, "live_id", None))
+        return self._chat_with_memory_recovery(body)
+
+    def _release_execution_slot(self):
+        """交出执行槽。等内存时不要占着唯一座位睡觉，把路让给别的请求。"""
+        if getattr(self, "_execution_slot_held", False):
             SLOTS.release()
-            if trace is not None:
-                trace.event('request', outcome)
-                trace.finish()
+            self._execution_slot_held = False
+
+    def _memory_backoff(self, seconds):
+        """MemoryError 后的安全等待：交还执行槽、等余量、再自己排队。
+
+        这里没有重试次数上限，是故意的：只要客户端还在等，就继续等而
+        不是把它弹成新错误。客户端断开（trust_half_close=False：响应还
+        没给过，半关写端等响应是合法写法）才收手。后台 sleep 分片，
+        断开不会被一次长睡拖住。
+        """
+        self._release_execution_slot()
+        self._headers_buffer = []
+        gc.collect()
+        remaining = max(0.0, seconds)
+        while remaining > 0:
+            if self.client_gone(False):
+                raise ClientGone()
+            slice_wait = min(0.2, remaining)
+            time.sleep(slice_wait)
+            remaining -= slice_wait
+        while True:
+            if self.client_gone(False):
+                raise ClientGone()
+            if not memory_pressure() and SLOTS.acquire(timeout=0.2):
+                self._execution_slot_held = True
+                return
+            time.sleep(0.2)
+
+    def _chat_with_memory_recovery(self, body):
+        """执行槽由 do_POST 持有；内存分配失败时收拾干净，让出座位再排队重试。
+
+        不向客户端发明 memory_pressure 错误，也不把已经持有的大请求体重读一遍。
+        已给客户端开过流式响应时不能从头重放，交给现有截断收尾并关闭连接。
+        """
+        self._system_inject_done = False
+        retry_delay = 0.05
+        while True:
+            trace = None
+            outcome = 'exception'
+            retry = False
+            try:
+                # 接单就亮：拿到执行槽立刻登记一行进行中，finally 里随这次尝试撤掉。
+                self.live_id = live_begin(bool(body.get("stream")))
+                if body.get('stream'):
+                    trace = StreamTrace(self.live_id, 'anthropic' if self._anthropic_mode else 'openai')
+                self._stream_trace = trace
+                self.chat(body)
+                outcome = 'returned'
+            except ClientGone:
+                outcome = 'client_disconnected'
+                self.close_connection = True
+            except MemoryError:
+                outcome = 'memory_pressure'
+                retry = not getattr(self, '_response_started', False)
+                if not retry:
+                    self.close_connection = True
+            finally:
+                self._stream_trace = None
+                try:
+                    try:
+                        live_end(getattr(self, "live_id", None))
+                    except MemoryError:
+                        # 进行中记录只是展示；响应已发出时也不能再分配重试。
+                        pass
+                finally:
+                    if trace is not None:
+                        try:
+                            trace.event('request', outcome)
+                            trace.finish()
+                        except MemoryError:
+                            # 取证是可选诊断，绝不能反过来把主服务带走。
+                            pass
+            if not retry:
+                return
+            self.body_raw = b""
+            self._memory_backoff(retry_delay)
+            retry_delay = min(retry_delay * 2, 1.0)
 
     def run_test(self):
         # 页面测试也占并发槽：以前绕过 SLOTS，max_concurrency 满了测试还能
@@ -1637,7 +1796,10 @@ class Handler(BaseHTTPRequestHandler):
         # 系统提示词注入（词表「嘱咐」）：组定下来之后、发上游之前拼进 system。
         # 先于下面的会话指纹计算也没关系——指纹锚点本来就跳过 system 段，
         # 注入不改变这个会话的短号。测速/页面测试不经过 chat()，天然不注入。
-        apply_system_inject(body, cfg, group)
+        # MemoryError 后的内部重试复用同一个 body，不能重复拼一遍嘱咐。
+        if not getattr(self, "_system_inject_done", False):
+            apply_system_inject(body, cfg, group)
+            self._system_inject_done = True
         self.tries = 0
         # 真正被派上场的「成员个数」。原地重试会在同一成员上连打几次，tries 记的是
         # 打出去的次数（明细/测速要它），但 x-router-tries 说好的是"试了几个成员"，
@@ -3173,8 +3335,11 @@ class Handler(BaseHTTPRequestHandler):
                 kind = self.stream_error_kind or 'transient'
                 tool_retry = pending and (not self.stream_error or kind in SOFT_KINDS)
                 code = (self.stream_error or {}).get('code')
+                # 只发过思考、还没正文时，思考死循环仍可换人；
+                # 正文已经发出去则保持原行为，只收尾，避免把回答重说一遍。
                 temporary = (not self.stream_error or code == 'upstream_truncated'
-                             or kind in SOFT_KINDS and code not in ('member_timeout', 'reasoning_loop', 'repetition'))
+                             or (kind in SOFT_KINDS and code not in ('member_timeout', 'repetition')
+                                 and (code != 'reasoning_loop' or not saw_content)))
                 can_continue = (not saw_finish and temporary and not saw_tool
                                 and (recovery.retry_tool or cfg.get('continue_on_truncate', True)))
                 recovery.action = recovery.interrupt(payload, ''.join(d_out) if started else '',
@@ -3222,6 +3387,35 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = True
     request_queue_size = 256      # 默认只有 5，并发一上来就 RST
     timeout = 1                   # 让主循环能响应 Ctrl+C
+
+    def process_request(self, request, client_address):
+        # ThreadingHTTPServer 默认每 accept 一条连接就立刻造线程。系统高压时
+        # 先让连接留在已 accept 的内核缓冲区里，别把线程栈和请求体一起请进堆。
+        # 正在执行的流不受影响；余量恢复后照常开工，不向客户端发明错误。
+        # shutdown() 不能被这道等位闸卡死：主人要停服务时立刻收掉这条
+        # 已 accept 连接，让主循环退出去。
+        while memory_pressure():
+            if getattr(self, "_BaseServer__shutdown_request", False):
+                self.shutdown_request(request)
+                return
+            time.sleep(0.2)
+        while True:
+            try:
+                return super().process_request(request, client_address)
+            except MemoryError:
+                gc.collect()
+                if getattr(self, "_BaseServer__shutdown_request", False):
+                    self.shutdown_request(request)
+                    return
+                time.sleep(0.2)
+            except RuntimeError as exc:
+                if "can't start new thread" not in str(exc):
+                    raise
+                gc.collect()
+                if getattr(self, "_BaseServer__shutdown_request", False):
+                    self.shutdown_request(request)
+                    return
+                time.sleep(0.2)
 
 
 def fetch_models(conf):
@@ -3386,6 +3580,8 @@ def main():
     members.backfill_from_calls(LOG)   # 升级首次启动：从现有记录给每个成员补 50 条
     sessions.load_sessions()   # 会话登记表：重启后老会话还能认出同一个短号
     load_concur(_mapping)         # 自己学到的并发上限也读回来：重启不该忘掉撞过的车
+    load_runtime_state(_mapping)  # 冷却/降权/置顶/会话亲和：没到期的接着算
+    start_state_saver()           # 状态变了由后台线程批量落盘
 
     SLOTS.reset(int(CONFIG.get("max_concurrency") or 64))
     port = int(CONFIG.get("listen_port") or 18800)

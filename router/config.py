@@ -188,6 +188,8 @@ def reload_config(force=False):
                 # 留着只会在概览上挂一条"生效中"的假消息。
                 if m not in ms or m in disabled_of(new, g):
                     PINS.pop(g, None)
+        RUNTIME_STATE_DIRTY.set()      # 清了旧故障/旧置顶，让落盘文件同步更新
+
         # 这两项是启动时定死的，改了也没用。不说清楚，人会以为已经生效了。
         if old_port and str(new.get("listen_port")) != str(old_port):
             log("注意：listen_port 改了要重启才生效（现在是 %s）" % old_port)

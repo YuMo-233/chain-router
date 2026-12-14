@@ -67,8 +67,12 @@ def sse(obj):
     return ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8")
 
 
-def chunk(content=None, fr=None):
-    dlt = {"content": content} if content is not None else {}
+def chunk(content=None, fr=None, thinking=None):
+    dlt = {}
+    if content is not None:
+        dlt["content"] = content
+    if thinking is not None:
+        dlt["reasoning_content"] = thinking
     return {"id": "x", "object": "chat.completion.chunk", "model": "m",
             "choices": [{"index": 0, "delta": dlt, "finish_reason": fr}]}
 
@@ -88,6 +92,8 @@ class Bad(BaseHTTPRequestHandler):
         frames = []
         if MODE["bad"] == "loop_after_content":
             frames.append(chunk("先说一句正文"))
+        elif MODE["bad"] == "loop_after_thinking":
+            frames.append(chunk(thinking="反复推演同一个分支"))
         frames.append({"error": {"message": LOOP_MSG, "type": "server_error",
                                  "code": "REASONING_LOOP"}})
         for f in frames:
@@ -129,10 +135,12 @@ def run_router(tmp):
         "session_affinity": False,
         "providers": {
             "bad": {"base": "http://127.0.0.1:%d/v1" % BAD_PORT, "key": "x", "label": "bad"},
+            "bad_think": {"base": "http://127.0.0.1:%d/v1" % BAD_PORT, "key": "x", "label": "bad_think"},
             "good": {"base": "http://127.0.0.1:%d/v1" % GOOD_PORT, "key": "x", "label": "good"},
         },
-        # 两个组：单成员（看错误帧文案）／双成员（看会不会自动换人）
-        "chains": {"solo": ["bad/m1"], "pair": ["bad/m1", "good/m2"]},
+        # 三个组：单成员（错误帧文案）／坏+好（换人）／纯思考后死循环（换人）
+        "chains": {"solo": ["bad/m1"], "pair": ["bad/m1", "good/m2"],
+                   "pair_think": ["bad_think/m1", "good/m2"]},
         "default_chain": "solo",
     }
     json.dump(cfg, open(os.path.join(tmp, "config.json"), "w", encoding="utf-8"),
@@ -195,6 +203,12 @@ try:
     txt2, errs2 = call("pair")
     check("自动换到好成员", "OK-ANSWER" in txt2, txt2)
     check("全程没有把错误抛给客户端", not errs2, errs2)
+
+    print("=== 4. 端到端：只发过思考，还没正文，也必须内部换人 ===")
+    MODE["bad"] = "loop_after_thinking"
+    txt3, errs3 = call("pair_think")
+    check("纯思考死循环自动换到好成员", "OK-ANSWER" in txt3, txt3)
+    check("纯思考死循环不向客户端抛错误", not errs3, errs3)
 finally:
     proc.terminate()
     try:

@@ -115,9 +115,13 @@ SPEED_BUSY = False
 CONCUR = {}
 CONCUR_LOCK = threading.Lock()
 CONCUR_PATH = os.path.join(RUNTIME_DIR, "concurrency.json")
+# ---- 运行状态落盘：冷却/降权/置顶/会话亲和。存绝对时间戳，重启后按当前时间
+# 判断还有效才恢复；脏标记由 health 的落盘线程消费，谁改了状态谁 set 一下。
+RUNTIME_STATE_PATH = os.path.join(RUNTIME_DIR, "runtime_state.json")
+RUNTIME_STATE_DIRTY = threading.Event()
 
 # ---- 会话亲和表：会话内容 hash → 最近跑通的成员 + 时间戳。
-# 纯内存（重启即忘，跟 pins 一个思路），TTL 到期自动清，防无限长大
+# 随运行状态落盘（没到期的重启后读回来），TTL 到期自动清，防无限长大
 AFFINITY = {}
 AFFINITY_TTL = 600          # 秒。上游提示缓存一般几分钟到十几分钟，10 分钟够吃
 AFFINITY_LOCK = threading.Lock()   # take/record/清理都要包锁：并发迭代 dict 会炸
