@@ -1574,6 +1574,15 @@ function ago(ts){
   if(s<86400) return Math.floor(s/3600)+" 小时前";
   return Math.floor(s/86400)+" 天前";
 }
+function clearWhy(d, status){
+  // 「取消冷却」失败时给一句人话原因：页面接口统一回 {ok:false,errors:[...]}，
+  // 老后端可能回 OpenAI 形状的 {error:{message}}，两个都不给就按状态码说人话。
+  // 单独抽成函数是为了能被 tests/测试_取消冷却.js 抠出来真跑。
+  var why=(d&&d.errors&&d.errors[0])||(d&&d.error&&d.error.message)||"";
+  if(!why) why = status===403 ? "后端只接受本机页面发起的请求，换成 127.0.0.1 打开再点"
+                              : ("后端回 HTTP "+status);
+  return why;
+}
 function healthTag(m){
   // 避让：只是暂时让开（同一把 key 在别处被用了），不是故障，几秒后就回来。
   // 必须单独一档——判成红色「冷却」夸大了，判成绿色「可用」是骗人：
@@ -3597,9 +3606,21 @@ document.addEventListener("click", async function(ev){
     b.disabled=true;
     fetch("/_clear_cooldown",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({group:b.dataset.group,member:cm})})
-      .then(function(r){ return r.json(); })
-      .then(function(d){
-        if(!d.ok){ toast("没取消成："+((d.errors||[""])[0]||"未知原因"),"bad"); return; }
+      .then(function(r){
+        // 回包可能不是 JSON（代理/旧版服务端），也可能干脆是空壳：
+        // 一律兜成一个对象，让下面按 ok 判，别让 r.json() 抛出去变成一句英文报错
+        return r.json().catch(function(){ return {}; }).then(function(d){
+          return {d:d||{}, status:r.status};
+        });
+      })
+      .then(function(res){
+        var d=res.d;
+        if(!d.ok){
+          // 原因优先取页面接口统一的 errors 列表，再退回 OpenAI 形状的 error.message。
+          // 后端哪个形状都不给（比如 403 只接受本机页面）就说人话，别丢「未知原因」
+          var why=clearWhy(d, res.status);
+          toast("没取消成："+why,"bad"); return;
+        }
         // 本地立刻把倒计时抹掉再重绘，不用等下一轮轮询才看到变化
         if(S.state) S.state.groups.forEach(function(gg){
           gg.members.forEach(function(mm){

@@ -1,0 +1,32 @@
+取消冷却改成页面回包形状
+
+页面点「取消冷却」只弹一句「没取消成：未知原因」，两个原因叠在一起。
+
+一、回包形状不对
+clear_cooldown_route 的失败分支用的是 fail()，那是给 OpenAI /
+Anthropic 客户端看的形状 {"error":{"message":...}}，还会按 kind 换状态
+码。页面读的是 d.errors[0]，读不到就只剩默认文案。改成新加的 _ui_fail()，
+跟 /_pin、/_test、/_config 一致：{"ok":false,"errors":[原因]}。
+三种失败（坏 JSON / 没这个组 / 成员不在组里）都换成它。
+
+二、显示名翻不回 pid
+路由里写的是 to_pid_member(member, name_map(CONFIG))，但 name_map 是
+pid→显示名，to_pid_member 要的是 名字→pid，方向反了，显示名形式的成员
+一律翻不动，直接被判「不在组里」回 400。改用 pid_map(CONFIG)。
+
+三、顺手补的
+health.py 探针闸门原来是 cooling and fails>0，把「手动置顶冷却」
+（cooling=True、fails=0）漏在外面；这种冷却到期后不按单探针放行，
+取消完照样被拦。改成只看 cooling。
+page.py 抽出 clearWhy(d, status)：优先 errors[0]，退回 error.message，
+都没有就按 403 说「只接受本机页面」、其余报 HTTP 码，不再丢一句
+「未知原因」。
+
+测试
+新增 tests/测试_取消冷却.js（12 项）抠 page.py 真函数跑 clearWhy 与
+toast 文案；测试_状态落盘.py 加 5 条：清完立刻能取、avoid-only 成员、
+到期单探针（普通冷却与置顶冷却各一条）、路由收显示名。
+测试_分页.js / 测试_历史面板.js 的提取名单漏了 fmtMs，一直
+ReferenceError（HEAD 上就红，不是这轮引入的），一并补上。
+全量 python -I -X utf8 tests/_run_all.py：47 文件全过。
+

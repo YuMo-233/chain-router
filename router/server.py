@@ -1099,6 +1099,19 @@ class Handler(BaseHTTPRequestHandler):
             log("组「%s」取消临时置顶" % group)
         return self.send_json(200, {"ok": True, "until": until, "pins": pins_snapshot()})
 
+    def _ui_fail(self, code, msg, extra=None):
+        """页面自家接口的失败回包：{ok:false, errors:[原因]}。
+
+        跟 /_pin、/_test、/_speed、/_config 一样。别用 fail()——那是给 OpenAI /
+        Anthropic 客户端看的，形状是 {"error":{message,...}}，还会按 kind 换状态码
+        和 error.type；自家页面读不到 errors 就只剩一句「未知原因」。
+        """
+        body = {"ok": False, "errors": [msg]}
+        if extra:
+            body.update(extra)
+        return self.send_json(code, body)
+
+
     def clear_cooldown_route(self):
         """手动取消一个成员的冷却：不等自动到期、也不用先测一发。
 
@@ -1108,16 +1121,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = json.loads(self.body_raw.decode("utf-8") or "{}")
         except Exception:
-            return self.fail(400, "请求体不是合法 JSON")
+            return self._ui_fail(400, "请求体不是合法 JSON")
         group = (body.get("group") or "").strip()
         member = (body.get("member") or "").strip()
         chains = CONFIG.get("chains") or {}
         if group not in chains:
-            return self.fail(404, "没有叫「%s」的组" % group)
-        member = to_pid_member(member, name_map(CONFIG)) or member
+            return self._ui_fail(404, "没有叫「%s」的组" % group)
+        # name_map 是 pid→显示名，翻反了；to_pid_member 要的是 名字→pid
+        member = to_pid_member(member, pid_map(CONFIG)) or member
         if member not in chains[group]:
-            return self.fail(400, "「%s」不在组「%s」里"
-                             % (display_member(member), group))
+            return self._ui_fail(400, "「%s」不在组「%s」里"
+                                  % (display_member(member), group))
         was = HEALTH.clear_cooldown(member)
         if was:
             log("手动取消冷却：%s（组「%s」），新请求立即恢复试它"

@@ -98,6 +98,42 @@ class RuntimeStateTest(unittest.TestCase):
         self.assertEqual(state.PINS["g"]["member"], MEMBER)
         self.assertEqual(state.AFFINITY["s"]["member"], MEMBER)
 
+
+    def test_clear_then_acquire(self):
+        # 点完「取消冷却」必须立刻能被选中，不能还卡着
+        self.cool()
+        self.assertTrue(health.HEALTH.clear_cooldown(MEMBER))
+        tok = health.HEALTH.acquire(MEMBER)
+        self.assertIsNotNone(tok)
+        health.HEALTH.release(MEMBER, tok)
+
+    def test_avoid_only_member_taken_after_clear(self):
+        # 避让/降权只写 until 不记 fails：没到期不放行；取消后必须立刻能选中
+        st = health.HEALTH._get(MEMBER)
+        st.update(until=time.time() + 60, cooling=False, fails=0)
+        self.assertIsNone(health.HEALTH.acquire(MEMBER))
+        self.assertTrue(health.HEALTH.clear_cooldown(MEMBER))
+        tok = health.HEALTH.acquire(MEMBER)
+        self.assertIsNotNone(tok)
+        health.HEALTH.release(MEMBER, tok)
+
+    def test_expired_cooldown_single_probe(self):
+        # 冷却到期后只放一个探针化冰，探针在飞时别人让路
+        st = health.HEALTH._get(MEMBER)
+        st.update(until=time.time() - 1, cooling=True, fails=3)
+        tok = health.HEALTH.acquire(MEMBER)
+        self.assertIsNotNone(tok)
+        self.assertIsNone(health.HEALTH.acquire(MEMBER))
+        health.HEALTH.release(MEMBER, tok)
+
+    def test_hold_cooldown_single_probe(self):
+        # Retry-After hold 出来的冷却不记 fails：到期后单探闸门照样生效
+        st = health.HEALTH._get(MEMBER)
+        st.update(until=time.time() - 1, cooling=True, fails=0)
+        tok = health.HEALTH.acquire(MEMBER)
+        self.assertIsNotNone(tok)
+        self.assertIsNone(health.HEALTH.acquire(MEMBER))
+        health.HEALTH.release(MEMBER, tok)
     def test_unknown_member_not_restored(self):
         Path(self.path).write_text(json.dumps({
             "version": 1,
@@ -208,10 +244,37 @@ class ClearCooldownRouteTest(unittest.TestCase):
         self.assertFalse(d["was_cooling"])
 
     def test_route_rejects_bad_target(self):
-        status, _ = self.post({"group": "nope", "member": MEMBER})
+        status, d = self.post({"group": "nope", "member": MEMBER})
         self.assertEqual(status, 404)
-        status, _ = self.post({"group": "g", "member": "ghost/m"})
+        # 页面按 ok/errors 判成败，错误必须长成页面接口的形状，
+        # 不能走 fail() 的 OpenAI 形状——否则前端只会弹「未知原因」
+        self.assertFalse(d["ok"])
+        self.assertTrue(d["errors"])
+        self.assertIn("nope", d["errors"][0])
+        status, d = self.post({"group": "g", "member": "ghost/m"})
         self.assertEqual(status, 400)
+        self.assertFalse(d["ok"])
+        self.assertTrue(d["errors"])
+        self.assertIn("ghost/m", d["errors"][0])
+
+    def test_route_accepts_display_name(self):
+        # 页面可能传显示名（旧缓存/手写请求）：路由要按「名字→pid」翻回去再查成员表。
+        # 曾经传的是 name_map（pid→名字），方向反了翻不动，显示名一律被判「不在组里」，
+        # 页面上就表现为「取消未成功」。
+        cfg = dict(CFG)
+        cfg["providers"] = {"wanted": dict(CFG["providers"]["p1"], pid="p_00000001")}
+        cfg["chains"] = {"g": ["p_00000001/m1"]}
+        set_config(cfg)
+        self.addCleanup(set_config, CFG)
+        pm = "p_00000001/m1"
+        st = health.HEALTH._get(pm)
+        st.update(until=time.time() + 300, cooling=True, fails=4, kind="transient")
+        status, d = self.post({"group": "g", "member": "wanted/m1"})
+        self.assertEqual(status, 200, d)
+        self.assertTrue(d["ok"])
+        self.assertTrue(d["was_cooling"])
+        self.assertEqual(health.HEALTH.state[pm]["until"], 0.0)
+
 
 
 if __name__ == "__main__":

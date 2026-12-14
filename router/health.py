@@ -496,7 +496,12 @@ class Health(object):
                 # 必须放在 probing 之前：先占探针再被并发挡回去，probing 会永远
                 # 挂着（没人 release），闸门从此只放一个探针之后全卡死。
                 return None
-            if st["cooling"] and st["fails"] > 0:
+            # 解冻后的「单探」闸门：cooling=True 表示这条失败链进过冷却
+            # （或吃过 Retry-After 避让），until 到期后先只放一个探针进去化冰，
+            # 别整组一起往里冲。判据只用 cooling 本身：until>now 的情况上面已经
+            # return None 了，这里再拿 until/cooling 组合判等于永远不生效；
+            # 再拿 fails>0 当开关会漏掉 hold 出来的冷却（hold 不记 fails）。
+            if st["cooling"]:
                 if st["probing"]:
                     return None
                 st["probing"] = True
