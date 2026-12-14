@@ -26,6 +26,7 @@ from .thinking import *
 from .recovery import StreamRecovery, TextReplay, ToolBatch
 from .stream_trace import StreamTrace, transport_failure
 from .thinking import _tag_prefix_len, _tag_prefix_len_any
+from .tool_markup import MARKUP_INDEX_BASE, MarkupFilter, as_tool_calls, repair_message
 from . import anthropic_compat
 from .memory_guard import memory_pressure
 from .health import *
@@ -35,6 +36,29 @@ from .config import *
 from .page import *
 from . import members      # 成员快照：完整历史 = 全局记录 ∪ 快照，按 id 去重
 from . import sessions     # 会话指纹：调用记录里「这条属于哪个会话」，内容自算不靠代理
+
+
+def _declared_tool_names(body):
+    """请求里声明过的工具名（标记修复的白名单）。
+
+    没有声明的工具就一个都不认——“改装”必须严：宁可漏修一次，也不能凭空
+    造一个客户端没定义过的工具调用出去。Anthropic 入口的 body 早就转成
+    OpenAI 形状了，这里不用分协议。
+    """
+    out = []
+    if not isinstance(body, dict):
+        return out
+    for t in (body.get("tools") or []):
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function")
+        nm = fn.get("name") if isinstance(fn, dict) else t.get("name")
+        if isinstance(nm, str) and nm.strip():
+            out.append(nm.strip())
+    for f in (body.get("functions") or []):
+        if isinstance(f, dict) and isinstance(f.get("name"), str) and f["name"].strip():
+            out.append(f["name"].strip())
+    return out
 
 
 def live_view(rec):
@@ -1099,44 +1123,8 @@ class Handler(BaseHTTPRequestHandler):
             log("组「%s」取消临时置顶" % group)
         return self.send_json(200, {"ok": True, "until": until, "pins": pins_snapshot()})
 
-    def _ui_fail(self, code, msg, extra=None):
-        """页面自家接口的失败回包：{ok:false, errors:[原因]}。
-
-        跟 /_pin、/_test、/_speed、/_config 一样。别用 fail()——那是给 OpenAI /
-        Anthropic 客户端看的，形状是 {"error":{message,...}}，还会按 kind 换状态码
-        和 error.type；自家页面读不到 errors 就只剩一句「未知原因」。
-        """
-        body = {"ok": False, "errors": [msg]}
-        if extra:
-            body.update(extra)
-        return self.send_json(code, body)
 
 
-    def clear_cooldown_route(self):
-        """手动取消一个成员的冷却：不等自动到期、也不用先测一发。
-
-        只清冷却，降权/置顶/亲和都不动；如果上游其实还没好，下一次失败
-        会按正常规则重新记冷却——所以这个操作不需要担心「骗了路由器」。
-        """
-        try:
-            body = json.loads(self.body_raw.decode("utf-8") or "{}")
-        except Exception:
-            return self._ui_fail(400, "请求体不是合法 JSON")
-        group = (body.get("group") or "").strip()
-        member = (body.get("member") or "").strip()
-        chains = CONFIG.get("chains") or {}
-        if group not in chains:
-            return self._ui_fail(404, "没有叫「%s」的组" % group)
-        # name_map 是 pid→显示名，翻反了；to_pid_member 要的是 名字→pid
-        member = to_pid_member(member, pid_map(CONFIG)) or member
-        if member not in chains[group]:
-            return self._ui_fail(400, "「%s」不在组「%s」里"
-                                  % (display_member(member), group))
-        was = HEALTH.clear_cooldown(member)
-        if was:
-            log("手动取消冷却：%s（组「%s」），新请求立即恢复试它"
-                % (display_member(member), group))
-        return self.send_json(200, {"ok": True, "was_cooling": bool(was)})
 
 
     def export_config(self):
@@ -1227,10 +1215,6 @@ class Handler(BaseHTTPRequestHandler):
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
             return self.pin_member()
-        if path == "/_clear_cooldown":
-            if not self.same_origin_ok():
-                return self.fail(403, "只接受本机页面发起的请求")
-            return self.clear_cooldown_route()
         if path == "/_concur":
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
@@ -2506,7 +2490,19 @@ class Handler(BaseHTTPRequestHandler):
                     msgd["content"] = body_d
                     chd["message"] = msgd
                     log("正文里删掉 %d 个 DSML 残片" % junk)
-            if (junk and not (msgd.get("content") or "").strip()
+            # 正文里的非标工具调用标记（上游没认出来、原样当正文发了）：认出来就
+            # 换成真的 tool_calls。必须排在唤醒判定前面——那条件里有「没有工具调用」，
+            # 修出调用之后就不该再唤醒（模型已经调过工具了）。
+            markup_hits = 0
+            if cfg.get("tool_markup_repair", True):
+                tool_names = _declared_tool_names(body)
+                if tool_names:
+                    fixed, markup_hits = repair_message(data, tool_names)
+                    if fixed:
+                        log("正文里的工具调用标记已修成 %d 个工具调用" % fixed)
+                    elif markup_hits:
+                        log("正文里有 %d 个工具调用标记没修出来，只删了标记" % markup_hits)
+            if ((junk or markup_hits) and not (msgd.get("content") or "").strip()
                     and not msgd.get("tool_calls")
                     and not getattr(self, "_dsml_woke", False)):
                 self._dsml_woke = True
@@ -2650,6 +2646,11 @@ class Handler(BaseHTTPRequestHandler):
         # 用来判断「这一轮是不是什么都没干、只漏了几个标记」。
         d_flt = DsmlFilter()
         d_out = []
+        # 正文里的非标工具调用标记：认出来就造真调用，认不出就只删标记。
+        # 工具名白名单取请求里声明过的——没声明工具就完全不动手。
+        m_flt = MarkupFilter(_declared_tool_names(body),
+                            bool(cfg.get("tool_markup_repair", True)))
+        m_idx = 0               # 合成调用已经用掉几个序号
         woke = 0                # 已经自动唤醒过几次（最多 1 次，防死循环）
         # 反向合并（LiteLLM 同款）：思考包进 content——首帧前缀 <think>，
         # 首个正文帧前补 </think>，全程没正文就流末补闭合。状态只有两个
@@ -2815,10 +2816,10 @@ class Handler(BaseHTTPRequestHandler):
               · 没出现过工具调用（有工具调用说明它正常工作，标记只是尾巴）
               · 还没唤醒过，上游也没报过错
             """
-            nonlocal resp, d_flt, d_out, think_buf, woke
+            nonlocal resp, d_flt, d_out, think_buf, woke, m_flt, m_idx
             nonlocal s_tail, s_in_think, s_split_any, s_think_out
             nonlocal saw_finish, rep_last, rep_n, buf
-            if (woke or not d_flt.dropped or saw_tool
+            if (woke or not (d_flt.dropped or m_flt.dropped) or saw_tool
                     or "".join(d_out).strip() or self.stream_error
                     or self.truncated):
                 return False
@@ -2830,8 +2831,8 @@ class Handler(BaseHTTPRequestHandler):
             woke += 1
             if trace is not None:
                 trace.event('router', 'dsml_wake')
-            log("%s 整轮只有 DSML 残片（%d 个标记），唤醒一次让它接着说"
-                % (member, d_flt.dropped))
+            log("%s 整轮只有坏标记（%d 个 DSML 残片 + %d 个工具调用标记），唤醒一次让它接着说"
+                % (member, d_flt.dropped, m_flt.dropped))
             try:
                 resp.close()
             except Exception:
@@ -2845,6 +2846,9 @@ class Handler(BaseHTTPRequestHandler):
             resp = new
             # 新一轮从零开始算：上一轮的思考/标记不该混进来
             d_flt, d_out = DsmlFilter(), []
+            m_flt = MarkupFilter(_declared_tool_names(body),
+                                bool(cfg.get("tool_markup_repair", True)))
+            m_idx = 0
             think_buf = []
             s_tail, s_in_think, s_split_any, s_think_out = "", False, False, ""
             saw_finish, rep_last, rep_n = False, "", 0
@@ -3192,6 +3196,22 @@ class Handler(BaseHTTPRequestHandler):
                         if terminal_frame:
                             text_piece += replay.flush()
                         text_piece = d_flt.feed(text_piece)
+                        # 正文里的非标工具调用标记：认出来就攒成真调用，交给下面的
+                        # tool_calls 扣留/校验/放行（客户端看到的就是标准帧）；认不出
+                        # 就只删标记，留给唤醒/换人兜底。
+                        if text_piece and m_flt.enabled:
+                            text_piece = m_flt.feed(text_piece)
+                            got = m_flt.take_calls()
+                            if got:
+                                calls = list(calls or []) + as_tool_calls(
+                                    got, start=m_idx, index_base=MARKUP_INDEX_BASE)
+                                m_idx += len(got)
+                                terminal_frame = True
+                                saw_tool = True
+                                if isinstance(delta, dict):
+                                    delta["tool_calls"] = calls
+                                    line = (b"data: " + json.dumps(obj, ensure_ascii=False)
+                                            .encode("utf-8") + b"\n\n")
                         if text_piece:
                             d_out.append(text_piece)
                             d_added = True
@@ -3311,6 +3331,7 @@ class Handler(BaseHTTPRequestHandler):
         # 尾巴和续写开头一起去重，实际下发后才计入下一次接手的前缀。
         emit_body(replay.flush())
         emit_body(d_flt.flush())
+        emit_body(m_flt.flush())
         if s_tail and not s_in_think:
             emit_body(s_tail)
             s_tail = ""

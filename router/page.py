@@ -239,11 +239,6 @@ select.inp{appearance:none;background-image:url("data:image/svg+xml;utf8,<svg xm
   flex-basis:100%;margin-top:2px}   /* 永久独占第二行：「测试/测速/置顶/停用/删除」不跟状态挤一行 */
 .mem .ops .op.danger-gap{margin-left:7px}
 .mem:hover .ops{opacity:1}
-/* 冷却徽标旁边的「取消冷却」：跟红色冷却标签一组的小按钮，不混进右侧操作排 */
-.cool-clear{margin-left:6px;padding:1px 7px;font-size:11px;line-height:18px;border:1px solid #fecaca;
-  border-radius:6px;background:#fff;color:#b91c1c;cursor:pointer;vertical-align:1px}
-.cool-clear:hover{background:#fef2f2}
-.cool-clear:disabled{opacity:.5;cursor:default}
 /* 拖动排序：只有小把手能起拖。整行都能拖的话，手机上上下滑页面会误触成拖动。
    SortableJS（/_vendor/sortable.min.js）负责跟手幽灵行、避让动画、自动滚动、
    触屏指针捕获。这里只定义视觉：抓住的那行浮起来、其余行平滑滑开、原位置留虚线占位框。 */
@@ -1574,15 +1569,6 @@ function ago(ts){
   if(s<86400) return Math.floor(s/3600)+" 小时前";
   return Math.floor(s/86400)+" 天前";
 }
-function clearWhy(d, status){
-  // 「取消冷却」失败时给一句人话原因：页面接口统一回 {ok:false,errors:[...]}，
-  // 老后端可能回 OpenAI 形状的 {error:{message}}，两个都不给就按状态码说人话。
-  // 单独抽成函数是为了能被 tests/测试_取消冷却.js 抠出来真跑。
-  var why=(d&&d.errors&&d.errors[0])||(d&&d.error&&d.error.message)||"";
-  if(!why) why = status===403 ? "后端只接受本机页面发起的请求，换成 127.0.0.1 打开再点"
-                              : ("后端回 HTTP "+status);
-  return why;
-}
 function healthTag(m){
   // 避让：只是暂时让开（同一把 key 在别处被用了），不是故障，几秒后就回来。
   // 必须单独一档——判成红色「冷却」夸大了，判成绿色「可用」是骗人：
@@ -1599,9 +1585,8 @@ function healthTag(m){
     // 和下面的每秒倒计时用同一套格式（X 分 Y 秒），不然初次渲染是「3 分钟」，
     // 一秒后突然变成「2 分 59 秒」，格式跳一下
     var txt = m.left>=60 ? "冷却 "+Math.floor(m.left/60)+" 分 "+(m.left%60)+" 秒" : "冷却 "+m.left+" 秒";
-    var clearBtn = m.id ? '<button class="cool-clear" data-act="clear-cooldown" data-member="'+esc(m.id)+'" title="立刻解除冷却，不用等倒计时、也不用先测一发；上游还没好的话下次失败会重新冷却">取消冷却</button>' : '';
     return '<span class="tag bad" data-coolleft="'+m.left+'" title="'+esc(m.last||"")+
-           '；预计 '+hh+' 自动解冻（点「取消冷却」立刻解除；点「测试」测通了也会提前解除）">'+txt+'</span>'+clearBtn;
+           '；预计 '+hh+' 自动解冻（点这行的「测试」，测通了也会提前解除）">'+txt+'</span>';
   }
   // 降权：刚抖过一次，不记故障，但短时间排到队尾。
   // 这里必须单独占一档、并且覆盖整个 demote 窗口（默认 60 秒）：
@@ -2155,6 +2140,8 @@ function viewSettings(){
           '<label class="sw"><input type="checkbox" '+P("dsml_wakeup")+'" '+((c.dsml_wakeup!==false)?"checked":"")+'><i></i></label></div>'+
       '<div class="swrow"><div class="txt"><b>工具调用拼完整再发</b><span>上游是边算边把工具调用拆成碎片传下来的。打开后这些碎片先扣在网关里，等上游说完了再一次性交给客户端——放出去之前还会校验每个工具调用的参数是不是完整 JSON。上游半路断了或者参数是半截的，半成品一律丢掉、让同一个模型干净地重来一次（一次请求只重来一次），客户端拿不到半截 JSON。关掉＝边收边发，断了只能报错（改完要保存）</span></div>'+
           '<label class="sw"><input type="checkbox" '+P("hold_tool_calls")+'" '+((c.hold_tool_calls!==false)?"checked":"")+'><i></i></label></div>'+
+        '<div class="swrow"><div class="txt"><b>修复正文里的工具调用标记</b><span>有的上游把工具调用当正文吐出来（满屏 &lt;xxx_tool_call&gt; 标记），客户端既看不到工具调用也看不到回答，这一轮就白跑了。打开后网关把这些标记认出来、换成真正的工具调用；名字对不上请求里声明过的工具、或参数不是合法 JSON 的，只删标记不造调用。关掉＝原样透传（改完要保存）</span></div>'+
+          '<label class="sw"><input type="checkbox" '+P("tool_markup_repair")+'" '+((c.tool_markup_repair!==false)?"checked":"")+'><i></i></label></div>'+
         row("抖动后排队尾多久","抖一下不算故障，只是这段时间它排在队尾、最后才轮到。0 = 关掉（抖一下就按失败记一笔）","demote_seconds","秒")+
         row("抖动时原地重试次数","抖一下（限流 / 超时 / 5xx / 连不上）时，同一个模型先原地重试几次再换下一个。0 = 关掉（一抖就换人）。适合「额度多但不稳」的上游模型，少浪费它的额度、也少把提示缓存炸掉","inline_retry","次")+
         row("原地重试间隔","每次原地重试前先歇几秒。0 = 不等待、立刻连打（上游可能更反感这个刚被限流的模型）","inline_retry_wait","秒")+
@@ -3596,43 +3583,6 @@ document.addEventListener("click", async function(ev){
   if(act==="test-one"){
     if(S.dirty){ toast("先保存再测：测的是已保存的配置","bad"); return; }
     testOne(b.dataset.group, b.dataset.member, b); return;
-  }
-  if(act==="clear-cooldown"){
-    // 手动解冻：二级确认后才发；跟「测试」「测速」完全独立，不发任何上游请求
-    var cm=b.dataset.member;
-    if(!cm) return;
-    var cn=dispName(cm);
-    if(!confirm("确定取消「"+cn+"」的冷却吗？\n\n取消后新请求会立刻恢复试它，不用先测试。\n如果上游还没恢复，下次失败会按规则重新冷却。")) return;
-    b.disabled=true;
-    fetch("/_clear_cooldown",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({group:b.dataset.group,member:cm})})
-      .then(function(r){
-        // 回包可能不是 JSON（代理/旧版服务端），也可能干脆是空壳：
-        // 一律兜成一个对象，让下面按 ok 判，别让 r.json() 抛出去变成一句英文报错
-        return r.json().catch(function(){ return {}; }).then(function(d){
-          return {d:d||{}, status:r.status};
-        });
-      })
-      .then(function(res){
-        var d=res.d;
-        if(!d.ok){
-          // 原因优先取页面接口统一的 errors 列表，再退回 OpenAI 形状的 error.message。
-          // 后端哪个形状都不给（比如 403 只接受本机页面）就说人话，别丢「未知原因」
-          var why=clearWhy(d, res.status);
-          toast("没取消成："+why,"bad"); return;
-        }
-        // 本地立刻把倒计时抹掉再重绘，不用等下一轮轮询才看到变化
-        if(S.state) S.state.groups.forEach(function(gg){
-          gg.members.forEach(function(mm){
-            if(mm.id===cm){ mm.left=0; mm.cooling=false; mm.fails=0; mm.last=""; }
-          });
-        });
-        renderIfIdle();
-        toast(d.was_cooling?("已取消冷却："+cn+"，新请求会恢复试它"):(cn+" 本来就没有冷却"),"ok");
-      })
-      .catch(function(e2){ toast("没取消成："+(e2.message||e2),"bad"); })
-      .finally(function(){ b.disabled=false; });
-    return;
   }
   if(act==="speed-group"){
     if(S.dirty){ toast("先保存再测速：测的是已保存的配置","bad"); return; }
