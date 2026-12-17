@@ -2146,6 +2146,8 @@ function viewSettings(){
           '<label class="sw"><input type="checkbox" '+P("dsml_wakeup")+'" '+((c.dsml_wakeup!==false)?"checked":"")+'><i></i></label></div>'+
       '<div class="swrow"><div class="txt"><b>工具调用拼完整再发</b><span>上游是边算边把工具调用拆成碎片传下来的。打开后这些碎片先扣在网关里，等上游说完了再一次性交给客户端——放出去之前还会校验每个工具调用的参数是不是完整 JSON。上游半路断了或者参数是半截的，半成品一律丢掉、让同一个模型干净地重来一次（一次请求只重来一次），客户端拿不到半截 JSON。关掉＝边收边发，断了只能报错（改完要保存）</span></div>'+
           '<label class="sw"><input type="checkbox" '+P("hold_tool_calls")+'" '+((c.hold_tool_calls!==false)?"checked":"")+'><i></i></label></div>'+
+        '<div class="swrow"><div class="txt"><b>修复正文里的工具调用标记</b><span>有的上游把工具调用当正文吐出来（满屏 &lt;xxx_tool_call&gt; 标记），客户端既看不到工具调用也看不到回答，这一轮就白跑了。打开后网关把这些标记认出来、换成真正的工具调用；名字对不上请求里声明过的工具、或参数不是合法 JSON 的，只删标记不造调用。关掉＝原样透传（改完要保存）</span></div>'+
+          '<label class="sw"><input type="checkbox" '+P("tool_markup_repair")+'" '+((c.tool_markup_repair!==false)?"checked":"")+'><i></i></label></div>'+
         row("抖动后排队尾多久","抖一下不算故障，只是这段时间它排在队尾、最后才轮到。0 = 关掉（抖一下就按失败记一笔）","demote_seconds","秒")+
         row("抖动时原地重试次数","抖一下（限流 / 超时 / 5xx / 连不上）时，同一个模型先原地重试几次再换下一个。0 = 关掉（一抖就换人）。适合「额度多但不稳」的上游模型，少浪费它的额度、也少把提示缓存炸掉","inline_retry","次")+
         row("原地重试间隔","每次原地重试前先歇几秒。0 = 不等待、立刻连打（上游可能更反感这个刚被限流的模型）","inline_retry_wait","秒")+
