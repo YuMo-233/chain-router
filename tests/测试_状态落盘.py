@@ -207,6 +207,47 @@ class ClearCooldownRouteTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertFalse(d["was_cooling"])
 
+    def test_missing_group_shape(self):
+        # 前端按钮漏了 data-group 时发的就是这种 body：JSON.stringify 把
+        # undefined 丢掉，请求里没有 group。后端失败回包必须是
+        # {ok: False, errors: [...]}——前端只读 errors[0]，走 fail() 的
+        # {error: {...}} 形状就没东西可读，只剩默认文案。
+        status, d = self.post({"member": MEMBER})
+        self.assertIn("ok", d, "失败回包必须带 ok 字段，实际：%r" % (d,))
+        self.assertIs(d["ok"], False)
+        errs = d.get("errors")
+        self.assertIsInstance(errs, list, "失败回包要带 errors 数组，实际：%r" % (d,))
+        self.assertTrue(errs and isinstance(errs[0], str) and errs[0].strip(),
+                        "errors[0] 得是非空字符串，实际：%r" % (d,))
+        self.assertNotIn("error", d, "不该退回 fail() 的 {error: ...} 形状")
+
+    def test_unknown_group_shape(self):
+        # 组名不存在时同样走 {ok, errors}，不能退回 fail()
+        status, d = self.post({"group": "__不存在__", "member": MEMBER})
+        self.assertEqual(status, 404)
+        self.assertIn("ok", d, "失败回包必须带 ok 字段，实际：%r" % (d,))
+        self.assertIs(d["ok"], False)
+        errs = d.get("errors")
+        self.assertIsInstance(errs, list, "失败回包要带 errors 数组，实际：%r" % (d,))
+        self.assertTrue(errs and isinstance(errs[0], str) and errs[0].strip(),
+                        "errors[0] 得是非空字符串，实际：%r" % (d,))
+        self.assertNotIn("error", d)
+
+    def test_bad_json_shape(self):
+        # 请求体不是合法 JSON 也走同一个失败形状
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("POST", "/_clear_cooldown", "{not json",
+                  {"Content-Type": "application/json",
+                   "Origin": "http://127.0.0.1:%d" % self.port})
+        r = c.getresponse()
+        raw = r.read()
+        c.close()
+        d = json.loads(raw or b"{}")
+        self.assertEqual(r.status, 400, d)
+        self.assertIs(d.get("ok"), False)
+        self.assertTrue(d["errors"] and isinstance(d["errors"][0], str)
+                        and d["errors"][0].strip(), d)
+        self.assertNotIn("error", d)
     def test_route_rejects_bad_target(self):
         status, _ = self.post({"group": "nope", "member": MEMBER})
         self.assertEqual(status, 404)

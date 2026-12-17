@@ -411,6 +411,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json(code, body, headers=headers)
 
+    def admin_bad(self, code, msg):
+        """管理接口的失败回包，形状固定 {"ok": False, "errors": [一句话]}。
+
+        前端只读 errors[0] 当原因（/_test /_speed /_pin /_clear_cooldown 都一样）。
+        fail() 回的是 OpenAI 形状的 {"error": {"message": ...}}，走那条路前端读不到
+        errors，服务端写的具体原因全被吞成一句「未知原因」。所以管理路由的失败
+        一律走这里，别各自再抄一份 send_json。"""
+        return self.send_json(code, {"ok": False, "errors": [msg]})
+
     def _anthropic_error(self, code, msg, kind="", headers=None):
         """Anthropic 客户端专用的错误响应。
 
@@ -1043,9 +1052,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = json.loads((getattr(self, "body_raw", b"") or b"{}").decode("utf-8") or "{}")
         except Exception as e:
-            return self.send_json(400, {"ok": False, "errors": ["请求体不是合法 JSON：%s" % e]})
+            return self.admin_bad(400, "请求体不是合法 JSON：%s" % e)
         if not isinstance(body, dict):
-            return self.send_json(400, {"ok": False, "errors": ["请求体要是一个 JSON 对象"]})
+            return self.admin_bad(400, "请求体要是一个 JSON 对象")
         member = str(body.get("member") or "").strip()
         # 页面传过来的可能是显示名（快照出口翻过）：统一翻回 pid 再删
         member = to_pid_member(member, name_map(CONFIG)) or member
@@ -1061,40 +1070,35 @@ class Handler(BaseHTTPRequestHandler):
         它是临时手段（"这家的额度快过期了，先把它用掉"），
         关掉服务就该忘掉，不然下次开机还压着顺序，人会莫名其妙。
         """
-        def bad(code, msg):
-            # 前端消费的是 {ok, errors} 形状（同 /_test /_speed）；fail() 的
-            # {"error": …} 形状前端拿不到 errors，服务端写的具体原因全被
-            # 「没成功」吞掉，所以这里统一走 send_json
-            return self.send_json(code, {"ok": False, "errors": [msg]})
         try:
             body = json.loads((getattr(self, "body_raw", b"") or b"{}").decode("utf-8") or "{}")
         except Exception as e:
-            return bad(400, "请求体不是合法 JSON：%s" % e)
+            return self.admin_bad(400, "请求体不是合法 JSON：%s" % e)
         if not isinstance(body, dict):
-            return bad(400, "请求体要是一个 JSON 对象")
+            return self.admin_bad(400, "请求体要是一个 JSON 对象")
         group = str(body.get("group") or "").strip()
         member = str(body.get("member") or "").strip()
         if not group:
-            return bad(400, "缺少 group（要置顶哪个组）")
+            return self.admin_bad(400, "缺少 group（要置顶哪个组）")
         raw_min = body.get("minutes", 0)
         # 严格一点：True/False、"30"、30.9 全都当错误，别让人以为设了 30 分钟
         # 实际只置顶 1 分钟（True 会被 int() 变成 1）。
         if isinstance(raw_min, bool) or not isinstance(raw_min, (int, float)) \
                 or (isinstance(raw_min, float) and not math.isfinite(raw_min)):
-            return bad(400, "minutes 要填整数分钟数（0 表示取消置顶）")
+            return self.admin_bad(400, "minutes 要填整数分钟数（0 表示取消置顶）")
         if raw_min != int(raw_min):
-            return bad(400, "minutes 要填整数分钟数，不能带小数")
+            return self.admin_bad(400, "minutes 要填整数分钟数，不能带小数")
         minutes = int(raw_min)
         chains = CONFIG.get("chains") or {}
         if group not in chains:
-            return bad(404, "没有叫「%s」的组" % group)
+            return self.admin_bad(404, "没有叫「%s」的组" % group)
         # 前端可能传 pid 串（正常路径）或显示名（旧缓存/手写请求）：统一翻成 pid
         member = to_pid_member(member, name_map(CONFIG)) or member
         if minutes > 0:
             if member not in chains[group]:
-                return bad(400, "「%s」不在组「%s」里" % (display_member(member), group))
+                return self.admin_bad(400, "「%s」不在组「%s」里" % (display_member(member), group))
             if member in disabled_of(CONFIG, group):
-                return bad(400, "「%s」在组「%s」里是停用状态，置顶也不会被试到；"
+                return self.admin_bad(400, "「%s」在组「%s」里是停用状态，置顶也不会被试到；"
                                 "先点「启用」再置顶" % (display_member(member), group))
             minutes = min(minutes, 1440)      # 最长一天，再长就该改配置而不是置顶了
         until = set_pin(group, member, minutes)
@@ -1113,16 +1117,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = json.loads(self.body_raw.decode("utf-8") or "{}")
         except Exception:
-            return self.fail(400, "请求体不是合法 JSON")
+            return self.admin_bad(400, "请求体不是合法 JSON")
         group = (body.get("group") or "").strip()
         member = (body.get("member") or "").strip()
         chains = CONFIG.get("chains") or {}
         if group not in chains:
-            return self.fail(404, "没有叫「%s」的组" % group)
+            return self.admin_bad(404, "没有叫「%s」的组" % group)
         member = to_pid_member(member, name_map(CONFIG)) or member
         if member not in chains[group]:
-            return self.fail(400, "「%s」不在组「%s」里"
-                             % (display_member(member), group))
+            return self.admin_bad(400, "「%s」不在组「%s」里"
+                                      % (display_member(member), group))
         was = HEALTH.clear_cooldown(member)
         if was:
             log("手动取消冷却：%s（组「%s」），新请求立即恢复试它"
