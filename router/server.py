@@ -2663,6 +2663,12 @@ class Handler(BaseHTTPRequestHandler):
         merge_mode = merge_reasoning_on() and not getattr(self, "_anthropic_mode", False)
         mst = {"open": False, "body": False}   # <think> 已开 / </think> 已补
         model_name = getattr(self, "requested_model", "")
+        # 思考碎片归并（见 thinking.ThinkingFragmentMerger）：思考段之后漏到正文通道的第一帧
+        # 先扣住，下一帧到达时定性它到底是没想完的思考还是真正文。merge 模式思考被包进
+        # content、通道信息在网关内部就没了；drop 模式没有思考通道可并回——判据无从
+        # 施加，这两种情况不启用（每轮尝试起一份新的，天然按响应重置）。
+        frag_on = (not merge_mode) and thinking_forwardable()
+        frag = ThinkingFragmentMerger()
 
         def think_out_frame(text):
             """分离思考该发的帧：drop→None；merge→包进 content（首帧加 <think>）；
@@ -2763,6 +2769,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.write(body_tail_frame(text))
                 d_out.append(text)
 
+        def frag_body_now(held):
+            """把定案成正文的一段立刻发出去（不再进碎片归并状态机）。"""
+            if not held:
+                return
+            frame0 = body_tail_frame(held)
+            if started:
+                self.write(frame0)
+            else:
+                buf.append(frame0)     # 头还没发：排进首帧缓冲，跟原有出字判断走
+            d_out.append(held)
+        
         def release_tc_hold():
             nonlocal held_since
             # 开始写入后即使后面的帧写失败，也不能重放。
@@ -3147,6 +3164,7 @@ class Handler(BaseHTTPRequestHandler):
                 think_frame = None
                 text_piece = piece
                 d_added = False
+                think_arrived = False     # 本帧有没有出现思考通道（碎片归并定性用）
                 if isinstance(piece, str) and piece:
                     out = []
                     s_buf = s_tail + piece
@@ -3209,6 +3227,7 @@ class Handler(BaseHTTPRequestHandler):
                         line = b"data: " + json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n\n"
                     if s_think_out:
                         s_split_any = True     # 分离过思考：drop 时不发帧也不许 fill 补正文
+                        think_arrived = True
                         tf = think_out_frame(s_think_out)
                         if tf:
                             think_frame = tf
@@ -3225,17 +3244,30 @@ class Handler(BaseHTTPRequestHandler):
                         saw_content = True     # 已合并成正文，本帧算正文
                     else:
                         think_buf.append(think)
+                        think_arrived = True
                 # 流式每一帧的 model 也统一成客户端请求的名字，
                 # 否则界面上会看到模型名变成了上游的真名，像请求串了一样
                 want = getattr(self, "requested_model", "")
                 if want and obj.get("model") and obj["model"] != want:
                     obj["model"] = want
                     line = b"data: " + json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n\n"
+                if frag_on and think_arrived and frag.pending:
+                    # 下一帧是思考：扣住的那帧定案成思考，并进思考通道先发
+                    held_t = frag.thinking()
+                    hf = think_out_frame(held_t) if held_t else None
+                    if hf:
+                        think_frame = hf if not think_frame else hf + think_frame
+                elif frag_on and think_arrived:
+                    # 见过思考了：此后正文第一帧要扣住（碎片归并）
+                    frag.see_thinking()
                 if think_frame:
                     if started:
                         self.write(think_frame)   # 已经开始出字就直接写
                     else:
                         buf.append(think_frame)   # 还没开始就排进首帧缓冲
+                if frag_on and frag.pending and (calls or fr_now):
+                    # 工具调用 / 流结束到了：扣住的那帧定案成正文先发出（不丢）
+                    frag_body_now(frag.take_body())
                 # 正文和结束标记同帧时，先完成正文去重，再交付工具或结束标记。
                 if terminal_frame and delta.get('content') and (tc_hold_on and calls or cont_cut < 0 and cont_tail):
                     delta.pop('content')
@@ -3267,6 +3299,22 @@ class Handler(BaseHTTPRequestHandler):
                     if recovery.echo_ready(''.join(cont_hold)):
                         cont_release()
                     continue
+                # 碎片归并（1 帧前瞻）：思考段之后漏到正文通道的第一帧先扣住，
+                # 下一帧到达时才定性它到底是没想完的思考还是真正文。判据只用通道顺序，
+                # 不看一个字的内容（按内容剥离实测做不到，见 thinking.py）。
+                if (frag_on and isinstance(text_piece, str) and text_piece
+                    and delta.get("content")):
+                    pieces, frag_held = frag.content(text_piece)
+                    if frag_held:
+                        # 这一帧不发也不计入流水：d_out 退回去，正文从 line 里摘掉
+                        if d_added:
+                            d_out.pop()
+                            d_added = False
+                        delta.pop("content", None)
+                        line = b"data: " + json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n\n"
+                    elif len(pieces) > 1:
+                        # 上一帧扣住的现在确认是正文：先发它，本帧照常发，顺序不变
+                        frag_body_now(pieces[0])
                 # 标签只加到实际发出的帧，比对和接手续写都使用原正文。
                 content = delta.get('content')
                 if merge_mode and mst['open'] and not mst['body'] and isinstance(content, str) and content:
@@ -3315,6 +3363,9 @@ class Handler(BaseHTTPRequestHandler):
                 resp.close()
         # 工具帧可能一直扣着，这次尝试即使还没开始下发，也要先收齐正文尾巴。
         # 尾巴和续写开头一起去重，实际下发后才计入下一次接手的前缀。
+        if frag_on and frag.pending:
+            # 流在「扣住一帧」的状态下直接结束：这帧当正文发出，不丢失
+            frag_body_now(frag.take_body())
         emit_body(replay.flush())
         emit_body(d_flt.flush())
         if s_tail and not s_in_think:

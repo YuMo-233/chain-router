@@ -129,6 +129,67 @@ def merge_reasoning_on():
     return bool(CONFIG.get("merge_reasoning_content")) and not CONFIG.get("drop_thinking")
 
 
+THINKING_FRAGMENT_NO_LIMIT = None
+class ThinkingFragmentMerger:
+    """把「思考 → 正文 → 又回到思考」里夹的那截正文并回思考通道。
+
+    上游模型有时会把没想完的思考漏进 content 通道：390 个请求的流式通道序列里
+    有 3 例是 T→B→T→B，漏出来的那段正文全是 1 帧（3 字 / 6 字 / 28 字）。按内容
+    剥离不可能（29 条消息里 reasoning 与 text 的最长公共子串只有 38 字符，
+    >=100 字符的公共片段 0 条），所以判据只用通道顺序，不看一个字的内容。
+
+    做法是 1 帧前瞻，扣住的范围只有一帧：
+
+      * 见过思考之后，正文通道的**第一帧**先扣住不发；
+      * 下一帧是 thinking → 扣住的那帧并回思考通道；
+      * 下一帧是 text → 扣住的那帧确认是正文，先发它，本帧照常透传；
+      * tool_call / 流结束 → 扣住的那帧当正文发出。
+
+    一帧前瞻的固有上限：将来若出现 2 帧以上的泄漏，第一帧之后的部分会被当作
+    正文发出去。这里不加兜底，也不用字符数阈值——按字符数扣没有结构上界，
+    真扣到有把握就等于把整篇回答压到流末才发，流式直接退化。
+
+    merge_reasoning_content 开启时思考被包进 content，通道信息在网关内部就没了，
+    这个判据无从施加（调用方不启用它）。
+    """
+
+    def __init__(self):
+        self.pending = ""           # 扣住的那一帧正文（没想完的思考）
+        self.seen_thinking = False  # 本次响应是否出现过思考通道
+
+    def reset(self):
+        """每轮响应开头清零（换人接手、标记唤醒重开流都算新一轮）。"""
+        self.pending = ""
+        self.seen_thinking = False
+
+    def see_thinking(self):
+        """见过思考通道了：此后正文第一帧要扣。"""
+        self.seen_thinking = True
+
+    def content(self, text, holdable=True):
+        """正文通道来货。返回 (要发出去的正文分片, 本次是否扣住没发)。"""
+        if self.pending:
+            # 下一帧到了且是正文：扣住的那帧确认是正文，先发它，本帧照常
+            held, self.pending = self.pending, ""
+            self.seen_thinking = False
+            return [held, text], False
+        if self.seen_thinking and holdable:
+            self.pending = text
+            return [], True
+        return [text], False
+
+    def thinking(self):
+        """思考通道来货：扣住的那帧定案成思考，返回要并进思考通道的文本。"""
+        held, self.pending = self.pending, ""
+        self.seen_thinking = True
+        return held
+
+    def take_body(self):
+        """工具调用 / 流结束：扣住的那帧定案成正文，返回文本。"""
+        held, self.pending = self.pending, ""
+        return held
+
+
 def merge_thinking_into_content(data):
     """非流式反向合并：思考包成闭合的 <think>…</think> 放进 content 并删掉
     思考字段。闭合形态保证客户端原样回传历史时，请求侧的「开头思考块清洗」
