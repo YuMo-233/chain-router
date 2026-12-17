@@ -116,6 +116,61 @@ def think_frame_bytes(text, model):
         ensure_ascii=False).encode("utf-8") + b"\n\n"
 
 
+class ChannelOrderGate:
+    """通道顺序判据（纯顺序，不看文字长度/内容/相似度）。
+
+    只解决一个具体漏法：模型偶尔把「想」漏成一两段正文——
+    think → 正文(很短) → think。正文夹在两段思考中间必属思考。
+
+    不能回溯已发帧，所以「紧跟思考的第一段正文」先扣住一拍，
+    等下一段频道帧（think/text/other）到了再定归属：
+      · 下一段是 think              → 扣住的正文并入思考（release='think'）
+      · 下一段是 text/other(工具/结束) → 扣住的正文按正文下发（release='text'）
+
+    只看频道先后；不比对文字，不做长度阈值，不做相似度。
+
+    硬边界（写死，不可绕过）：只扣**一段**。如果漏出来的正文自己拆成了
+    两帧以上（think→正文1→正文2→think），第二帧是 text 就会把第一帧按正文
+    放行——这一档不判。要在这种情形也判准，就得把整段正文扣到最后，等于把
+    整段答案憋到流末才吐，流式就废了。故这是协议层硬边界，不做折中。
+    """
+
+    def __init__(self):
+        self.last = None      # 上一段频道帧：None / 'think' / 'text'
+        self.hold = None      # 扣住的正文（str）；None 表示没扣
+
+    def feed(self, channel, text=None):
+        """喂进一帧的频道（think/text/other）与其正文（若有）。
+        返回 (动作, 释放的正文)：
+          ('hold', None)    本帧正文被扣住（调用方本轮不要发它）
+          ('think', text)   之前扣住的正文归思考，text 即释放内容
+          ('text', text)    之前扣住的正文归正文，text 即释放内容
+          ('pass', None)    无扣留，照常处理本帧
+        """
+        if self.hold is not None:
+            held = self.hold
+            self.hold = None
+            if channel != 'other':
+                self.last = channel
+            return ('think' if channel == 'think' else 'text', held)
+        if channel == 'text' and self.last == 'think':
+            self.hold = text if isinstance(text, str) else ''
+            self.last = 'text'
+            return ('hold', None)
+        if channel != 'other':
+            self.last = channel
+        return ('pass', None)
+
+    def flush(self):
+        """流末：扣住的正文按正文下发（返回 str 或 None）。"""
+        held = self.hold
+        self.hold = None
+        if held:
+            self.last = 'text'
+            return held
+        return None
+
+
 def thinking_forwardable():
     """思考内容当前是否要发给客户端。"""
     return not CONFIG.get("drop_thinking")

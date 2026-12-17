@@ -2621,6 +2621,7 @@ class Handler(BaseHTTPRequestHandler):
         t0 = time.time()          # 自动测速：请求真正发出的时刻
         started, buf = False, []
         saw_content, think_buf = False, []
+        gate = ChannelOrderGate()   # 通道顺序判据：think→正文(很短)→think 的夹心正文并入思考
         saw_tool = False         # 本轮出现过工具调用：工具调用也是「有输出」，不补正文
         # 工具调用先扣住：碎帧不实时下发，收到「上游说完了」（finish_reason 或 [DONE]）
         # 再一次性放出去。
@@ -2821,6 +2822,7 @@ class Handler(BaseHTTPRequestHandler):
             nonlocal resp, d_flt, d_out, think_buf, woke
             nonlocal s_tail, s_in_think, s_split_any, s_think_out
             nonlocal saw_finish, rep_last, rep_n, buf
+            nonlocal gate
             if (woke or not d_flt.dropped or saw_tool
                     or "".join(d_out).strip() or self.stream_error
                     or self.truncated):
@@ -2851,6 +2853,7 @@ class Handler(BaseHTTPRequestHandler):
             think_buf = []
             s_tail, s_in_think, s_split_any, s_think_out = "", False, False, ""
             saw_finish, rep_last, rep_n = False, "", 0
+            gate = ChannelOrderGate()   # 新一轮频道从零算
             if not started:
                 buf = []
             return True
@@ -3113,6 +3116,46 @@ class Handler(BaseHTTPRequestHandler):
                 if calls:
                     saw_tool = True
                 terminal_frame = bool(calls or fr_now)
+                # ── 通道顺序判据（纯顺序，不看文字）──
+                # think → 正文(很短) → think：夹在两段思考中间的正文必属思考。
+                # 不能回溯已发帧，所以紧跟思考的一段正文先扣一拍，等下一段
+                # 频道帧定归属；只看频道先后，不比对任何文字，不做长度/相似度。
+                _gate_off = (merge_mode or cont_tail is not None
+                             or getattr(self, "_anthropic_mode", False)
+                             or recovery.error)
+                if _gate_off:
+                    _ch = 'other'
+                elif think and not delta.get("content"):
+                    _ch = 'think'
+                elif (isinstance(delta.get("content"), str) and delta["content"]
+                        and not think and not calls and not fr_now
+                        and not THINK_HINT.search(delta["content"])):
+                    _ch = 'text'
+                else:
+                    _ch = 'other'
+                _act, _rel = gate.feed(_ch, delta.get("content") if _ch == 'text' else None)
+                if _act == 'hold':
+                    continue        # 扣住这段正文：本轮不发，等下一帧频道类型确定归属
+                if _rel is not None:
+                    if _act == 'think':
+                        _frame = think_out_frame(_rel)
+                        if _frame:
+                            if started:
+                                self.write(_frame)
+                            else:
+                                buf.append(_frame)
+                    else:   # 夹心正文确认是正文：照样过同流复述去重与 DSML 过滤再补发
+                        _rel2 = replay.feed(_rel)
+                        if _rel2:
+                            _rel2 = d_flt.feed(_rel2)
+                        if _rel2:
+                            _frame = body_tail_frame(_rel2)
+                            if started:
+                                self.write(_frame)
+                            else:
+                                buf.append(_frame)
+                            d_out.append(_rel2)
+                            saw_content = True
                 if think and not delta.get("content"):
                     if replay.matched:
                         emit_body(replay.flush())
@@ -3313,6 +3356,16 @@ class Handler(BaseHTTPRequestHandler):
                 attempt_done.set()
             if resp is not None:
                 resp.close()
+        # 通道顺序判据扣着的正文：流末按正文补发（等不到下一帧就定案是正文）
+        _held = gate.flush()
+        if _held:
+            _hf = body_tail_frame(_held)
+            if started:
+                self.write(_hf)
+            else:
+                buf.append(_hf)
+            d_out.append(_held)
+            saw_content = True
         # 工具帧可能一直扣着，这次尝试即使还没开始下发，也要先收齐正文尾巴。
         # 尾巴和续写开头一起去重，实际下发后才计入下一次接手的前缀。
         emit_body(replay.flush())
