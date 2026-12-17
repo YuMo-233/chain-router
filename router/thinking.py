@@ -143,8 +143,12 @@ def merge_thinking_into_content(data):
             return
         t = t.strip()
         c = msg.get("content")
-        c = c if isinstance(c, str) else ""
-        msg["content"] = "<think>" + t + "</think>" + (("\n" + c) if c.strip() else "")
+        if isinstance(c, str):
+            msg["content"] = "<think>" + t + "</think>" + (("\n" + c) if c.strip() else "")
+        elif isinstance(c, list):
+            msg["content"] = [{"type": "text", "text": "<think>" + t + "</think>"}] + c
+        else:
+            msg["content"] = "<think>" + t + "</think>"
         for k in ("reasoning_content", "reasoning"):
             msg.pop(k, None)
         ch["message"] = msg
