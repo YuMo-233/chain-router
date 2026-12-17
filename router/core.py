@@ -23,6 +23,7 @@ from . import state        # 亲和表 AFFINITY 要跨函数就地读写，用�
 from . import members      # 成员快照：每条成功真实流量顺手记一份
 from . import anthropic_compat  # protocol="anthropic" 的供应商要翻请求/响应
 from .stream_trace import transport_failure
+from . import thinking_shape
 
 def _raw_add(ts, msg, kind):
     """把一行塞进网页镜像用的环形缓冲。序号单调递增，页面按序号增量拉。"""
@@ -1230,10 +1231,18 @@ def upstream(member, body, stream, budget=None, cfg=None, trace=None):
     if is_anthropic:
         # 方向B：OpenAI 请求体 → Anthropic messages.create 参数
         payload = anthropic_compat.openai_to_anthropic_request(payload, model, stream)
+        # 按该成员学到的形状把有本族签名的思考注入 thinking block（无签名则降级不回传）
+        thinking_shape.apply_anthropic_blocks(
+            payload, body.get("messages"), member,
+            bool(cfg.get("keep_reasoning_in_history")) or bool(body.get("tools")))
     else:
         payload["model"] = model
         payload["stream"] = stream
         normalize_roles(payload)
+        # 按该成员学到的形状改写历史思考字段（默认成员不动，逐字节一致）
+        thinking_shape.apply_history(
+            member, payload, conf,
+            bool(cfg.get("keep_reasoning_in_history")) or bool(payload.get("tools")))
         if conf.get("cache_breakpoints"):
             # provider 级高级开关：给 system+最后一条消息打 Anthropic 提示缓存断点
             payload = with_cache_breakpoints(payload)

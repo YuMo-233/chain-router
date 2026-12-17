@@ -23,6 +23,7 @@ from .state import *
 from . import state
 from .core import *
 from .thinking import *
+from . import thinking_shape
 from .recovery import StreamRecovery, TextReplay, ToolBatch
 from .stream_trace import StreamTrace, transport_failure
 from .thinking import _tag_prefix_len, _tag_prefix_len_any
@@ -616,6 +617,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
             return self.state_json()
+        if path == "/_thinking_shapes":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            return self.send_json(200, thinking_shape.state_view())
         if path == "/_live":
             # 进行中请求的轻量轮询：只回几十字节的进行中列表 + 服务端时刻，
             # 不拉 1200 条 LOG，页面空闲每 2 秒探一次发现新请求用。
@@ -1201,6 +1206,16 @@ class Handler(BaseHTTPRequestHandler):
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
             return self.run_test()
+        if path == "/_thinking_shapes":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            try:
+                req = json.loads(raw.decode("utf-8") or "{}")
+            except ValueError:
+                req = {}
+            if isinstance(req, dict) and req.get("clear"):
+                thinking_shape.clear()
+            return self.send_json(200, thinking_shape.state_view())
         if path == "/_config":
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
@@ -2445,6 +2460,8 @@ class Handler(BaseHTTPRequestHandler):
         ok, kind, reason = judge(data)
         if not ok:
             return False, reason, kind
+        # 学这个成员的思考形状（非流式整包响应）
+        thinking_shape.observe(member, data)
         # 自动测速采样：在字段规范化之前抓原始 usage / 文本（规范化会剥思考）。
         # tok 优先上游明报的 output token（out_tokens 对「思考单列不并入
         # completion_tokens」的网关做兜底）；没有就读正文+思考原文估算。
@@ -3023,6 +3040,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.stream_error_kind = sk
                     break
                 delta = ((obj.get("choices") or [{}])[0] or {}).get("delta") or {}
+                # 学这个成员的思考形状（在字段规范化之前看原始帧）
+                if isinstance(delta, dict):
+                    thinking_shape.observe(member, obj)
                 # 自动测速：在字段规范化之前累计原始 usage / 正文 / 思考。
                 # usage 走流末帧（out_tokens 含思考兜底），没有就靠文本估。
                 try:
@@ -3581,6 +3601,7 @@ def main():
     sessions.load_sessions()   # 会话登记表：重启后老会话还能认出同一个短号
     load_concur(_mapping)         # 自己学到的并发上限也读回来：重启不该忘掉撞过的车
     load_runtime_state(_mapping)  # 冷却/降权/置顶/会话亲和：没到期的接着算
+    thinking_shape.load()     # 各成员学到的思考形状：重启接着用，不重学
     start_state_saver()           # 状态变了由后台线程批量落盘
 
     SLOTS.reset(int(CONFIG.get("max_concurrency") or 64))
