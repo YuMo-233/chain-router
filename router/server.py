@@ -10,10 +10,12 @@ import re
 import secrets
 import shutil
 import socket
+import subprocess
 import tempfile
 import sys
 import threading
 import time
+import uuid
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,6 +38,37 @@ from .config import *
 from .page import *
 from . import members      # 成员快照：完整历史 = 全局记录 ∪ 快照，按 id 去重
 from . import sessions     # 会话指纹：调用记录里「这条属于哪个会话」，内容自算不靠代理
+
+
+# 进程身份：每次启动生成一个一次性标识。/healthz 把它交出去，重启脚本靠「boot 变了、
+# pid 也变了」确认新实例真的起来了——只看端口有人监听，分不清是新起的还是没死的旧实例。
+BOOT = uuid.uuid4().hex[:12]
+STARTED_AT = int(time.time())
+_VERSION = None
+
+
+def version_tag():
+    """版本标识：优先 git rev-parse --short HEAD；取不到就用 router/__init__.py 的 mtime。
+
+    算一次就缓存：/healthz 会被重启脚本按 0.25 秒一次地轮询，不能每次都起子进程。
+    """
+    global _VERSION
+    if _VERSION is None:
+        _VERSION = _read_version()
+    return _VERSION
+
+
+def _read_version():
+    try:
+        out = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=APP_ROOT,
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        out = None                      # 没装 git / 不是仓库：走下面的 mtime 兜底口径
+    if out is not None and out.returncode == 0 and out.stdout.strip():
+        return out.stdout.strip()
+    mtime = os.path.getmtime(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                          "__init__.py"))
+    return "mtime:%d" % int(mtime)
 
 
 def live_view(rec):
@@ -720,7 +753,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/favicon.ico":
             return self.send_bytes(204, "image/x-icon", b"")
         if path == "/healthz":
-            return self.send_json(200, {"ok": True})
+            # 身份四件套：重启脚本（router/restart.py）拿 boot+pid 判定「新实例起来了没」，
+            # 缺了它 AI 只能靠猜，猜不准就再跑一遍重启、把网关越搞越死。
+            return self.send_json(200, {"ok": True, "pid": os.getpid(), "boot": BOOT,
+                                        "started_at": STARTED_AT,
+                                        "version": version_tag()})
         return self.fail(404, "no route for GET " + self.path)
 
     def get_secret(self, pname):
