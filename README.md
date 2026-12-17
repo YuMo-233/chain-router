@@ -94,7 +94,11 @@ python 查断流.py 1760000000000-42
 }
 ```
 
-> **密钥与配置**　`config.json` 含密钥，由 `.gitignore` 排除。供应商和路由配置保存后会热重载，改监听端口要重启服务。Windows 可用 [重启.bat](重启.bat)；AI 和命令行一律走同一份代码 `python -X utf8 -m router.restart`（结果确定、机器可读：成功打印 `重启成功 pid=... boot=... 版本=... 清掉旧实例=...`，已健康则打印 `无需重启`，失败打印 `重启失败：<原因>` 并退出码 1；临时端口自测时加 `--keep-pid` 保护别的实例）。
+> **密钥与配置**　`config.json` 含密钥，由 `.gitignore` 排除。供应商和路由配置保存后会热重载，改监听端口要重启服务。Windows 可用 [重启.bat](重启.bat)；AI 和命令行一律走同一份代码 `python -X utf8 -m router.restart`，它只向常驻壳下命令、绝不自己起网关。
+>
+> **常驻壳与重启结论**　`router/guard.py` 是网关的常驻壳：默认控制端口 `127.0.0.1:18801`（`--guard-port` / `--control-port` 可改），自己由任务计划程序（`python -X utf8 -m router.guard --install` 注册 ONLOGON 任务并立即启动）或 WMI `Win32_Process.Create` 同等进程树外机制启动，父进程是 svchost / WmiPrvSE，不是调用者；壳拥有唯一的 `python -X utf8 chain_router.py --no-browser` 子进程，网关崩了自动拉起；同根同时只允许一个壳（`runtime/guard.lock` + 控制端口）和一个网关（按命令行里的 `chain_router.py` 绝对路径匹配清理僵尸）。无权限注册计划任务时，`--install` 会降级用 WMI 立即启动并返回 `warning`（登录自启需管理员身份重跑 `--install`）；`--status` / `--stop` 查看状态 / 停壳收走网关。
+>
+> `router.restart` 每次只输出**一行 JSON**（另带中文 `message`），字段 `ok` / `status` / `restarted` / `pid` / `boot` / `version` / `started_at` / `killed` / `error` / `reason` / `occupier_pid` / `guard_pid` / `control_port` / `root`：成功 `{"ok":true,"status":"restarted","restarted":true,"pid":...,"version":...,"killed":[...],"error":null,...}`（退出码 0）；已健康且版本 == 当前代码版本（git 短 HEAD，取不到用 mtime）且无同根僵尸 `{"ok":true,"status":"already_current","restarted":false,...}`（退出码 0，`--force` 可强制重启）；失败 `{"ok":false,"status":"failed","restarted":false,"pid":null,...,"error":"...","occupier_pid":...}`（退出码 1；端口被非网关占用时报告 `occupier_pid` 且不杀它）。临时端口自测时加 `--keep-pid` 保护别的实例。日志与命令输出统一按 UTF-8 → GBK/mbcs → replace 解码，GBK 旧日志不会抛 `UnicodeDecodeError`。
 
 ## 开发与测试
 
