@@ -2667,7 +2667,11 @@ class Handler(BaseHTTPRequestHandler):
         # 先扣住，下一帧到达时定性它到底是没想完的思考还是真正文。merge 模式思考被包进
         # content、通道信息在网关内部就没了；drop 模式没有思考通道可并回——判据无从
         # 施加，这两种情况不启用（每轮尝试起一份新的，天然按响应重置）。
-        frag_on = (not merge_mode) and thinking_forwardable()
+        # 续写接手（cont_tail）、断流接手（recovery.error）的正文本身会被上游重放，
+        # 这时扣帧只会和 replay 复述去重 / 续写去重打架，一律不启用；anthropic 路同理。
+        frag_on = ((not merge_mode) and thinking_forwardable()
+                   and cont_tail is None and not recovery.error
+                   and not getattr(self, '_anthropic_mode', False))
         frag = ThinkingFragmentMerger()
 
         def think_out_frame(text):
@@ -2771,6 +2775,14 @@ class Handler(BaseHTTPRequestHandler):
 
         def frag_body_now(held):
             """把定案成正文的一段立刻发出去（不再进碎片归并状态机）。"""
+            nonlocal saw_content
+            # 扣住只是推迟发，丢字和通道定性都还没做：发出前照样过同流复述去重
+            # （replay）和 DSML 残片过滤（d_flt），不然被上游重放的同一段会再发一遍。
+            # 扣住的这段到帧时已经喂过一次 replay（正文帧那一路），这里只认领复述：
+            # record=False 保留去重、不再重复记账（重复记账会把复述窗口搞错）。
+            held = replay.feed(held, record=False)
+            if held:
+                held = d_flt.feed(held)
             if not held:
                 return
             frame0 = body_tail_frame(held)
@@ -2779,6 +2791,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 buf.append(frame0)     # 头还没发：排进首帧缓冲，跟原有出字判断走
             d_out.append(held)
+            saw_content = True
         
         def release_tc_hold():
             nonlocal held_since

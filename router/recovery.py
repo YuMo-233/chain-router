@@ -33,7 +33,12 @@ class TextReplay:
         self.matched = 0
         return text
 
-    def feed(self, text):
+    def feed(self, text, record=True):
+        """认领上一段的完整复述并去重。
+
+        record=False 用于「到帧时已经喂过、只是推迟到这时才发」的补发段：复述去重照做，
+        但不再把这段记进 current/size——重复记账会让下一段 boundary 记下的复述窗口出错。
+        """
         if not text:
             return text
         if self.previous:
@@ -58,11 +63,12 @@ class TextReplay:
                 return ''
         if not text:
             return ''
-        self.size += len(text)
-        if self.size <= ECHO_WINDOW:
-            self.current.append(text)
-        else:
-            self.current.clear()
+        if record:
+            self.size += len(text)
+            if self.size <= ECHO_WINDOW:
+                self.current.append(text)
+            else:
+                self.current.clear()
         return text
 
 
