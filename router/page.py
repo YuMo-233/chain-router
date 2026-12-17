@@ -1574,7 +1574,7 @@ function ago(ts){
   if(s<86400) return Math.floor(s/3600)+" 小时前";
   return Math.floor(s/86400)+" 天前";
 }
-function healthTag(m){
+function healthTag(m, g){
   // 避让：只是暂时让开（同一把 key 在别处被用了），不是故障，几秒后就回来。
   // 必须单独一档——判成红色「冷却」夸大了，判成绿色「可用」是骗人：
   // 灯是绿的、门是锁的，人就会问「明明还有一个可用，怎么全挂了」
@@ -1590,7 +1590,7 @@ function healthTag(m){
     // 和下面的每秒倒计时用同一套格式（X 分 Y 秒），不然初次渲染是「3 分钟」，
     // 一秒后突然变成「2 分 59 秒」，格式跳一下
     var txt = m.left>=60 ? "冷却 "+Math.floor(m.left/60)+" 分 "+(m.left%60)+" 秒" : "冷却 "+m.left+" 秒";
-    var clearBtn = m.id ? '<button class="cool-clear" data-act="clear-cooldown" data-member="'+esc(m.id)+'" title="立刻解除冷却，不用等倒计时、也不用先测一发；上游还没好的话下次失败会重新冷却">取消冷却</button>' : '';
+    var clearBtn = (m.id && g) ? '<button class="cool-clear" data-act="clear-cooldown" data-group="'+esc(g)+'" data-member="'+esc(m.id)+'" title="立刻解除冷却，不用等倒计时、也不用先测一发；上游还没好的话下次失败会重新冷却">取消冷却</button>' : '';
     return '<span class="tag bad" data-coolleft="'+m.left+'" title="'+esc(m.last||"")+
            '；预计 '+hh+' 自动解冻（点「取消冷却」立刻解除；点「测试」测通了也会提前解除）">'+txt+'</span>'+clearBtn;
   }
@@ -1769,7 +1769,7 @@ function chainRowsHtml(g, hmap){
       '<span class="name" data-act="member-history" data-member="'+esc(m)+'" title="点开看这个模型的全部调用历史（不受面板保留条数限制，按时间倒序、可翻页）">'+esc(dn)+(bad?' <span class="tag bad">供应商不存在</span>':'')+'</span>'+
       '<span class="tag brand ptag" title="只影响新的请求，不动配置里的顺序"'+(pn?'':' style="display:none"')+'>'+esc(pinTxt)+'</span>'+
       (isOff?'<span class="tag plain" title="保存后不再参与这个组">已停用</span>'
-            :(hm[m]?healthTag(hm[m])+(hm[m].last&&hm[m].last!=="正常"
+            :(hm[m]?healthTag(hm[m], g)+(hm[m].last&&hm[m].last!=="正常"
                 ?'<span class="why" title="'+esc(hm[m].last)+'">'+esc(hm[m].last)+'</span>':''):'') )+
       concurTag(dn)+
       spdHtml(dn)+
