@@ -13,7 +13,7 @@ const body = js.slice(js.indexOf('<script>\n"use strict";\n'), js.lastIndexOf("<
 const picked = [];
 for (const name of ["function esc(", "function logsAll", "function logPageState",
                     "function logWhen", "function pagerHtml", "function logKey",
-                    "function attemptsRow", "function logMeta",
+                    "function attemptsRow", "function logMeta", "function fmtMs",
                     // attemptsRow 用 dispName 把成员 pid 串翻成显示名，它又依赖 pidNames
                     "function pidNames", "function dispName"]) {
   const i = body.indexOf(name);
@@ -31,7 +31,7 @@ const LOG_SIZES = LOG_SIZES_M[1].split(",").map(Number);
 const S = { state: null, logPage: 1, logSize: 50 };
 
 const run = new Function("S", picked.join("\n") +
-  "\nreturn {logsAll, logPageState, logWhen, pagerHtml, esc, logKey, attemptsRow, logMeta};");
+  "\nreturn {logsAll, logPageState, logWhen, pagerHtml, esc, logKey, attemptsRow, logMeta, fmtMs};");
 const f = run(S);
 
 let failed = 0;

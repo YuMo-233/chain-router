@@ -36,7 +36,7 @@ function pickVar(name) {
 const names = ["esc", "mhistKey", "sessCell", "logWhen", "logMeta", "mhistRowHtml",
                "mhistTbodyHtml", "mhistCountText", "mhistScrollTopOf", "mhistPager",
                "fmtTok", "tokOf", "tokMissWhy", "tokCacheWhy", "tokCell", "attemptsRow",
-               "pidNames", "dispName"];
+               "pidNames", "dispName", "fmtMs"];
 const S = { mhist: null, meta: { config: { pid_names: { v1: "显示名" } } } };
 const f = new Function("S", "KIND_CN",
   names.map(pick).join("\n") + "\n" + pickVar("KIND_CN") +
