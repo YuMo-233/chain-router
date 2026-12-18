@@ -512,22 +512,43 @@ def is_reasoning_loop_text(text):
     return any(w in low for w in REASONING_LOOP_MARKS)
 
 
+CLIENT_ERROR_MESSAGES = {
+    "transient": "上游暂时不可用，已自动换人重试",
+    "quota": "上游额度已用尽",
+    "risk": "上游账号被限制",
+    "missing": "上游没有这个模型",
+    "request": "请求被上游拒绝",
+    "context": "请求超过上下文长度",
+    "auth": "上游密钥无效",
+}
+
+def client_error_message(kind):
+    """把错误类别翻成一句人话；没登记的类别走兜底，绝不透上游原文。"""
+    return CLIENT_ERROR_MESSAGES.get(kind or "", "上游返回错误")
+
 def clean_reason(text):
-    """给客户端看的原因：思考死循环的整段内部判据换成一句人话，其余原样。"""
+    """给客户端看的原因：思考死循环的整段内部判据换成一句人话，其余一律
+    按错误类别归一化成固定文案，不留上游原文。"""
     if is_reasoning_loop_text(text):
         return REASONING_LOOP_TEXT
-    return text
+    return client_error_message(classify_text(text))
 
 
 def clean_tried(items):
-    """失败明细（"成员（原因）"）里，把思考死循环的原因换成短句，保留成员名。"""
+    """失败明细（"成员（原因）"）里，把原因归一化成类别人话，保留成员名。"""
     out = []
     for s in items or ():
         if is_reasoning_loop_text(s):
+            # 死循环走固定的特判人话，不进类别查表（它不是普通上游故障）
             head = s.split("（", 1)[0]
             out.append(head + "（思考死循环，已自动换人）")
-        else:
-            out.append(s)
+            continue
+        head, sep, tail = s.partition("（")
+        if not sep:
+            out.append(head)
+            continue
+        tail = tail[:-1] if tail.endswith("）") else tail
+        out.append(head + "（" + client_error_message(classify_text(tail)) + "）")
     return out
 
 ERROR_WORDS = [
@@ -556,7 +577,7 @@ ERROR_WORDS = [
     ("request", ("context length", "maximum context", "too long", "上下文长度")),
     ("transient", ("rate limit", "too many requests", "overloaded", "temporarily",
                    "bad gateway", "service unavailable", "timeout",
-                   "限流", "繁忙", "不可用", "频繁", "饱和", "过载", "访问量过大")),
+                   "超时", "限流", "繁忙", "不可用", "频繁", "饱和", "过载", "访问量过大")),
 ]
 
 

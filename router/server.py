@@ -441,8 +441,11 @@ class Handler(BaseHTTPRequestHandler):
         return max(3.0, left) if left > 0 else 3.0
 
     def fail(self, code, msg, tried=None, extra=None, kind=""):
-        text = clean_reason(msg) if not tried else (
-            clean_reason(msg) + " | 试过：" + "；".join(clean_tried(tried)))
+        # msg 是调用方给的最终人话：上游原文已在入口归一化成固定文案，网关
+        # 自组的句子（"组 X 全在冷却""只接受本机页面发起的请求"）本就是人话，
+        # 不能在这里再按类别归一化一次，否则把"等多久/要改什么"全兜底成一句
+        # "上游返回错误"，既有错误口径会被打掉。
+        text = msg if not tried else (msg + " | 试过：" + "；".join(clean_tried(tried)))
         etype = KIND_TO_TYPE.get(kind or "", "upstream_error")
         # 关键：给客户端一个它认识的形状。
         # 客户端把错误染成红字、决定要不要退避，看的是状态码 + error.type 这个
@@ -452,6 +455,11 @@ class Handler(BaseHTTPRequestHandler):
         body = {"error": {"message": text, "type": etype,
                           "code": etype if etype != "upstream_error" else None}}
         headers = {"x-router-error-kind": kind or "upstream"}
+        # 归一化后的 message 拿不到上游原文，排查时单独放一个头，拿不到就不加，
+        # 截断 200 字符避免把响应撑爆。
+        up_reason = getattr(self, "last_upstream_reason", "") or ""
+        if up_reason:
+            headers["x-router-upstream-reason"] = up_reason[:200]
         # 失败时也告诉客户端"试了谁、试了几个"：以前只有成功响应带这些头，
         # 出问题时反而看不到，等于最需要的时候没有。
         if getattr(self, "tries", 0):
@@ -2003,6 +2011,7 @@ class Handler(BaseHTTPRequestHandler):
         recovery = self.recovery
         body_base = body
         last_request = None    # 上游说"你这个请求本身不行"时记下来，最后再透给客户端
+        self.last_upstream_reason = ""   # 本轮上游原始报错，归一化文案之外另存一份，供 x-router-upstream-reason 头用
         last_kind = ""         # 最后一次失败的类别，决定最后回给客户端的错误形状
         while True:
             fired = 0
@@ -2433,7 +2442,9 @@ class Handler(BaseHTTPRequestHandler):
             agg2 = worst_kind(cool_kinds, "", strict=True)
             if agg2 == "request" and last_request:
                 # 请求本身被拒：透上游原话，比一句「不可用」有用得多
-                return self.fail(last_request[0], "上游拒绝了这个请求：" + last_request[1],
+                self.last_upstream_reason = last_request[1]
+                return self.fail(last_request[0],
+                              client_error_message(classify_text(last_request[1])),
                                  tried, None, "request")
             if agg2 and agg2 != "transient":
                 return self.fail(KIND_TO_CODE.get(agg2, 503),
@@ -2463,7 +2474,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(503, "组 %s 正在恢复（别的会话在试），2 秒后再来" % group,
                              tried, {"retry_after": 2}, "transient")
         if last_request:
-            return self.fail(last_request[0], "上游拒绝了这个请求：" + last_request[1],
+            self.last_upstream_reason = last_request[1]
+            return self.fail(last_request[0], client_error_message(classify_text(last_request[1])),
                              tried, None, "request")
         return self.fail(502, "组 %s 里所有模型都失败了" % group, tried, None, last_kind or "other")
 
@@ -3147,7 +3159,7 @@ class Handler(BaseHTTPRequestHandler):
                         sk = "transient"
                     if not started and not batch.frames and not cont_hold:
                         return False, msg, sk
-                    self.stream_error = {"message": msg,
+                    self.stream_error = {"message": clean_reason(msg),
                                          "type": KIND_TO_TYPE.get(sk, "server_error"),
                                          "code": ("reasoning_loop" if loop_err
                                                   else code if isinstance(code, str) else sk)}
@@ -3510,8 +3522,10 @@ class Handler(BaseHTTPRequestHandler):
             pending = bool(batch.frames or tc_reject) and not recovery.delivered
             if not saw_finish or self.stream_error or pending:
                 if self.stream_error:
+                    # 归一化已在各处入口做过（上游原文进 stream_error 时清洗），
+                    # 这里不再二次归类——否则网关自造的「整轮超时/内容不完整」
+                    # 这类人话会被兜底成「上游返回错误」，把有用信息抹掉。
                     shown = dict(self.stream_error)
-                    shown['message'] = clean_reason(shown.get('message', ''))
                     payload = {'error': shown}
                 elif tc_reject:
                     payload = {'error': {'message': '工具调用内容不完整，没有执行，请重新发起这次工具调用',
