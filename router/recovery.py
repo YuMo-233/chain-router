@@ -132,26 +132,38 @@ class StreamRecovery:
         self.woke = False
         self.hops = 0
         self.error = None
+        self.terminal = None
         self.action = None
         self.thought = ''
         self.retry_tool = False
 
     def interrupt(self, error, text, *, tool, can_continue):
-        """只接收本次实际下发的正文。返回下一步，由路由循环负责派发。"""
-        self.error = error
-        self.prefix += text
+        """只接收本次实际下发的正文。返回下一步，由路由循环负责派发。
+
+        错误分两类：换人/续写/唤醒这些「网关内部接着办」的，是中间失败，只留在
+        error 里给日志和调用记录；只有收手（stop）才是要发给客户端的终局错误，
+        记进 terminal，由 finish_truncated 写出。中间失败绝不写进 terminal——
+        否则先失败的成员会把后面成员成功后的终局结论盖掉。
+        """
         if self.delivered:
-            return 'stop'
-        if tool:
+            action = 'stop'
+        elif tool:
             self.retry_tool = True
             if not self.woke:
                 self.woke = True
-                return 'wake'
-            return 'handoff'
-        if can_continue and self.hops < MAX_CONTINUATIONS:
+                action = 'wake'
+            else:
+                action = 'handoff'
+        elif can_continue and self.hops < MAX_CONTINUATIONS:
             self.hops += 1
-            return 'handoff' if self.retry_tool else 'continue'
-        return 'stop'
+            action = 'handoff' if self.retry_tool else 'continue'
+        else:
+            action = 'stop'
+        self.error = error
+        self.prefix += text
+        if action == 'stop':
+            self.terminal = error
+        return action
 
     def echo_ready(self, held):
         if len(held) < ECHO_WINDOW:

@@ -52,7 +52,7 @@ check("给客户端的文案收成一句人话", C.clean_reason(LOOP_MSG) == C.R
       C.clean_reason(LOOP_MSG))
 check("明细清洗保留成员名",
       C.clean_tried(["p_x/loomy/m1（" + LOOP_MSG + "）"]) ==
-      ["p_x/loomy/m1（思考死循环，已自动换人）"],
+      ["p_x/loomy/m1（思考死循环，本轮没有完成）"],
       C.clean_tried(["p_x/loomy/m1（" + LOOP_MSG + "）"]))
 check("真·额度报错没被误伤", C.classify_text("insufficient_quota 余额不足，请充值") == "quota",
       C.classify_text("insufficient_quota 余额不足，请充值"))

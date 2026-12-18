@@ -28,7 +28,7 @@ from .thinking import *
 from . import thinking_shape
 from .recovery import StreamRecovery, TextReplay, ToolBatch
 from .stream_trace import StreamTrace, transport_failure
-from .thinking import _tag_prefix_len, _tag_prefix_len_any
+from .thinking import _tag_prefix_len, _tag_prefix_len_any, strip_injected_blocks_from_history
 from .tool_markup import MARKUP_INDEX_BASE, MarkupFilter, as_tool_calls, repair_message
 from . import anthropic_compat
 from .memory_guard import memory_pressure
@@ -445,7 +445,12 @@ class Handler(BaseHTTPRequestHandler):
         # 自组的句子（"组 X 全在冷却""只接受本机页面发起的请求"）本就是人话，
         # 不能在这里再按类别归一化一次，否则把"等多久/要改什么"全兜底成一句
         # "上游返回错误"，既有错误口径会被打掉。
-        text = msg if not tried else (msg + " | 试过：" + "；".join(clean_tried(tried)))
+        # 客户端只拿最终结论。逐条中间原因（每个成员怎么失败的）是网关内部的账，
+        # 进日志与调用记录，不写进错误正文——否则客户端看到的是中间过程而不是
+        # 最终结果，在其实还能重试时就提前停摆空转。
+        if tried:
+            log("终局失败 %s（逐成员原因：%s）" % (msg, "；".join(clean_tried(tried))))
+        text = msg
         etype = KIND_TO_TYPE.get(kind or "", "upstream_error")
         # 关键：给客户端一个它认识的形状。
         # 客户端把错误染成红字、决定要不要退避，看的是状态码 + error.type 这个
@@ -471,7 +476,10 @@ class Handler(BaseHTTPRequestHandler):
             if extra.get("retry_after"):
                 headers["Retry-After"] = str(int(extra["retry_after"]))
         if getattr(self, "headers_sent", False):
-            self.recovery.error = self.recovery.error or body
+            # 已经出过字的响应：有断流/截断这类终局说明就沿用它（客户端看到
+            # 的应是「内容可能不完整」），没有才用本次结论；后续成员的中间失败
+            # 仍只进日志与调用记录，不再写进响应。
+            self.recovery.terminal = self.recovery.terminal or self.recovery.error or body
             self.finish_truncated()
             return
         self.send_json(code, body, headers=headers)
@@ -1852,6 +1860,10 @@ class Handler(BaseHTTPRequestHandler):
         # 请求体形状规范化：messages 只留标准字段。客户端回传的历史夹带什么
         # 私货字段都不管——所有供应商收到的都是同一份干净请求体
         strip_reasoning_from_history(body)
+        # 注入块入口拦截：客户端/代理塞进消息的包装块（<acp>/<bili>/
+        # <system-reminder> 等）不是用户说的话，在这里整块剥掉，不进发往
+        # 上游的 messages——否则模型回显后随历史回传，越滚越大形成循环。
+        strip_injected_blocks_from_history(body)
         # 请求进入时把配置"冻"住：后面不管谁在页面上保存，这次请求
         # 全程都用同一份（members 顺序、供应商地址、超时）。
         # 另一个会话改了顺序，也碰不到我已经开始的这一轮。
@@ -2157,6 +2169,7 @@ class Handler(BaseHTTPRequestHandler):
                             self.stream_error = {'message': clean_reason(reason), 'type': 'server_error',
                                                  'code': 'upstream_error'}
                             recovery.error = {'error': self.stream_error}
+                            recovery.terminal = {'error': self.stream_error}
                             self.truncated = ok = True
                         elif waking and not ok and not recovery.prefix:
                             # 纯工具轮唤醒连不上或返回空流，下一位只拿原始请求。
@@ -2377,14 +2390,14 @@ class Handler(BaseHTTPRequestHandler):
         sat = HEALTH.saturated(members)
         remember({"time": time.strftime("%H:%M:%S"), "id": getattr(self, "live_id", None),
                   "group": group, "member": "",
-                  "result": ("截断" if recovery.error and self.headers_sent else
+                  "result": ("截断" if (recovery.terminal or recovery.error) and self.headers_sent else
                              "没有可用成员" if no_hope else
                              "全部冷却" if left else
                              "恢复中" if probing else
                              "全部占满" if sat else "全部失败"),
                   "ms": int((time.time() - t_start) * 1000), "ask": ask, "sess": sess,
                   "ok": False, "attempts": list(self.attempts)})
-        if recovery.error and self.headers_sent:
+        if recovery.terminal and self.headers_sent:
             self.finish_truncated()
             return
         # 这一轮真的打过上游（fired>0）却全挂了：要把它真实的原因告诉客户端。
@@ -2412,7 +2425,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 以前这里只说"所有模型都失败了"，客户端要么按服务器错误猛拍，
                 # 要么直接放弃；带上 Retry-After，SDK 才会好好退避。
                 extra = {"retry_after": HEALTH.soonest(members) or 3}
-                head = ("组 %s 暂时不可用（成员多半在限流/抖动，已自动轮换），请几秒后重试"
+                head = ("组 %s 暂时不可用（上游限流或抖动），请几秒后重试"
                         % group)
             return self.fail(KIND_TO_CODE.get(agg, 502), head, tried, extra, agg)
         if timed_out:
@@ -2685,8 +2698,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def finish_truncated(self):
         """只在没有下一次派发时结束当前 SSE 响应。"""
-        payload = self.recovery.error
-        self.recovery.error = None
+        payload = self.recovery.terminal
+        self.recovery.terminal = None
         if payload:
             self.write(b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n")
             self.write(b"data: [DONE]\n\n")

@@ -31,7 +31,7 @@ def check(label, cond, extra=""):
 
 # ---------------------------------------------------------------- A：查表
 print("---- A：client_error_message 查表 ----")
-for kind, want in [("transient", "上游暂时不可用，已自动换人重试"),
+for kind, want in [("transient", "上游暂时不可用，请稍后重试"),
                    ("quota", "上游额度已用尽"),
                    ("risk", "上游账号被限制"),
                    ("missing", "上游没有这个模型"),

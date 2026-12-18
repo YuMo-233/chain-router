@@ -456,6 +456,23 @@ def _strip_ask_tags(t):
     return " ".join(s.split())
 
 
+def strip_injected_blocks(text):
+    """剥掉消息正文里的注入包装块，只留人话（全剥空则返回空串）。
+
+    公开给请求侧入口清洗（thinking.strip_injected_blocks_from_history）复用：
+    客户端/代理塞进消息的 <acp>/<bili>/<system-reminder> 等不是用户说的话，
+    必须在发给上游之前拦掉，而不是等模型看到后再剥离。
+    没有命中任何包装块时原样返回，别顺手把正常正文的换行/空白折叠掉。
+    """
+    t = text or ""
+    if not t:
+        return t
+    if not (_ASK_STRIP_RE.search(t) or _ASK_LONE_RE.search(t)
+            or _ASK_TAIL_TAG_RE.search(t) or _ASK_COMPRESSED_RE.search(t)):
+        return t
+    return _strip_ask_tags(t)
+
+
 def first_ask(body):
     """从 messages 里捞最近一句用户说的话，截短，用来在日志里认出是哪次对话。
 
@@ -503,7 +520,7 @@ def client_wants_stream(body):
 # 额度词表误判成 quota（硬故障 → 冷却 + 报「余额不足」），方向正好反了。
 REASONING_LOOP_MARKS = ("病态重复", "思考陷入", "去重率", "连续循环体量",
                         "reasoning_loop", "reasoning loop")
-REASONING_LOOP_TEXT = "上游模型思考陷入死循环，已自动中断并换人重试（不是你的请求有问题）"
+REASONING_LOOP_TEXT = "上游模型思考陷入死循环，本轮没有完成（不是你的请求有问题）"
 
 
 def is_reasoning_loop_text(text):
@@ -513,7 +530,7 @@ def is_reasoning_loop_text(text):
 
 
 CLIENT_ERROR_MESSAGES = {
-    "transient": "上游暂时不可用，已自动换人重试",
+    "transient": "上游暂时不可用，请稍后重试",
     "quota": "上游额度已用尽",
     "risk": "上游账号被限制",
     "missing": "上游没有这个模型",
@@ -541,7 +558,7 @@ def clean_tried(items):
         if is_reasoning_loop_text(s):
             # 死循环走固定的特判人话，不进类别查表（它不是普通上游故障）
             head = s.split("（", 1)[0]
-            out.append(head + "（思考死循环，已自动换人）")
+            out.append(head + "（思考死循环，本轮没有完成）")
             continue
         head, sep, tail = s.partition("（")
         if not sep:
@@ -1722,6 +1739,5 @@ def with_cache_breakpoints(payload):
         return p
     except Exception:
         return payload
-
 
 
