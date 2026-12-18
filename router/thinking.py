@@ -20,6 +20,7 @@ from unicodedata import east_asian_width
 
 from .state import *
 from .core import *
+from .core import strip_injected_blocks
 
 # 老记录（first_ask 改造之前落盘的）没经过剥标签，原文只剩前 26 个字符，
 # 救不回人话了，只能按特征打个标签——起码比 `<acp tokens="41" type="tex` 强。
@@ -250,6 +251,42 @@ def _drop_think_blocks(c):
             body = body[mc.end():]
             dropped = True
     return body.lstrip() if dropped else body, dropped
+
+
+def strip_injected_blocks_from_history(body):
+    """请求侧入口清洗：把客户端/代理塞进 messages 的注入包装块整块剥掉。
+
+    与 `strip_reasoning_from_history` 同处入口，但只管包装块（<acp>/<bili>/
+    <system-reminder>/压缩摘要头等）——它们不是用户说的话。剥的是发往上游的
+    副本，客户端回传的历史里那些块只在这里拦一次：模型看不到它们，就不会回显，
+    也不会在下一轮被当正文再喂进来形成嵌入循环。
+    content 是字符串或 list 分块都处理，各 role 一视同仁。
+    """
+    try:
+        msgs = body.get("messages")
+        if not isinstance(msgs, list):
+            return
+        n = 0
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            c = m.get("content")
+            if isinstance(c, str):
+                t = strip_injected_blocks(c)
+                if t != c:
+                    m["content"] = t
+                    n += 1
+            elif isinstance(c, list):
+                for part in c:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        t = strip_injected_blocks(part["text"])
+                        if t != part["text"]:
+                            part["text"] = t
+                            n += 1
+        if n:
+            log("已拦截请求历史里的 %d 段注入包装块" % n)
+    except Exception:
+        pass
 
 
 def strip_reasoning_from_history(body):
