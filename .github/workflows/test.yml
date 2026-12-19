@@ -5,7 +5,7 @@
 #
 # 跑的是仓库自带的统一测试运行器，这里不另起一套：
 #   python -I -X utf8 tests/_run_all.py [filters...] [--lang js]
-# 65 个测试文件（58 py + 9 js）由该运行器自己按 测试_* glob 收集。
+# 66 个测试文件（56 py + 10 js）由该运行器自己按 测试_* glob 收集。
 
 name: tests
 
