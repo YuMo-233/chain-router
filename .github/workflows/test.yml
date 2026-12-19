@@ -122,17 +122,20 @@ jobs:
       # ---- 上一轮同提交 CI 是否已绿：决定「只改版本号」能不能跳过 ----
       - name: previous green on same commit
         id: prevgreen
+        # 纯咨询性：查不到、查失败都按「未绿」处理（保守跑全量），绝不因此让 job 失败。
+        continue-on-error: true
         shell: pwsh
         run: |
           $green = 'false'
-          try {
-            $runs = & gh run list --repo $env:GITHUB_REPOSITORY --workflow tests.yml --commit $env:GITHUB_SHA --limit 10 --json conclusion,databaseId | ConvertFrom-Json
-            $prev = $runs | Where-Object { $_.databaseId -ne [int]$env:GITHUB_RUN_ID } | Select-Object -First 1
-            if ($prev -and $prev.conclusion -eq 'success') { $green = 'true' }
-          } catch {
-            Write-Host '查不到历史运行，按未绿处理（保守跑全量）'
+          $ErrorActionPreference = 'SilentlyContinue'
+          # 用提交维度的运行列表，避免依赖工作流文件已在默认分支上存在
+          $concl = & gh api "repos/$env:GITHUB_REPOSITORY/actions/runs?head_sha=$env:GITHUB_SHA&per_page=20" --jq '.workflow_runs[].conclusion' 2>$null
+          if ($LASTEXITCODE -eq 0 -and $concl) {
+            $list = @($concl)
+            if (($list -contains 'success')) { $green = 'true' }
           }
           "green=$green" | Out-File -Encoding ascii $env:GITHUB_OUTPUT
+          exit 0
         env:
           GH_TOKEN: ${{ github.token }}
 
