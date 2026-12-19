@@ -232,7 +232,7 @@ select.inp{appearance:none;background-image:url("data:image/svg+xml;utf8,<svg xm
 .mem:hover{background:#fafbfc}
 .mem .idx{width:20px;height:20px;border-radius:50%;background:#f3f4f6;color:var(--dim);
   font-size:11px;display:flex;align-items:center;justify-content:center;flex:none}
-.mem .name{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;flex:1;min-width:180px;word-break:break-all}
+.mem .name{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;flex:1;min-width:260px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;word-break:normal}
 .mem .why{font-size:11.5px;color:var(--dim2);max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* 删除按钮单独隔开：紧贴一排小按钮时手滑命中率高 */
 .mem .ops{display:flex;gap:6px;opacity:.8;transition:.12s;flex-wrap:wrap;justify-content:flex-end;
@@ -442,8 +442,8 @@ td.nowrap{white-space:nowrap}
 .more .menu button.danger:hover{background:var(--bad-soft,#fef2f2)}
 .more .menu hr{border:0;border-top:1px solid var(--line2);margin:5px 0}
 .btn.icon{width:34px;padding:0;font-size:15px}
-.addzone{padding:14px 18px;background:#fafbfc;border-top:1px solid var(--line2);display:flex;gap:22px;flex-wrap:wrap}
-.addblock{flex:1;min-width:280px}
+.addzone{padding:14px 18px;background:#fafbfc;border-top:1px solid var(--line2);display:grid;grid-template-columns:3fr 2fr;gap:22px;align-items:start}
+.addblock{min-width:0}
 .addtitle{font-size:12.5px;font-weight:650;color:#374151;margin-bottom:6px}
 .addtitle .sub{font-weight:400;color:var(--dim2);font-size:11.5px;margin-left:4px}
 .sumstrip{display:flex;border:1px solid var(--line2);border-radius:10px;overflow:hidden;background:#fbfbfd;flex-wrap:wrap}
@@ -455,7 +455,8 @@ td.nowrap{white-space:nowrap}
 .memdet.on{display:block}
 .memdet .grid2{gap:12px}
 .memdet .note{margin:0;padding:10px 14px;font-size:11.5px;line-height:1.6}
-.mdrop .mi .meta{font-size:11px;color:var(--dim2);white-space:nowrap}
+.mdrop .mi .meta{font-size:11px;color:var(--dim2);white-space:nowrap;flex:none}
+.mdrop .mi>span:first-child{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mdrop .mi.taken{opacity:.55;cursor:not-allowed}
 .mdrop .mi.taken:hover{background:none}
 .rlog-lv{width:112px;flex:none}
@@ -474,8 +475,8 @@ td.nowrap{white-space:nowrap}
   .segbar .seg{width:100%}
   .segbar .seg button{flex:1;justify-content:center;padding:6px;font-size:12px}
   .segbar .seg-hint{margin-left:0;width:100%;font-size:11px}
-  .addzone{padding:12px 14px;gap:14px}
-  .addblock{min-width:0;flex:1 1 100%}
+  .addzone{padding:12px 14px;gap:14px;grid-template-columns:1fr}
+  .addblock{grid-column:1/-1}
   .sumstrip .cell{min-width:45%}
   .memdet .grid2{grid-template-columns:1fr}
   .aliasrow .ln,.aliasrow .gn{width:100%;min-width:0}
@@ -598,6 +599,7 @@ var S = {tab:"chains", cfg:null, state:null, dirty:false, errors:[], models:{}, 
          /* Item 457 v3：组卡片分段、成员行「这格设置」、过滤词、出厂值对照 —— 同 advOpen，
             5 秒轮询重建 #view，状态只活在 DOM 上就会被冲掉，统一托管在这里 */
          gseg:{},      /* {组名: "basic"|"members"}，缺省 = "members" */
+         setseg:"cc",  /* 设置页「按模型单独调（批量）」的分段：cc 并发 / tm 耐心 / cd 冷却 */
          memdet:{},    /* {"组名|成员pid": true}，成员行「这格设置」展开着没有 */
          aliasQ:"", provQ:"", logQ:"", logLv:"", logFail:false,
          baseCfg:null  /* 上次落盘的配置副本：算「未保存的改动 N 处」 */,
@@ -1840,6 +1842,7 @@ function subRowHtml(g, m, i, pins){
     '<span class="idx">'+(i+1)+'</span>'+
     '<span class="name" data-act="goto-group" data-target="'+esc(sub)+'" title="点击跳到组「'+esc(sub)+'」的卡片">'+esc(sub)+(exist?'':' <span class="tag bad">组不存在</span>')+'</span>'+
     '<span class="tag brand" title="子组占这一格：调用时展开成那个组当前的成员链，按那个组的顺序逐个试。冷却/速度/健康都记在展开后的真实成员上">子组</span>'+
+    (exist?subConcurHtml(sub):'')+
     '<span class="tag brand ptag" title="只影响新的请求，不动配置里的顺序"'+(pn?'':' style="display:none"')+'>'+esc(pinTxt)+'</span>'+
     '<span class="ops">'+
       '<button class="btn op" title="子组那一格不单独测，直接按独立组测它指向的组" data-act="test-one" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测试子组 '+esc(sub)+'">测试</button>'+
@@ -2388,6 +2391,12 @@ function portHintHtml(){
 }
 function viewSettings(){
   var c=S.cfg;
+  var dflt=(S.meta&&S.meta.defaults)||{};
+  // 只看 cfg 里真有这份键的：缺键 == 在用出厂值，不该标成「被改过」
+  var diffs=Object.keys(dflt).filter(function(k){ return k in c && JSON.stringify(dflt[k])!==JSON.stringify(c[k]); });
+  var nCc=Object.keys(c.concurrency_by_member||{}).length;
+  var nTm=Object.keys(c.timeout_by_member||{}).length;
+  var nCd=Object.keys(c.cooldown_by_member||{}).length;
   function row(title, hint, key, unit){
     return '<div class="prow"><div class="t"><b>'+title+'</b><span>'+hint+'</span></div>'+
       '<div class="flexrow">'+
@@ -2396,7 +2405,18 @@ function viewSettings(){
         '<button class="btn op" data-act="reset" data-key="'+key+'" title="恢复推荐值 '+S.meta.defaults[key]+'">恢复默认</button>'+
       '</div></div>';
   }
-  var h='<div class="card" data-oc="超时与并发"><div class="card-h"><b>超时与并发</b><span class="grow"></span>'+
+  // 统计卡：一眼看清全局默认值现在是什么、改过几项、按模型单独设了几条
+  var h='<div class="sumstrip" data-oc="设置概览">'+
+    '<div class="cell"><b>'+esc(c.silent_timeout)+' 秒</b><span>流式首字超时</span></div>'+
+    '<div class="cell"><b>'+esc(c.fail_threshold)+' 次</b><span>连续失败才冷却</span></div>'+
+    '<div class="cell"><b>'+diffs.length+' 项</b><span>和出厂值不同</span></div>'+
+    '<div class="cell"><b>'+(nCc+nTm+nCd)+' 条</b><span>按模型单独设的</span></div>'+
+    '</div>'+
+    // 说明条：讲清楚这页只管全局、能跟着单个模型走的都去哪了
+    '<div class="note" style="margin:14px 0"><span>这页只管<b>全局默认值</b>。能跟着单个模型走的设置（单格超时 / 冷却 / 重试）'+
+    '已经挪到「<b>路由组</b>」页每一行的「这格设置」里，在那里能一个一个精确改。'+
+    '本页下面「按模型单独调（批量）」只做<b>批量添删</b>；要精确改某一条，去路由组页那一行。</span></div>'+
+    '<div class="card" data-oc="超时与并发"><div class="card-h"><b>超时与并发</b><span class="grow"></span>'+
     '<span class="dim2" style="font-size:11.5px">平时不用动</span></div><div class="card-b">'+
     row("同时进行的请求数","超过这个数的请求会排队，不会当场拒绝","max_concurrency","个")+
     row("排队最多等","排太久还没轮到就返回 503，避免客户端一直卡着","queue_timeout","秒")+
@@ -2460,31 +2480,10 @@ function viewSettings(){
       '</div><div class="hint">直接恢复：成功一次就清零，从头算。'+
         '一级一级恢复：失败两次的模型成功一次只是变成“失败一次”，再成功一次才算好。'+
         '时好时坏的线路用这个，省得它在「刚解冻 ↔ 又冻上」之间来回抖。</div></div>'+
-      '<div class="hint" style="margin-top:12px">各种失败分别歇多久、给某个模型单独定冷却时长——都在下面「高级」里，默认值够用。</div>'+
+      '<div class="hint" style="margin-top:12px">各种失败<b>按类型</b>分别歇多久在「高级」里；要<b>单独给某个模型</b>定冷却，用下面「按模型单独调（批量）」的「冷却时长」段，或去路由组页那一行的「这格设置」。默认值够用。</div>'+
     '</div></div>';
 
   var ccs=c.concurrency_by_member||{};
-  h+='<div class="card" data-oc="并发上限"><div class="card-h"><b>并发上限</b>'+
-      '<span class="grow"></span><span class="dim2" style="font-size:11.5px">同时有几个请求能打同一个模型</span></div>'+
-    '<div class="card-b">'+
-      '<div class="hint" style="margin-bottom:10px">有些模型（尤其免费额度那几家）不支持同时跑两个请求，'+
-        '两个一起打就报限流或超时——但模型本身其实是好的。这里填了上限，路由就会<b>排队换人</b>，'+
-        '而不是把撞车当故障把它冻起来。<b>空着＝不限</b>，路由也会自己观察：'+
-        '撞过一次就自动学一个上限，之后连续跑通几次再慢慢放宽。</div>'+
-      '<div class="flexrow" style="flex-wrap:wrap">'+
-        '<select class="inp cdsel" id="ccsel">'+
-          allm.map(function(m){ return '<option value="'+esc(m)+'">'+esc(m)+'</option>'; }).join("")+
-        '</select>'+
-        '<div class="numwrap"><input class="inp" id="ccnum" type="number" min="1" max="64" placeholder="例如 1">'+
-          '<span class="unit">个</span></div>'+
-        '<button class="btn" data-act="add-cc">添加</button>'+
-      '</div>'+
-      (Object.keys(ccs).length?'<div style="margin-top:10px">'+Object.keys(ccs).map(function(m){
-        return '<span class="chip" style="cursor:default">'+esc(dispName(m))+' → 同时最多 '+esc(ccs[m])+' 个'+
-          '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-cc" data-member="'+esc(m)+'" title="删掉这条手填上限，改回不限（自己学到的值不受影响）">删除</button></span>';
-      }).join("")+'</div>':'')+
-      '<div data-zone="ccauto">'+ccAutoHtml()+'</div>'+
-    '</div></div>';
 
   h+='<div class="card" data-oc="测速"><div class="card-h"><b>测速</b><span class="grow"></span>'+
       '<span class="dim2" style="font-size:11.5px">按输出 200 token 折算平均速度</span></div>'+
@@ -2508,31 +2507,81 @@ function viewSettings(){
   // 有的模型能用但慢（有的免费渠道开口要 60 秒）。全局首字超时是 45 秒（流式），
   // 它必然被掐死；而「测试」按钮走非流式、等得更久——于是"测试能通、真用就挂"。
   var tbm=c.timeout_by_member||{};
-  h+='<div class="card" data-oc="慢模型的耐心值"><div class="card-h"><b>慢模型的耐心值</b>'+
-      '<span class="grow"></span><span class="dim2" style="font-size:11.5px">默认跟随全局，只给慢的单独放宽</span></div>'+
-    '<div class="card-b">'+
-      '<div class="hint" style="margin-bottom:10px">全局首字超时是 <b>'+esc(c.silent_timeout)+' 秒</b>（流式）/<b>'+
-        esc(c.plain_first_timeout)+' 秒</b>（非流式）。慢模型在这段时间里还没开口，就会被判死、换人、记一笔——'+
-        '而它其实只是慢。这里给它单独一个更大的耐心值，别的成员不受影响。<br>'+
-        '「按历史推荐」会翻调用记录里这个成员真实跑通的耗时，给一个够用的值（拿不到样本就不会乱填）。</div>'+
-      (allm.length?
-      '<div class="flexrow" style="flex-wrap:wrap">'+
-        '<select class="inp cdsel" id="tmsel">'+
-          allm.map(function(m){ return '<option value="'+esc(m)+'">'+esc(m)+'</option>'; }).join("")+
-        '</select>'+
-        '<div class="numwrap"><input class="inp" id="tmnum" type="number" min="1" max="900" placeholder="例如 90">'+
-          '<span class="unit">秒</span></div>'+
-        '<button class="btn" data-act="add-tm">添加</button>'+
-        '<button class="btn op" data-act="suggest-tm" title="按调用记录里真实跑通的耗时算建议值，填进下面这几条">按历史推荐</button>'+
-      '</div>':'<div class="hint">还没有可选的模型（先建路由组并加成员）。')+
-      (Object.keys(tbm).length?'<div style="margin-top:10px">'+Object.keys(tbm).map(function(m){
-        var v=tbm[m]||{};
-        var txt="首字 "+esc(v.silent||v.plain_first||"?")+" 秒";
-        if(v.request) txt+=" / 整轮最多 "+esc(v.request)+" 秒";
-        return '<span class="chip" style="cursor:default" title="只影响这个成员，不影响全局超时">'+esc(dispName(m))+' → '+txt+
-          '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-tm" data-member="'+esc(m)+'" title="删掉这条，改回跟随全局超时">删除</button></span>';
-      }).join("")+'</div>':'')+
-    '</div></div>';
+
+  // ---- 按模型单独调（批量） ----
+  // 能跟着单个模型走的设置都收进这一张卡，用分段条切换；逐格精确改仍在路由组页那一行
+  var segx=S.setseg||"cc";
+  var ccPane='<div class="hint" style="margin-bottom:10px">有些模型（尤其免费额度那几家）不支持同时跑两个请求，'+
+    '两个一起打就报限流或超时——但模型本身其实是好的。这里填了上限，路由就会<b>排队换人</b>，'+
+    '而不是把撞车当故障把它冻起来。<b>空着＝不限</b>，路由也会自己观察：'+
+    '撞过一次就自动学一个上限，之后连续跑通几次再慢慢放宽。要精确到「这一组里的这一格」，去路由组页那一行的「这格设置」。</div>'+
+    '<div class="flexrow" style="flex-wrap:wrap">'+
+      '<select class="inp cdsel" id="ccsel">'+
+        allm.map(function(m){ return '<option value="'+esc(m)+'">'+esc(m)+'</option>'; }).join("")+
+      '</select>'+
+      '<div class="numwrap"><input class="inp" id="ccnum" type="number" min="1" max="64" placeholder="例如 1">'+
+        '<span class="unit">个</span></div>'+
+      '<button class="btn" data-act="add-cc">添加</button>'+
+    '</div>'+
+    (Object.keys(ccs).length?'<div style="margin-top:10px">'+Object.keys(ccs).map(function(m){
+      return '<span class="chip" style="cursor:default">'+esc(dispName(m))+' → 同时最多 '+esc(ccs[m])+' 个'+
+        '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-cc" data-member="'+esc(m)+'" title="删掉这条手填上限，改回不限（自己学到的值不受影响）">删除</button></span>';
+    }).join("")+'</div>':'')+
+    '<div data-zone="ccauto">'+ccAutoHtml()+'</div>';
+  var tmPane='<div class="hint" style="margin-bottom:10px">全局首字超时是 <b>'+esc(c.silent_timeout)+' 秒</b>（流式）/<b>'+
+    esc(c.plain_first_timeout)+' 秒</b>（非流式）。慢模型在这段时间里还没开口，就会被判死、换人、记一笔——'+
+    '而它其实只是慢。这里给它单独一个更大的耐心值，别的成员不受影响。要精确到「这一组里的这一格」，去路由组页那一行的「这格设置」。<br>'+
+    '「按历史推荐」会翻调用记录里这个成员真实跑通的耗时，给一个够用的值（拿不到样本就不会乱填）。</div>'+
+    (allm.length?
+    '<div class="flexrow" style="flex-wrap:wrap">'+
+      '<select class="inp cdsel" id="tmsel">'+
+        allm.map(function(m){ return '<option value="'+esc(m)+'">'+esc(m)+'</option>'; }).join("")+
+      '</select>'+
+      '<div class="numwrap"><input class="inp" id="tmnum" type="number" min="1" max="900" placeholder="例如 90">'+
+        '<span class="unit">秒</span></div>'+
+      '<button class="btn" data-act="add-tm">添加</button>'+
+      '<button class="btn op" data-act="suggest-tm" title="按调用记录里真实跑通的耗时算建议值，填进下面这几条">按历史推荐</button>'+
+    '</div>':'<div class="hint">还没有可选的模型（先建路由组并加成员）。')+
+    (Object.keys(tbm).length?'<div style="margin-top:10px">'+Object.keys(tbm).map(function(m){
+      var v=tbm[m]||{};
+      var txt="首字 "+esc(v.silent||v.plain_first||"?")+" 秒";
+      if(v.request) txt+=" / 整轮最多 "+esc(v.request)+" 秒";
+      return '<span class="chip" style="cursor:default" title="只影响这个成员，不影响全局超时">'+esc(dispName(m))+' → '+txt+
+        '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-tm" data-member="'+esc(m)+'" title="删掉这条，改回跟随全局超时">删除</button></span>';
+    }).join("")+'</div>':'')+'<div class="note" style="margin-top:12px"><span>单格重试（原地重试次数 / 间隔）已经挪到路由组页每行的「这格设置」，这里不再重复一套。</span></div>';
+  var cdPane='<div class="hint" style="margin:0 0 8px">想给某个模型单独定冷却就加一条，可以比通用设置<b>长</b>（贵的那家挂一次就停半小时），'+
+    '也可以比它<b>短</b>（便宜又稳的那家，挂完 10 秒就让它再试）。填秒数是固定值，不再按失败次数往上翻；这一条会盖掉「高级」里的类型设置。</div>'+
+    (allm.length?
+    '<div class="flexrow" style="flex-wrap:wrap">'+
+      '<select class="inp cdsel" id="cdsel">'+
+        allm.map(function(m){ return '<option value="'+esc(m)+'">'+esc(m)+'</option>'; }).join("")+
+      '</select>'+
+      '<div class="numwrap cdsecwrap"><input class="inp" id="cdsec" type="number" min="1" placeholder="例如 10 或 600">'+
+        '<span class="unit">秒</span></div>'+
+      '<button class="btn" data-act="add-cd">添加</button>'+
+    '</div>':'<div class="hint">还没有可选的模型（先建路由组并加成员）。')+
+    (Object.keys(ovs).length?'<div style="margin-top:10px">'+Object.keys(ovs).map(function(m){
+      var v=ovs[m];
+      // 标清「固定」：这条不跟着失败次数翻倍，填多少就是多少（填 10 也不会涨）
+      var txt = (typeof v==="object") ? ("起始 "+v.base+" 秒"+(v.max?" / 封顶 "+v.max+" 秒":"")+(v.mult?" / ×"+v.mult:""))
+                                      : ("固定 "+v+" 秒");
+      return '<span class="chip" style="cursor:default">'+esc(dispName(m))+' → '+txt+
+        '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-cd" data-member="'+esc(m)+'" title="删掉这条单独设置，这个模型改回按错误类型的通用冷却">删除</button></span>';
+    }).join("")+'</div>':'')+'<div class="note" style="margin-top:12px"><span>单格冷却（失败次数 / 起始秒数）已经挪到路由组页每行的「这格设置」，这里不再重复一套。</span></div>';
+  h+='<div class="card" data-oc="按模型单独调"><div class="card-h"><b>按模型单独调</b>'+
+      '<span class="grow"></span><span class="dim2" style="font-size:11.5px">批量添删；精确到某一格的改法在路由组页每行「这格设置」</span></div>'+
+    '<div class="segbar">'+
+      '<div class="seg">'+
+        '<button class="'+(segx==="cc"?"on":"")+'" data-act="setseg" data-seg="cc">并发上限 <span class="cnt">'+nCc+'</span></button>'+
+        '<button class="'+(segx==="tm"?"on":"")+'" data-act="setseg" data-seg="tm">超时耐心 <span class="cnt">'+nTm+'</span></button>'+
+        '<button class="'+(segx==="cd"?"on":"")+'" data-act="setseg" data-seg="cd">冷却时长 <span class="cnt">'+nCd+'</span></button>'+
+      '</div>'+
+      '<span class="seg-hint">'+(segx==="cc"?"同时有几个请求能打同一个模型":segx==="tm"?"首字多久没吐字就算它没响应":"失败后固定歇多久（不随次数翻倍）")+'</span>'+
+    '</div>'+
+    '<div class="segpane'+(segx==="cc"?" on":"")+'"><div class="pad">'+ccPane+'</div></div>'+
+    '<div class="segpane'+(segx==="tm"?" on":"")+'"><div class="pad">'+tmPane+'</div></div>'+
+    '<div class="segpane'+(segx==="cd"?" on":"")+'"><div class="pad">'+cdPane+'</div></div>'+
+  '</div>';
 
   // ---- 高级（低频、偏技术，折叠起来） ----
   // 展开状态由 S.advOpen 托管：轮询每 5 秒把 #view 整个重建一次，不托管的话
@@ -2587,33 +2636,9 @@ function viewSettings(){
           cdRow("request","请求被拒 / 400","上游不收这个请求，比如参数它不认")+
           cdRow("other","其它","返回看不懂的东西、说不清的错误")+
         '</details>'+
-        '<details id="advbox-cd2"'+cd2OpenAttr()+' style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">单独给某个模型设冷却</summary>'+
-          '<div class="hint" style="margin:10px 0 8px">想给某个模型单独定冷却就加一条，可以比上面的通用设置<b>长</b>（贵的那家挂一次就停半小时），'+
-            '也可以比它<b>短</b>（便宜又稳的那家，挂完 10 秒就让它再试，不用跟着一起等）。'+
-            '填秒数是固定值，不再按失败次数往上翻；这一条会盖掉上面的类型设置。</div>'+
-          (allm.length?
-          '<div class="flexrow" style="flex-wrap:wrap">'+
-            '<select class="inp cdsel" id="cdsel">'+
-              allm.map(function(m){ return '<option value="'+esc(m)+'">'+esc(m)+'</option>'; }).join("")+
-            '</select>'+
-            '<div class="numwrap cdsecwrap"><input class="inp" id="cdsec" type="number" min="1" placeholder="例如 10 或 600">'+
-              '<span class="unit">秒</span></div>'+
-            '<button class="btn" data-act="add-cd">添加</button>'+
-          '</div>':'<div class="hint">还没有可选的模型（先建路由组并加成员）。')+
-          (Object.keys(ovs).length?'<div style="margin-top:10px">'+Object.keys(ovs).map(function(m){
-            var v=ovs[m];
-            // 标清「固定」：这条不跟着失败次数翻倍，填多少就是多少（填 10 也不会涨）
-            var txt = (typeof v==="object") ? ("起始 "+v.base+" 秒"+(v.max?" / 封顶 "+v.max+" 秒":"")+(v.mult?" / ×"+v.mult:""))
-                                            : ("固定 "+v+" 秒");
-            return '<span class="chip" style="cursor:default">'+esc(dispName(m))+' → '+txt+
-              '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="del-cd" data-member="'+esc(m)+'" title="删掉这条单独设置，这个模型改回按错误类型的通用冷却">删除</button></span>';
-          }).join("")+'</div>':'')+
-        '</details>'+
+
       '</div></details></div></div>';
 
-  var dflt=(S.meta&&S.meta.defaults)||{};
-  // 只看 cfg 里真有这份键的：缺键 == 在用出厂值，不该标成「被改过」
-  var diffs=Object.keys(dflt).filter(function(k){ return k in c && JSON.stringify(dflt[k])!==JSON.stringify(c[k]); });
   h+='<div class="card" data-oc="出厂值对照"><div class="card-h"><b>出厂值对照</b>'+'<span class="grow"></span>'+
       (diffs.length?'<span class="tag warn">'+diffs.length+' 项和出厂值不同</span>':'<span class="tag ok">和出厂值一致</span>')+
     '</div><div class="card-b">'+
@@ -2649,9 +2674,25 @@ function viewRawlog(){
   // 不重置的话回来是一片空白
   if(!S.rlog) S.rlog={since:0, follow:true, timer:null, rows:[], total:null, missed:0, all:[]};
   else { S.rlog.since=0; S.rlog.rows=[]; S.rlog.missed=0; }
-  setTimeout(startRawlog, 0);   // DOM 还没插进文档，拉数据放下一拍
-  return '<div class="card"><div class="card-b">'+
-    '<div class="searchbar" style="margin-bottom:10px">'+
+  var rl=S.rlog||{};
+  // 统计卡：这次启动一共滚了多少、内存里留着多少、现在看到的是哪一部分
+  var stT=(rl.total==null?'—':(' '+rl.total+' 条'));
+  var stA=(rl.all?rl.all.length:0)+' 条';
+  var sum='<div class="sumstrip" data-oc="运行日志概览">'+
+    '<div class="cell"><b id="rlog-sum-total">'+stT+'</b><span>本次启动滚出的</span></div>'+
+    '<div class="cell"><b id="rlog-sum-all">'+stA+'</b><span>内存里留下的</span></div>'+
+    '<div class="cell"><b>'+(rlogActive()?'过滤中':'全部')+'</b><span>当前显示的</span></div>'+
+    '<div class="cell"><b>2 秒</b><span>自动刷新间隔</span></div>'+
+  '</div>';
+  // 说明条：讲清这是终端镜像、只活一份内存
+  var note='<div class="note" style="margin:14px 0"><span>这里就是终端窗口里滚出来的那些字：运行日志、启动横幅、配置报错，按时间混排。'+
+    '只存在<b>内存</b>里，服务一重启就清空（跟关掉终端窗口一样）。下面的过滤<b>只滤显示、不删记录</b>；往上翻会自动暂停跟随，翻回底部再继续。</span></div>';
+  // 卡头：条数状态 + 清屏/跟随（条数状态由 syncRawlog 原地刷新）
+  var head='<div class="card-h"><b>运行日志</b><span class="rlog-cnt" id="rlog-cnt">正在载入…</span><span class="grow"></span>'+
+    '<button class="btn sm ghost" data-act="rlog-clear" title="只清网页上这一份，终端和服务器都没被清">清屏</button>'+
+    '<button class="btn sm" id="rlog-follow" data-act="rlog-follow" title="新日志来了自动滚到底。往上翻会自动暂停">跟随中</button></div>';
+  // 过滤条 + 只读终端区（终端区嵌在卡片里，不再是孤立一条过滤条）
+  var filter='<div class="searchbar" style="margin:10px 18px 12px">'+
       '<input class="inp" data-logq value="'+esc(S.logQ||'')+'" placeholder="按关键字过滤（只滤显示，不删记录）">'+
       '<select class="inp rlog-lv" data-loglv>'+
         '<option value=""'+(S.logLv?"":" selected")+'>全部级别</option>'+
@@ -2659,16 +2700,9 @@ function viewRawlog(){
         '<option value="err"'+(S.logLv==="err"?" selected":"")+'>只看报错</option>'+
       '</select>'+
       '<label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer"><input type="checkbox" data-logfail '+(S.logFail?"checked":"")+' style="accent-color:var(--brand)">只看失败</label>'+
-    '</div>'+
-    '<div class="rlog-bar"><b>运行日志</b><span class="rlog-cnt" id="rlog-cnt">正在载入…</span>'+
-      '<div style="flex:1"></div>'+
-      '<button class="btn sm ghost" data-act="rlog-clear" title="只清网页上这一份，终端和服务器都没被清">清屏</button>'+
-      '<button class="btn sm" id="rlog-follow" data-act="rlog-follow" title="新日志来了自动滚到底。往上翻会自动暂停">跟随中</button>'+
-    '</div>'+
-    '<div class="rlog" id="rlog-box"></div>'+
-    '<div class="rlog-hint">这里就是终端窗口里滚出来的那些字：运行日志、启动横幅、配置报错，'+
-      '按时间混排。只存在内存里，服务一重启就清空（跟关掉终端窗口一样）。</div>'+
-  '</div></div>';
+    '</div>';
+  var body='<div class="rlog" id="rlog-box"></div>';
+  return '<div class="card" data-oc="运行日志">'+sum+note+head+'<div class="card-b">'+filter+body+'</div></div>';
 }
 /* 日志行的级别：后端只给原始文本，级别从文本里认 */
 function rlogLv(r){
@@ -2730,6 +2764,8 @@ function syncRawlog(){
   var cnt=$("#rlog-cnt");
   if(cnt) cnt.textContent = (st.total==null ? "" : ("本次启动共 "+st.total+" 条，内存里最多留 2000 条"))
     + (st.missed ? ("（有 "+st.missed+" 条在你没看的时候滚出去了）") : "");
+  var st1=$("#rlog-sum-total"); if(st1) st1.textContent = (st.total==null?"—":(" "+st.total+" 条"));
+  var st2=$("#rlog-sum-all"); if(st2) st2.textContent = ((st.all?st.all.length:0)+" 条");
   var fb=$("#rlog-follow");
   if(fb){ fb.textContent = st.follow?"跟随中":"已暂停"; fb.className="btn sm"+(st.follow?"":" ghost"); }
 }
@@ -3026,14 +3062,26 @@ function groupConcurHtml(g){
   var i=groupConcurInfo(g);
   return '<span class="'+i.cls+'" data-gconcur="'+esc(g)+'" title="'+esc(i.title)+'">'+esc(i.text)+'</span>';
 }
+/* 子组那一格的并发上限：直接取现成组并发统计（就是该组所有成员上限合计），不另写计算 */
+function subConcurHtml(sub){
+  var i=groupConcurInfo(sub);
+  return '<span class="'+i.cls+'" data-sconcur="'+esc(sub)+'" title="这一格是子组，它的并发上限 = 组「'+esc(sub)+'」所有成员的并发上限合计。\n'+esc(i.title)+'">'+esc(i.text)+'</span>';
+}
 /* 组卡片头不在轮询重绘的分区里（只换 .card-b），所以刷新要单独戳一下 */
 function refreshGroupConcur(g){
   var card=g?document.querySelector('[data-grpcard="'+CSS.escape(g)+'"]'):null;
   if(!card) return;
   var el=card.querySelector("[data-gconcur]");
-  if(!el) return;
-  var i=groupConcurInfo(g);
-  el.className=i.cls; el.textContent=i.text; el.title=i.title;
+  if(el){
+    var i=groupConcurInfo(g);
+    el.className=i.cls; el.textContent=i.text; el.title=i.title;
+  }
+  /* 卡片里引用了别的组做子组，它们的并发也要跟着实时刷新（复用同一份统计） */
+  card.querySelectorAll("[data-sconcur]").forEach(function(el){
+    var sub=el.getAttribute("data-sconcur");
+    var ii=groupConcurInfo(sub);
+    el.className=ii.cls; el.textContent=ii.text; el.title="这一格是子组，它的并发上限 = 组「"+sub+"」所有成员的并发上限合计。\n"+ii.title;
+  });
 }
 /* 成员行只显示一个读数：真实采样优先，没有才用手动测的。
    例外：自动读数带 stale（从快照回落的旧账）而手动读数时间更新 → 显示手动的，
@@ -4437,6 +4485,11 @@ document.addEventListener("click", async function(ev){
   }
   if(act==="addsub"){
     subPickAdd(b.dataset.group);
+    return;
+  }
+  if(act==="setseg"){
+    S.setseg=b.dataset.seg;
+    render();
     return;
   }
   if(act==="gseg"){
