@@ -322,12 +322,25 @@ def normalize(cfg):
             prob = name_problem(cname, "组名")
             if prob:
                 bad.append(prob + "（这一组仍会加载，但建议改个名字）")
+            if cname.startswith(SUB_REF_MARK):
+                bad.append("组名「%s」不能以 @ 开头（@ 前缀留给子组引用，这一组仍会加载）" % cname)
             if not isinstance(ms, list):
                 bad.append("chains.%s 要写成数组 [...]，现在写成了 %s。"
                            "补上左右方括号就行" % (cname, type(ms).__name__))
                 chains.pop(cname, None)
                 continue
             for m in list(ms):
+                if isinstance(m, str) and is_sub_ref(m):
+                    # 子组引用 @组名：这里只管格式；指向的组存不存在、引用有没有成环，
+                    # 等所有组都建完统一查（见下面的子组引用检查）。
+                    ref = sub_ref_name(m)
+                    prob = name_problem(ref, "组名")
+                    if not prob and ref.startswith(SUB_REF_MARK):
+                        prob = "组名「%s」不能以 @ 开头（@ 前缀留给子组引用）" % ref
+                    if prob:
+                        bad.append("chains.%s 里的子组引用 %r 不合法：%s" % (cname, m, prob))
+                        ms.remove(m)
+                    continue
                 if not isinstance(m, str) or "/" not in m:
                     bad.append("chains.%s 里的成员 %r 要写成 供应商/模型" % (cname, m))
                     ms.remove(m)
@@ -341,6 +354,32 @@ def normalize(cfg):
                 ms[ms.index(m)] = to_pid_member(m, nm_pid)
             if not ms:
                 bad.append("chains.%s 里一个能用的成员都没有了" % cname)
+
+    # ---- 子组引用（@组名）：悬空的记日志等组建好，成环的报出来并拆掉闭合那一格 ----
+    chains_chk = cfg.get("chains") or {}
+    for cname, ms in chains_chk.items():
+        for m in list(ms):
+            if is_sub_ref(m):
+                t = sub_ref_name(m)
+                if t not in chains_chk:
+                    log("chains.%s 引用的子组「%s」还不存在，这一格先跳过（建好那个组后自动生效）"
+                        % (cname, t))
+    broken = set()
+    for _round in range(64):          # 每轮至少拆掉一条引用，边数有限，必定收敛
+        cycs = find_group_cycles(cfg)
+        if not cycs:
+            break
+        cyc = cycs[0]
+        owner, closer = cyc[-2], cyc[-1]
+        ms = chains_chk.get(owner)
+        if isinstance(ms, list) and (SUB_REF_MARK + closer) in ms:
+            ms.remove(SUB_REF_MARK + closer)
+        broken.add(owner)
+        bad.append("子组引用成环：%s。子组不许绕回自己，已拆掉「%s」里指向「%s」的那一格引用"
+                   % (cycle_text(cyc), owner, closer))
+    for cname in broken:
+        if not (chains_chk.get(cname) or []):
+            bad.append("chains.%s 里一个能用的成员都没有了" % cname)
 
     if cfg.get("aliases") is not None and not isinstance(cfg.get("aliases"), dict):
         bad.append("aliases 要写成 {别名: 组名} 的对象")
@@ -797,7 +836,10 @@ def public_config():
         # 预设文案：从没配过时下发默认文案作为框里的真实内容（可编辑），不是
         # placeholder——placeholder 是灰的、点不到，用户没法直接改默认。
         "system_inject": _public_system_inject(),
-        "system_inject_by_chain": {k: dict(v) for k, v in
+        # expose（暴露给下游）永远下发：老配置里没这个键就按默认 true 补上，
+        # 页面拿到的每个组都带得上这个开关
+        "system_inject_by_chain": {k: {**dict(v), "expose": bool(v.get("expose", True))}
+                                   for k, v in
                                    (CONFIG.get("system_inject_by_chain") or {}).items()
                                    if isinstance(v, dict)},
     }
@@ -955,6 +997,9 @@ def config_from_ui(raw, old):
         if prob:
             errs.append(prob)
             continue
+        if gname.startswith(SUB_REF_MARK):
+            errs.append("组名「%s」不能以 @ 开头（@ 前缀留给子组引用）" % gname)
+            continue
         if isinstance(members, str):
             members = [members]
         if not isinstance(members, list) or not members:
@@ -964,6 +1009,21 @@ def config_from_ui(raw, old):
         for m in members:
             m = m.strip() if isinstance(m, str) else ""
             if not m:
+                continue
+            if is_sub_ref(m):
+                # 子组引用 @组名：子组必须已经是一个独立的路由组；
+                # 指向的组存不存在、有没有成环，等所有组都收完统一查。
+                ref = sub_ref_name(m)
+                prob = name_problem(ref, "组名")
+                if not prob and ref.startswith(SUB_REF_MARK):
+                    prob = "组名「%s」不能以 @ 开头（@ 前缀留给子组引用）" % ref
+                if prob:
+                    errs.append("组「%s」里的子组引用「%s」不合法：%s" % (gname, m, prob))
+                    continue
+                if m in picked:
+                    warns.append("组「%s」里的子组引用「%s」重复了，已自动去掉重复的那项" % (gname, m))
+                    continue
+                picked.append(m)
                 continue
             if "/" not in m:
                 errs.append("组「%s」里的「%s」要写成 供应商/模型" % (gname, m))
@@ -986,6 +1046,18 @@ def config_from_ui(raw, old):
             chains[gname] = picked
         elif gname not in chains:
             errs.append("组「%s」改完之后是空的" % gname)
+
+    # ---- 子组引用（@组名）统一对账：子组必须已是独立组，引用不许成环 ----
+    for gname, ms in chains.items():
+        for m in ms:
+            if is_sub_ref(m):
+                t = sub_ref_name(m)
+                if t not in chains:
+                    errs.append("组「%s」引用的子组「%s」不存在。子组要先把那个组建出来，"
+                                "再作为子组加进来" % (gname, t))
+    for cyc in find_group_cycles({"chains": chains}):
+        errs.append("子组引用成环：%s。子组不许绕回自己，去掉一些引用再保存"
+                    % cycle_text(cyc))
 
     # ---- 别名 / 默认组
     aliases_in = raw.get("aliases")
@@ -1368,6 +1440,12 @@ def config_from_ui(raw, old):
                 continue
             item = _inj_item(v, "组「%s」的嘱咐" % g)
             if item:
+                # 暴露给下游：和组嘱咐存在同一处。默认 true=暴露；
+                # 关掉的组不进 /v1/models，但按正确模型名照样能调用。
+                # 只有提交方给了 expose 才写这个键：没给 = 按默认暴露读
+                # （group_exposed 缺键就是 true），老保存形态一个字节都不变。
+                if "expose" in v:
+                    item["expose"] = bool(v.get("expose"))
                 sib_out[g] = item
         if sib_out:
             cfg["system_inject_by_chain"] = sib_out

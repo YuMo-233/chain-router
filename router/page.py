@@ -1748,6 +1748,55 @@ function connectHtml(){
 
 /* ---------------- 路由组 ---------------- */
 /* 成员行（可独立更新的分区）：组卡片里的行列表，健康/速度/置顶徽标都在这 */
+/* 子组那一行：长得跟普通成员一样（能拖、能置顶），多一个「子组」标记。
+   子组本身不参与冷却/测速/健康，所以不挂健康/速度；测速按钮只提示不发请求。 */
+function subRowHtml(g, m, i, pins){
+  var c=S.cfg;
+  var sub=m.slice(1);                       // @子组 指向的组名
+  var exist=!!(c.chains&&c.chains[sub]);
+  var pn=(pins[g]&&pins[g].member===m)?pins[g]:null;   // 子组的置顶按原始 "@xxx" 串存
+  var pinTxt=pn?("置顶 · 剩 "+dur(pn.left)+(pn.active===false?"（未生效）":"")):"";
+  return '<div class="mem'+(exist?"":" off")+'" data-pinrow="1" data-subrow="1" data-group="'+esc(g)+'" data-member="'+esc(m)+'" data-i="'+i+'">'+
+    '<span class="grip" data-act="grip" title="按住这里上下拖调整顺序（和普通成员一样，点保存才生效）" aria-label="拖动排序 子组 '+esc(sub)+'">⋮⋮</span>'+
+    '<span class="idx">'+(i+1)+'</span>'+
+    '<span class="name" data-act="goto-group" data-target="'+esc(sub)+'" title="点击跳到组「'+esc(sub)+'」的卡片">'+esc(sub)+(exist?'':' <span class="tag bad">组不存在</span>')+'</span>'+
+    '<span class="tag brand" title="子组占这一格：调用时展开成那个组当前的成员链，按那个组的顺序逐个试。冷却/速度/健康都记在展开后的真实成员上">子组</span>'+
+    '<span class="tag brand ptag" title="只影响新的请求，不动配置里的顺序"'+(pn?'':' style="display:none"')+'>'+esc(pinTxt)+'</span>'+
+    '<span class="ops">'+
+      '<button class="btn op" title="子组那一格不单独测，直接按独立组测它指向的组" data-act="test-one" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测试子组 '+esc(sub)+'">测试</button>'+
+      '<button class="btn op" title="子组不测速，速度看成员" data-act="speed" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测速提示 子组 '+esc(sub)+'">测速</button>'+
+      '<button class="btn op pbtn'+(pn?" pinon":"")+'" title="'+(pn?"取消置顶：恢复配置里原来的顺序":"临时置顶：接下来的一段时间，新请求都会先试这一格，到点自动恢复。只影响请求顺序，不改配置")+'" data-act="pin" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(pn?"取消置顶 ":"临时置顶 ")+'子组 '+esc(sub)+'">'+(pn?"取消置顶":"置顶")+'</button>'+
+      '<button class="btn op danger-gap" title="只删掉这一格引用：组「'+esc(g)+'」不再从这格调它；子组「'+esc(sub)+'」本身原样保留" data-act="del-member" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="删除子组引用 '+esc(m)+'">删除</button>'+
+    '</span></div>';
+}
+/* 从某个组出发、顺着子组引用能到达的所有组名（含嵌套） */
+function reachGroups(from){
+  var c=S.cfg, out={}, st=[from];
+  while(st.length){
+    var x=st.pop();
+    ((c.chains||{})[x]||[]).forEach(function(m){
+      if(m.charAt(0)==="@"&&m.slice(1)&&!out[m.slice(1)]){ out[m.slice(1)]=1; st.push(m.slice(1)); }
+    });
+  }
+  return out;
+}
+/* 能加进本组当子组的组：已是独立组、不是本组、本组还没引用它、加上它不会成环 */
+function subCandidates(g){
+  var c=S.cfg, out=[];
+  Object.keys(c.chains||{}).forEach(function(x){
+    if(x===g) return;
+    var ms=(c.chains[g]||[]);
+    for(var j=0;j<ms.length;j++) if(ms[j]==="@"+x) return;
+    if(reachGroups(x)[g]) return;
+    out.push(x);
+  });
+  return out;
+}
+function subOpts(g){
+  var cands=subCandidates(g);
+  if(!cands.length) return '<option value="">（没有可以加进来当子组的组）</option>';
+  return cands.map(function(x){ return '<option value="'+esc(x)+'">'+esc(x)+'</option>'; }).join("");
+}
 function chainRowsHtml(g, hmap){
   var c=S.cfg;
   var off=offOf(g);
@@ -1755,6 +1804,8 @@ function chainRowsHtml(g, hmap){
   // 一轮刷新里所有组共用同一份成员索引：以前每组进来都重扫一遍全部成员，N 组就是 N 次
   var hm=hmap||chainHmap();
   var rows=c.chains[g].map(function(m,i){
+    // 子组引用（@组名）：单独渲染——不挂健康/速度，测速只提示
+    if(m.charAt(0)==="@") return subRowHtml(g,m,i,pins);
     // m 是 pid 串（内部身份证）；给人看一律翻显示名，"供应商不存在"也按 pid 认
     var dn=dispName(m);
     var p=dn.slice(0, dn.indexOf("/")>=0?dn.indexOf("/"):dn.length);
@@ -1802,6 +1853,7 @@ function viewChains(){
     '<span style="display:block">按顺序从上往下试：第一个能用就直接返回，坏了才看下一个，所以把最稳的放最上面。<br>'+
     '调顺序就按住每行最左边的 <b>⋮⋮</b> 上下拖——被拖的行跟着手走，其他行自动让位，拖到屏幕边上页面还会自己滚（拖完要点保存才写进配置）。<br>'+
     '「<b>停用</b>」把成员摘出去但不删配置（点保存后生效）；「<b>置顶</b>」让接下来一段时间先试它（<b>点了就生效，不用保存</b>，到期自动恢复）。<br>'+
+    '「<b>＋子组</b>」把另一个路由组收进本组：占一格，调用时展开成那个组当前的成员、按那个组的顺序试（子组本身照样能被直接调用；子组不测速）。<br>'+
     '两者都只影响<b>之后发起的请求</b>：正在出字的流不会被掐断，别的会话也不会被牵连。<br>'+
     '客户端里的模型名就填<b>组名本身</b>，不用加 <code>combo:</code> 前缀（老写法还认，只是页面上不再显示）。</span></div>';
   if(!names.length){
@@ -1820,6 +1872,7 @@ function viewChains(){
         '<button class="btn ghost sm" data-act="copy" data-text="'+esc(g)+'">复制模型名</button>'+
         '<button class="btn sm" data-act="test" data-group="'+esc(g)+'" title="按组里的顺序，把每个启用的成员都发一个最小请求，逐个给结果。冷却中的成员也会测，测通了冷却直接解除">测一下</button>'+
         '<button class="btn ghost sm" data-act="speed-group" data-group="'+esc(g)+'" title="给这个组里每个启用的成员发一个极小的请求，各量一次 tok/s（只花一点点额度）">测速度</button>'+
+        '<button class="btn ghost sm" data-act="add-sub" data-group="'+esc(g)+'" title="把一个已有的组收进本组当子组：占一格，调用时展开成那个组当前的成员。可拖动、可置顶；子组不测速">＋子组</button>'+
         '<button class="btn ghost sm" data-act="sort-speed" data-group="'+esc(g)+'" title="按已测出来的速度从快到慢重排（没测过的排最后；只改本组顺序，点保存才生效）">按速度排</button>'+
         '<button class="btn ghost sm" data-act="rename-chain" data-group="'+esc(g)+'">改名</button>'+
         '<button class="btn ghost sm" data-act="del-chain" data-group="'+esc(g)+'">删除</button>'+
@@ -1837,6 +1890,11 @@ function viewChains(){
           '<button class="btn primary" data-act="add-member" data-group="'+esc(g)+'">加入</button>'+
         '</div>'+
         '<div class="hint" style="margin-top:7px">点输入框会列出这个供应商的模型，打字即过滤；加入之后列表还在，接着挑下一个就行。</div>'+
+        '<div class="flexrow" style="flex-wrap:wrap;margin-top:8px" data-subpick="'+esc(g)+'" hidden>'+
+          '<select class="inp" style="width:200px;flex:none" data-subsel="'+esc(g)+'"></select>'+
+          '<button class="btn primary" data-act="add-sub-yes" data-group="'+esc(g)+'">加入子组</button>'+
+          '<span class="hint">子组得先是一个独立的路由组；只能选不会成环的组。加入后拖动即可调位置。</span>'+
+        '</div>'+
       '</div>'+
       '<div class="tres" data-tres="'+esc(g)+'" style="padding:0 18px">'+testBox(g)+'</div>'+
     '</div>';
@@ -2159,6 +2217,7 @@ function viewSettings(){
             '组开关关＝一个字不发。全局预设开关关掉只影响预设本身，组框里写了字的组照发。'+
             '单次最多 2000 字（system 在超长裁剪时一条不丢，太长会把对话历史挤掉）。测速 / 页面测试不注入；DSML 唤醒沿用同一对话里的注入。'+
             '组名变了该组的行自动消失，保存时自动清理。'+
+            '「暴露给下游」开关只管下游拉模型列表时看没看见这一组；关掉后按正确模型名照样能调用（子组的暴露与否看子组自己）。'+
           '</div>'+
           '<div class="swrow"><div class="txt"><b>全局预设开关</b><span>总闸。关掉后预设不发，但组里自己写了字的组照发</span></div>'+
             '<label class="sw"><input type="checkbox" '+P("system_inject","on")+'" '+(c.system_inject&&c.system_inject.on?"checked":"")+'><i></i></label></div>'+
@@ -2168,7 +2227,7 @@ function viewSettings(){
                 esc(c.system_inject&&c.system_inject.text?c.system_inject.text:"")+'</textarea>'+
               '<button class="btn op" data-act="reset-sys-inject" title="把预设文案填回出厂推荐值">恢复默认</button>'+
             '</div></div>'+
-          '<div style="margin-top:10px"><b>各组嘱咐（每组一行）</b></div>'+
+          '<div style="margin-top:10px"><b>各组嘱咐与暴露开关（每组一行）</b></div>'+
           (Object.keys(c.chains).length?
           (function(){ var out=""; Object.keys(c.chains).sort().forEach(function(g){
             var gi=(c.system_inject_by_chain||{})[g]||{};
@@ -2177,6 +2236,10 @@ function viewSettings(){
                 '<div class="txt" style="flex:1"><b style="display:inline">'+esc(g)+'</b>'+
                   '<span style="margin-left:10px">组开关</span></div>'+
                 '<label class="sw"><input type="checkbox" '+P("system_inject_by_chain",g,"on")+'" '+(gi.on?"checked":"")+'><i></i></label></div>'+
+              '<div class="swrow" style="padding:0 0 6px;border-bottom:0;align-items:center">'+
+                '<div class="txt" style="flex:1"><b style="display:inline">暴露给下游</b>'+
+                  '<span style="margin-left:10px">下游拉模型列表时是否显示这一组；关掉后按正确模型名照样能调用</span></div>'+
+                '<label class="sw"><input type="checkbox" '+P("system_inject_by_chain",g,"expose")+'" '+(gi.expose!==false?"checked":"")+'><i></i></label></div>'+
               '<div class="flexrow" style="align-items:flex-start">'+
                 '<textarea class="inp ta sm" '+P("system_inject_by_chain",g,"text")+' maxlength="2000" placeholder="留空则回落预设文案">'+
                   esc(gi.text||"")+'</textarea>'+
@@ -2364,6 +2427,10 @@ async function renameChain(old){
   S.cfg.chains=reorder(S.cfg.chains, old, n);
   Object.keys(S.cfg.aliases).forEach(function(a){ if(S.cfg.aliases[a]===old) S.cfg.aliases[a]=n; });
   if(S.cfg.default_chain===old) S.cfg.default_chain=n;
+  // 指过来的子组引用跟着改名，不留悬空引用
+  Object.keys(S.cfg.chains).forEach(function(gx){
+    S.cfg.chains[gx]=S.cfg.chains[gx].map(function(m){ return m==="@"+old?("@"+n):m; });
+  });
   touch(); render();
 }
 /* ---------------- 测试 / 拉模型 ---------------- */
@@ -2954,6 +3021,7 @@ function localCheck(){
   gn.forEach(function(g){
     if(!g.trim()) e.push({msg:"组名不能空着",tab:"chains"});
     else if(/[\/\\<>"']/.test(g)) e.push({msg:"组名「"+g+"」不能含 / \\ < > \" ' 这几个字符",tab:"chains"});
+    else if(g.charAt(0)==="@") e.push({msg:"组名「"+g+"」不能以 @ 开头（@ 前缀保留给子组引用用）",tab:"chains"});
     else if(g.length>64) e.push({msg:"组名「"+g.slice(0,12)+"…」太长了（最多 64 个字）",tab:"chains"});
     var ms=c.chains[g]||[];
     if(!ms.length) e.push({msg:"组「"+g+"」里一个模型都没有",tab:"chains"});
@@ -2963,6 +3031,14 @@ function localCheck(){
               tab:"chains", grp:g});
     var seen={};
     ms.forEach(function(m){
+      // 子组引用：指向的组必须存在（成环在这里不逐个查，下面统一查一遍）
+      if(m.charAt(0)==="@"){
+        var sub10=m.slice(1);
+        if(!sub10||!c.chains[sub10]) e.push({msg:"组「"+g+"」里的子组引用「"+m+"」不存在：先把那个组建出来，或者改掉这格引用",tab:"chains"});
+        if(seen[m]) e.push({msg:"组「"+g+"」里「"+m+"」重复了",tab:"chains"});
+        seen[m]=1;
+        return;
+      }
       // 成员串前缀是 pid：「不存在」判断按 pid 查 providers（pid 就在 providers[n].pid）
       var pid=m.indexOf("/")>=0 ? m.slice(0, m.indexOf("/")) : "";
       var ok=pid && Object.keys(c.providers).some(function(n){ return c.providers[n].pid===pid; });
@@ -2970,7 +3046,11 @@ function localCheck(){
       else if(!ok) e.push({msg:"组「"+g+"」里的「"+dispName(m)+"」用到了不存在的供应商",tab:"chains"});
       if(seen[m]) e.push({msg:"组「"+g+"」里「"+dispName(m)+"」重复了",tab:"chains"});
       seen[m]=1;
+      });
     });
+  // 子组引用不许成环：绕回自己永远展开不下去（后端保存时也会拒环）
+  gn.forEach(function(g){
+    if(reachGroups(g)[g]) e.push({msg:"组「"+g+"」的子组引用绕成了环（自己套自己），不许有环，去掉一些引用再保存",tab:"chains"});
   });
   Object.keys(c.aliases).forEach(function(a){
     if(!c.chains[c.aliases[a]]) e.push({msg:"别名「"+a+"」指向的组不存在",tab:"aliases"});
@@ -3583,12 +3663,24 @@ document.addEventListener("click", async function(ev){
   }
   if(act==="test"){ if(S.dirty){ toast("先保存再测：测的是已保存的配置","bad"); return; } testGroup(b.dataset.group, b); return; }
   if(act==="speed"){
+    // 子组那一行：只提示，不发请求（子组不测速，速度看它的真实成员）
+    if(b.dataset.member&&b.dataset.member.charAt(0)==="@"){ toast("子组不测速，速度看成员","warn"); return; }
     if(S.dirty){ toast("先保存再测速：测的是已保存的配置","bad"); return; }
     askSpeed({member:b.dataset.member}, b, b.dataset.group, "测速中…"); return;
   }
   if(act==="test-one"){
     if(S.dirty){ toast("先保存再测：测的是已保存的配置","bad"); return; }
-    testOne(b.dataset.group, b.dataset.member, b); return;
+    var tm8=b.dataset.member;
+    if(tm8&&tm8.charAt(0)==="@"){
+      // 子组那一格不单独测：直接把它指向的组按独立组测一遍
+      var sg8=tm8.slice(1);
+      if(!S.cfg.chains[sg8]){ toast("子组「"+sg8+"」已经不存在了","bad"); return; }
+      toast("直接测组「"+sg8+"」（子组那一格不单独测）");
+      var card8=document.querySelector('[data-grpcard="'+CSS.escape(sg8)+'"]');
+      if(card8) card8.scrollIntoView({block:"center"});
+      testGroup(sg8, b); return;
+    }
+    testOne(b.dataset.group, tm8, b); return;
   }
   if(act==="clear-cooldown"){
     // 手动解冻：二级确认后才发；跟「测试」「测速」完全独立，不发任何上游请求
@@ -3806,6 +3898,10 @@ document.addEventListener("click", async function(ev){
     delete c.chains[g];
     if(c.disabled && typeof c.disabled==="object") delete c.disabled[g];
     Object.keys(c.aliases).forEach(function(a){ if(c.aliases[a]===g) delete c.aliases[a]; });
+    // 别的组里把它当子组引用的格子一并去掉：组已经没了，留着引用只是悬空一格
+    Object.keys(c.chains).forEach(function(gx){
+      c.chains[gx]=c.chains[gx].filter(function(m){ return m!=="@"+g; });
+    });
     if(c.default_chain===g) c.default_chain="";
     touch(); render(); return;
   }
@@ -3837,10 +3933,68 @@ document.addEventListener("click", async function(ev){
     toast("已加入「"+g2+"」，可以接着挑下一个");
     return;
   }
+  if(act==="add-sub"){
+    var g8=b.dataset.group;
+    var pk=document.querySelector('[data-subpick="'+CSS.escape(g8)+'"]');
+    if(!pk) return;
+    if(pk.hidden){
+      // 打开时现刷候选：能加哪些子组取决于当前配置（已引用的、会成环的都排掉）
+      var sel8=pk.querySelector("select");
+      sel8.innerHTML=subOpts(g8);
+      pk.hidden=false;
+      sel8.focus();
+    } else {
+      pk.hidden=true;
+    }
+    return;
+  }
+  if(act==="add-sub-yes"){
+    var g9=b.dataset.group;
+    var pk9=document.querySelector('[data-subpick="'+CSS.escape(g9)+'"]');
+    var sel9=pk9&&pk9.querySelector("select");
+    var sub=sel9?sel9.value:"";
+    if(!sub){ toast("先选一个组","bad"); return; }
+    var ref="@"+sub;
+    if((c.chains[g9]||[]).indexOf(ref)>=0){ toast("子组「"+sub+"」已经在这个组里了","bad"); return; }
+    c.chains[g9].push(ref);
+    if(pk9) pk9.hidden=true;
+    touch(); render();
+    toast("已把子组「"+sub+"」加进「"+g9+"」·点保存后生效·子组「"+sub+"」本身没变");
+    return;
+  }
+  if(act==="goto-group"){
+    var card10=document.querySelector('[data-grpcard="'+CSS.escape(b.dataset.target)+'"]');
+    if(card10){
+      card10.scrollIntoView({block:"center"});
+      var od10=card10.style.outline;
+      card10.style.outline="2px solid var(--brand)";
+      setTimeout(function(){ card10.style.outline=od10; },1200);
+    }
+    return;
+  }
   if(act==="del-member"){
     var g3=b.dataset.group, i3=+b.dataset.i;
     var item=c.chains[g3][i3]; if(item===undefined) return;
     var emptied3=c.chains[g3].length===1;
+    if(item.charAt(0)==="@"){
+      // 子组那一格：只删这格引用，子组本身原样保留
+      var sg3=item.slice(1);
+      if(!await confirmBox("从「"+g3+"」移除子组引用「"+sg3+"」？",
+          "只移除这一格引用：「"+g3+"」不再从这格调它；子组「"+sg3+"」本身原样保留（照样能被直接调用，也照样能被别的组引用）。保存前可撤销。",
+          "移出", emptied3))
+        return;
+      c.chains[g3].splice(i3,1);
+      touch(); render();
+      toast(emptied3?("已移除，组「"+g3+"」现在空了"):("已从「"+g3+"」移除子组引用「"+sg3+"」，组本身没变"),
+        emptied3?"bad":"warn",
+        {label:"撤销", fn:function(){
+          var arr3=S.cfg.chains[g3];
+          if(!arr3 || arr3.indexOf(item)>=0) return;
+          arr3.splice(Math.min(i3,arr3.length),0,item);
+          touch(); render(); toast("已放回原位");
+        }});
+      return;
+    }
     if(!await confirmBox("从「"+g3+"」移出 "+dispName(item)+"？",
         emptied3?"这个组只剩它一个了，移出后组会变空。保存前随时可以撤销。":"移出后这个组不再把请求发给它（不动供应商本身，别的组还在用它就没影响）。保存前可撤销。",
         "移出", emptied3))
