@@ -615,14 +615,21 @@ class Health(object):
                         # 放进这个只能单飞的模型。取「当时并发数 - 1」——两个撞了
                         # 就是 1 个，三个撞了就是 2 个。
                         msg = self._cap_drop(member, max(CAP_MIN, inf - 1), reason, cfg)
-                    else:
+                    elif not (st.get("cooling") and st.get("until", 0.0) > now):
                         # 只有自己在跑还是限流：别处也在用这把 key。不降上限，
                         # 只短暂避让，这期间 acquire 会挡着，请求自然换人。
                         # 按最轻的 transient 记（不走冷却倍数表，不会越避让越久）。
+                        # 正在硬冷却里时这个「忙」什么都不做：既不能把硬冷却掐短，
+                        # 也不能清失败计数——否则连续 quota 失败总被间歇性的限流 429
+                        # 打断，四倍退避永远走不到第三档（Item 458）。
                         st["until"] = now + BUSY_AVOID
                         st["cooling"] = False
-                        st["fails"] = 0
-                        st["kind"] = "transient"
+                        # 失败计数不清零：避让只是排期手段，不是恢复证明；恢复由
+                        # 成功时的 heal_on_success 负责。一清零，「连续失败」就永远
+                        # 停在阈值那一档，指数退避（四倍翻）再也没机会翻倍
+                        # （Item 458：冷却恒 20s 不递增）。
+                        if st.get("fails", 0) == 0:
+                            st["kind"] = "transient"
                         st["last"] = "别处也在用（限流），先避让 %d 秒：%s" % (
                             BUSY_AVOID, (reason or "")[:80])
                 else:
