@@ -126,9 +126,7 @@ jobs:
         run: |
           $green = 'false'
           try {
-            $runs = & gh run list --repo $env:GITHUB_REPOSITORY --workflow tests.yml \
-              --commit $env:GITHUB_SHA --limit 10 \
-              --json conclusion,databaseId | ConvertFrom-Json
+            $runs = & gh run list --repo $env:GITHUB_REPOSITORY --workflow tests.yml --commit $env:GITHUB_SHA --limit 10 --json conclusion,databaseId | ConvertFrom-Json
             $prev = $runs | Where-Object { $_.databaseId -ne [int]$env:GITHUB_RUN_ID } | Select-Object -First 1
             if ($prev -and $prev.conclusion -eq 'success') { $green = 'true' }
           } catch {
@@ -142,11 +140,7 @@ jobs:
       - name: decide test scope
         shell: pwsh
         run: |
-          & python -I -X utf8 scripts/pick_tests.py \
-            --changed-file-from changed_files.txt \
-            --diff-file changed_diff.patch \
-            --prev-green ${{ steps.prevgreen.outputs.green }} \
-            --json | Set-Content -Encoding utf8 scope.json
+          & python -I -X utf8 scripts/pick_tests.py --changed-file-from changed_files.txt --diff-file changed_diff.patch --prev-green ${{ steps.prevgreen.outputs.green }} --json | Set-Content -Encoding utf8 scope.json
           $scope = Get-Content scope.json -Raw -Encoding utf8 | ConvertFrom-Json
           Write-Host "mode=$($scope.mode)"
           Write-Host "reason=$($scope.reason)"
