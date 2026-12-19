@@ -160,6 +160,31 @@ def soft_stale(st, now):
     return last <= 0 or (now - last) >= SOFT_STALE
 
 
+# 「抖一下」还有第二个前提：它不能一直在抖。距离上次失败隔太久（超过窗口）就算
+# 中断，重新数；连续软失败攒到 SOFT_STREAK 次，就不再当「真·单次抖动」，按真失败
+# 记账。阈值和窗口都能在设置页/config.json 里调（见 soft_fail_streak / soft_streak_window）。
+SOFT_STREAK = 3            # 连续几次软失败才按真失败记账（缺省 3，1~10 可调）
+SOFT_STREAK_WINDOW = 600   # 软失败间隔超过这个秒数，连续计数归零（缺省 10 分钟）
+
+
+def soft_fail_streak(cfg):
+    """连续软失败几次就不再当「抖一下」。缺省 3：偶尔一次只降权，连着 3 次就记账。"""
+    try:
+        n = int((cfg or {}).get("soft_fail_streak") or SOFT_STREAK)
+    except Exception:
+        n = SOFT_STREAK
+    return max(1, min(n, 10))
+
+
+def soft_streak_window(cfg):
+    """软失败的「连续」判定窗口（秒）。间隔超过它就重新数，别把几天前的失败连起来。"""
+    try:
+        w = int((cfg or {}).get("soft_streak_window") or SOFT_STREAK_WINDOW)
+    except Exception:
+        w = SOFT_STREAK_WINDOW
+    return max(30, min(w, 6 * 3600))
+
+
 # 「等位」：组里暂时没有能接的成员时，只要还有「过一会儿会自己好」的，
 # 就一直等到保险丝到点 / 客户端断开，不再按「几轮 × 最多几秒」主动放弃。
 #
@@ -450,7 +475,10 @@ class Health(object):
                   # inflight：此刻本机有几个请求正在打它。判断「忙 vs 坏」的唯一依据。
                   # busy_streak：连续几次报忙。到 BUSY_STREAK 就认输，改成真失败冷却。
                   # demote：降权到期时间。抖动不记故障，只让它排到队尾（见 SOFT_KINDS）
-                  "inflight": 0, "busy_streak": 0, "demote": 0.0, "demote_why": ""}
+                  # soft_streak / soft_streak_at：连续软失败的次数与上次发生时间。
+                  # 攒到 soft_fail_streak 次就不再当「抖一下」，按真失败记账（见 settle）。
+                  "inflight": 0, "busy_streak": 0, "demote": 0.0, "demote_why": "",
+                  "soft_streak": 0, "soft_streak_at": 0.0}
             self.state[member] = st
         return st
 
@@ -577,6 +605,7 @@ class Health(object):
                 st["probing"] = False
             if ok:
                 st["busy_streak"] = 0     # 成功一次就重置「连续报忙」计数
+                st["soft_streak"] = 0     # 成功一次也重置「连续软失败」计数（抖几次就好就回血）
                 st["demote"] = 0.0        # 跑通一次立刻回原位：降权是可以随时洗掉的
                 st["demote_why"] = ""
                 learned = self._cap_heal(member, cfg)
@@ -658,10 +687,19 @@ class Health(object):
                 # 页面上是黄灯「避让」而不是红灯「冷却」）。
                 dsec = demote_seconds(cfg)
                 stale = kind in SOFT_KINDS and soft_stale(st, now)
+                # 连续软失败计数：一次抖动不记账，但反复 5xx/断流不能无限当"抖一下"。
+                # 间隔超过窗口就算中断、重新数；攒到 soft_fail_streak 次就不再当
+                # "真·单次抖动"，照常往下按真失败记账（Item 470）。
+                soft_repeat = False
                 if kind in SOFT_KINDS and dsec > 0 and not give_up_busy:
+                    if now - st.get("soft_streak_at", 0.0) > soft_streak_window(cfg):
+                        st["soft_streak"] = 0
+                    st["soft_streak"] = st.get("soft_streak", 0) + 1
+                    st["soft_streak_at"] = now
+                    soft_repeat = st["soft_streak"] >= soft_fail_streak(cfg)
                     st["demote"] = now + dsec
                     st["demote_why"] = (reason or "")[:120]
-                    if not stale:
+                    if not stale and not soft_repeat:
                         if st["until"] <= now:
                             # 已经在长冷却里的别动它的 until/cooling——那是硬故障
                             # 留下的，改掉会变成"避让 3600 秒"这种自相矛盾的读数
@@ -671,8 +709,9 @@ class Health(object):
                             st["last"] = ("刚抖了一下（%s）→ 歇 %d 秒，之后排到队尾；不记故障"
                                           % ((reason or "")[:70], DEMOTE_AVOID))
                         return
-                    # 久未跑通：仍然只是排到队尾（上面已写 demote），但往下按真失败
-                    # 记账——它已经不能用"几秒后就好了"解释，再当抖动就是无限重试。
+                    # 反复软失败 / 久未跑通：仍然只是排到队尾（上面已写 demote），
+                    # 但往下按真失败记账——它已经不能用"几秒后就好了"解释，
+                    # 再当抖动就是无限重试。
                 # 并发风暴：第一个失败已经把 until 推到未来，同一瞬间进来的其他会话
                 # 会陆续带回同样的错误。这时候再累加 fails，就等于"N 个并发把 60 秒
                 # 冷却撞成半小时"——自己吓自己，还会把本来能用很久的恢复时间拖爆。
@@ -698,17 +737,19 @@ class Health(object):
                 if kind != "risk" and st["fails"] < thr:
                     # 还没到阈值：只记账、不冷却，下一个请求照常可以试它。
                     # 以前这里是"失败一次立刻冷却"，对偶发抖动的线路太狠了。
+                    soft_prefix = "久未跑通，" if stale else (
+                        "连续 %d 次软失败，" % st["soft_streak"] if soft_repeat else "")
                     st["last"] = ("%s第 %d 次失败（连续 %d 次才冷却）：%s"
-                                  % ("久未跑通，" if stale else "",
-                                     st["fails"], thr, (reason or "")[:80]))
+                                  % (soft_prefix, st["fails"], thr, (reason or "")[:80]))
                     return
                 wait = cooldown_wait(cfg, member, kind, st["fails"])
                 st["until"] = now + wait
                 st["cooling"] = True
                 st["kind"] = kind or "other"
                 st["last"] = (reason or "")[:120]
+                soft_suffix = "，久未跑通" if stale else ("，连续软失败" if soft_repeat else "")
                 msg = "%s 冷却 %ds（%s，连续第 %d 次失败%s）" % (
-                    member, wait, st["kind"], st["fails"], "，久未跑通" if stale else "")
+                    member, wait, st["kind"], st["fails"], soft_suffix)
         # 日志放到锁外面打。Windows 控制台被鼠标选中（QuickEdit）时 print 会卡住，
         # 卡在锁里等于整个健康表一起停摆，所有请求跟着假死。
         if msg:

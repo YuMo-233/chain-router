@@ -502,7 +502,10 @@ def normalize(cfg):
     # 上限直接用 health 里那一份，别在这儿再抄一遍数字——抄一次就多一个漂移点
     for _k, _lo, _hi, _dflt in (("inline_retry", 0, INLINE_RETRY_MAX, 0),
                                 ("inline_retry_wait", 0, INLINE_RETRY_WAIT, 2),
-                                ("demote_seconds", 0, 600, 60)):
+                                ("demote_seconds", 0, 600, 60),
+                                # 连续软失败升级（Item 470）：阈值 1~10，窗口 30 秒~6 小时
+                                ("soft_fail_streak", 1, 10, 3),
+                                ("soft_streak_window", 30, 6 * 3600, 600)):
         _v = cfg.get(_k)
         if _v is None:
             continue
@@ -658,6 +661,8 @@ UI_KEYS = ("listen_port", "listen_key", "providers", "chains", "aliases",
            "speed_think_headroom", "session_affinity",
            # 抖动降权（2026-11-20 批二）
            "demote_seconds",
+           # 连续软失败升级（Item 470）：反复 5xx 不再无限当「抖一下」
+           "soft_fail_streak", "soft_streak_window",
            # 抖动时同一成员原地重试（2026-11-20 批四）
            "inline_retry", "inline_retry_wait",
            # 单独给某个成员设原地重试次数（Item 457 v3）
@@ -682,6 +687,8 @@ DEFAULTS = {
     "dsml_wakeup": True,
     # 抖动降权：这段时间它排在队尾，不记故障；0 = 关掉降权
     "demote_seconds": 60,
+    # 连续软失败几次就按真失败记账（反复 5xx/断流的升级上限）；窗口是「连续」的判定时长
+    "soft_fail_streak": 3, "soft_streak_window": 600,
     # 抖动时同一成员原地重试几次再换人：0 = 关掉（一抖就换人）
     "inline_retry": 0, "inline_retry_wait": 2,
     # 正文遇到断流或临时故障时，在同一条流里换人续写。
@@ -1394,6 +1401,9 @@ def config_from_ui(raw, old):
         return n
 
     cfg["demote_seconds"] = _int_key("demote_seconds", 0, 600, 60, "抖动后降权多久")
+    # Item 470：连续软失败的升级阈值 / 连续窗口
+    cfg["soft_fail_streak"] = _int_key("soft_fail_streak", 1, 10, 3, "连续软失败几次升级")
+    cfg["soft_streak_window"] = _int_key("soft_streak_window", 30, 6 * 3600, 600, "软失败连续窗口")
     cfg["inline_retry"] = _int_key("inline_retry", 0, INLINE_RETRY_MAX, 0, "抖动时原地重试次数")
     cfg["inline_retry_wait"] = _int_key("inline_retry_wait", 0, INLINE_RETRY_WAIT, 2,
                                        "原地重试间隔")
