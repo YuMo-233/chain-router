@@ -1137,6 +1137,10 @@ function render(){
       $("#view").innerHTML=viewRawlog();
     }
     syncRawlog();
+    // e6cbfcc 重写运行日志页时把这里原来的 setTimeout(startRawlog, 0) 删掉了，
+    // 导致 2 秒轮询从不启动、进页面永远是空的。startRawlog 自带 st.timer 幂等守卫，
+    // 重复进页签时重入是安全的。
+    setTimeout(startRawlog, 0);   // 容器刚进文档，拉数据放下一拍
     return;
   }
   else html+=viewData();
@@ -2824,6 +2828,12 @@ function stopRawlog(){
   var st=S.rlog; if(st&&st.timer){ clearInterval(st.timer); st.timer=null; }
 }
 
+/* 切页时该不该停运行日志轮询：tab/jump/goto 三条切走路径共用这一处判断。
+   只有真离开 rawlog 才停（点回本页签时 render 的下一拍会重新拉起）。纯函数，方便单测 */
+function rlogShouldStop(prevTab, nextTab){
+  return prevTab==="rawlog" && nextTab!=="rawlog";
+}
+
 /* ---------------- 数据 ---------------- */
 function viewData(){
   var m=S.meta, st=S.state;
@@ -4153,9 +4163,11 @@ document.addEventListener("click", async function(ev){
   }
 
   if(act==="tab"||act==="jump"||act==="goto"){
-    // 离开运行日志页签时停掉它的定时器；离开前记住是否在跟随
-    if(S.tab==="rawlog" && act==="tab") stopRawlog();
-    S.tab=b.dataset.tab;
+    // 离开运行日志页签时停掉它的定时器。tab/jump/goto 三条切走路径都要覆盖，
+    // 所以判停在切页之后：只在实际离开时停，点回本页签由 render 的 setTimeout 重新拉起
+    var prevTab=S.tab, target=b.dataset.tab;
+    S.tab=target;
+    if(rlogShouldStop(prevTab, target)) stopRawlog();
     // 切页先用最新状态渲染：不拉的话冷却/测速徽标还是上一个 5 秒周期的旧数据
     await loadState();
     render(); window.scrollTo(0,0);
