@@ -431,6 +431,28 @@ def normalize(cfg):
                 else:
                     log("cooldown_by_member.%s 的值看不懂，已忽略" % m)
             cfg["cooldown_by_member"] = clean
+    # 单独给某个成员设原地重试次数（Item 457 v3：从成员行「这格设置」进来）。
+    # 上限和全局 inline_retry 同一个闸（health.INLINE_RETRY_MAX=5）。
+    rt = cfg.get("retry_by_member")
+    if rt is not None:
+        if not isinstance(rt, dict):
+            log("retry_by_member 要写成 {供应商/模型: 次数} 的对象，已忽略")
+            cfg.pop("retry_by_member", None)
+        else:
+            clean = {}
+            for m, v in rt.items():
+                if not isinstance(m, str) or "/" not in m:
+                    log("retry_by_member 的键 %r 要写成 供应商/模型，已忽略" % (m,))
+                    continue
+                m = to_pid_member(m, nm_pid)
+                if isinstance(v, float) and not math.isfinite(v):
+                    log("retry_by_member.%s 是 NaN/Infinity，已忽略" % m)
+                    continue
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    log("retry_by_member.%s 的值要写成整数次数，已忽略" % m)
+                    continue
+                clean[m] = max(0, min(int(v), 5))
+            cfg["retry_by_member"] = clean
     cc = cfg.get("concurrency_by_member")
     if cc is not None:
         if not isinstance(cc, dict):
@@ -638,6 +660,8 @@ UI_KEYS = ("listen_port", "listen_key", "providers", "chains", "aliases",
            "demote_seconds",
            # 抖动时同一成员原地重试（2026-11-20 批四）
            "inline_retry", "inline_retry_wait",
+           # 单独给某个成员设原地重试次数（Item 457 v3）
+           "retry_by_member",
            # 风控词追加表（2026-11-23）
            "risk_marks_extra",
            # 每个成员的耐心值 + 整组保险丝（2026-11-20 批三）
@@ -829,6 +853,10 @@ def public_config():
         "timeout_by_member": {m: dict(v) for m, v in
                               (CONFIG.get("timeout_by_member") or {}).items()
                               if isinstance(v, dict)},
+        # 每个成员的单独重试次数（只配过的下发，没配的吃全局）
+        "retry_by_member": {m: int(v) for m, v in
+                             (CONFIG.get("retry_by_member") or {}).items()
+                             if isinstance(v, (int, float)) and not isinstance(v, bool)},
         "chain_fuse": int(CONFIG.get("chain_fuse") or 0),
         "hold_tool_calls": bool(CONFIG.get("hold_tool_calls", True)),
         "tool_markup_repair": bool(CONFIG.get("tool_markup_repair", True)),
@@ -1257,6 +1285,34 @@ def config_from_ui(raw, old):
             ovs[m] = sec
     if ovs:
         cfg["cooldown_by_member"] = ovs
+
+    # 单独给某个成员设原地重试次数（Item 457 v3：成员行「这格设置」）。
+    rt_in = raw.get("retry_by_member")
+    if rt_in is None:
+        rt_in = old.get("retry_by_member") or {}
+    rt_out = {}
+    if isinstance(rt_in, dict):
+        live_rt = {m for ms in (cfg.get("chains") or {}).values() for m in ms}
+        for m, v in rt_in.items():
+            m = str(m or "").strip()
+            m = to_pid_member(m, nm_pid_now)
+            if m not in live_rt:
+                warns.append("单独重试里的「%s」不在任何组里，已忽略" % m)
+                continue
+            try:
+                n = int(float(v))
+            except Exception:
+                errs.append("「%s」的单独重试次数要填整数" % m)
+                continue
+            if not (0 <= n <= 5):
+                errs.append("「%s」的单独重试次数要在 0 ~ 5 之间" % m)
+                continue
+            rt_out[m] = n
+    if rt_out:
+        cfg["retry_by_member"] = rt_out
+    elif raw.get("retry_by_member") is not None:
+        # 页面主动清空了：别让磁盘上的旧值复活
+        cfg.pop("retry_by_member", None)
 
     # 单独给某个模型设并发上限：几个请求同时打它。1 就是「一次只跑一个」。
     # 自学值不在这里，单独存 concurrency.json——人填的是约束，系统学的是观察，

@@ -23,7 +23,7 @@ function pick(name) {
   throw new Error(name + " 没闭合");
 }
 
-const f = new Function("S", pick("esc") + "\n" + pick("rlogLineHtml") + "\nreturn {esc, rlogLineHtml};")();
+const f = new Function("S", pick("esc") + "\n" + pick("rlogLv") + "\n" + pick("rlogLineHtml") + "\nreturn {esc, rlogLineHtml};")();
 
 let fails = [];
 function check(label, cond) {

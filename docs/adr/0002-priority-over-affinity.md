@@ -30,9 +30,12 @@
 只对**软故障**（`SOFT_KINDS`，即 `transient`：限流 / 超时 / 5xx 抖动）在**同一个成员**上
 原地重试 N 次、每次间隔 W 秒，撑过去就不换人。默认 **0 次 = 老行为不变**。
 
+`retry_by_member` 可按 `供应商/模型` 覆盖全局 `inline_retry`（0～5 次）；没配该成员就用全局次数。
+每次间隔仍统一用 `inline_retry_wait`。
+
 - 硬故障（auth / quota / missing / request）**绝不原地重试**：同一把 key、同一个模型，
   再试一次也是一样的结果，只会拖长客户端等待。
-- 命中条件：软故障、尝试次数未超 `inline_retry`、**尚未向客户端发出响应头**
+- 命中条件：软故障、尝试次数未超该成员生效的重试次数上限、**尚未向客户端发出响应头**
   （`headers_sent`，一旦头发出就不可重来：否则重试会写第二个 200 状态行、报文损坏）、
   未越过整组 deadline、且**时间闸门通过**（见下）。仍受客户端断开（`ClientGone`）与
   deadline 双重打断。
@@ -62,7 +65,7 @@
 - 上方只剩一个可用、其余冷却：仍让位（有一个可用就够触发回切评估）。
 - 上方全部冷却/降权：亲和生效，不浪费一次探测。
 - `session_affinity=false`：整条亲和路径不走，仅剩配置顺序 + 降权排序，不受影响。
-- `inline_retry=0`：软故障照旧「降权 → 换人 → 回头重扫」，`测试_抖动降权.py` 语义不变。
+- 生效次数为 0（单独设为 0，或未单独设置且 `inline_retry=0`）：软故障照旧「降权 → 换人 → 回头重扫」，`测试_抖动降权.py` 语义不变。
 - `inline_retry_wait=0`：合法，等于不等待、立刻连打。上游刚限流过，连打更可能继续被拒；
   页面说明里已写明这个后果。
 - 发完响应头之后才抛异常（上游 RST / `IncompleteRead` / chunked 解码炸）：`headers_sent`
@@ -72,4 +75,4 @@
 
 相关：决策发生在 2026-11-20。实现见 `router/health.py` 的 `affinity_yield` /
 `inline_retry_policy`、`router/server.py` 的 chat 主循环、`router/config.py` 与
-`router/page.py` 的两个旋钮；测试见 `测试_回切与原地重试.py`。
+`router/page.py` 的全局旋钮和成员行「这格设置」；测试见 `测试_回切与原地重试.py`。

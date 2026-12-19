@@ -199,12 +199,15 @@ def retry_fits(deadline, wait, next_need, now=None):
     return (deadline - now - wait) >= next_need
 
 
-def inline_retry_policy(cfg):
+def inline_retry_policy(cfg, member=None):
     """抖一下时，同一个成员在本轮内先原地重试几次再换人：(次数, 每次间隔秒)。
 
     次数 0 = 关掉（老行为：抖动一次就降权换人）。这是「额度多用不完、但发抖
     频繁」的线路专用旋钮——多给上方几次机会，撑过去就继续用它，既吃到额度，
-    也不用把提示缓存来回炸。"""
+    也不用把提示缓存来回炸。
+
+    member（供应商/模型）在 retry_by_member 里单独配过次数时盖掉全局值，
+    照样夹在 0..INLINE_RETRY_MAX；间隔秒数不分格，永远跟全局。"""
     def _n(key, lo, hi, dflt):
         try:
             v = float((cfg or {}).get(key, dflt))
@@ -212,8 +215,15 @@ def inline_retry_policy(cfg):
             return float(dflt)
         return max(float(lo), min(v, float(hi)))
 
-    return (int(_n("inline_retry", 0, INLINE_RETRY_MAX, 0)),
-            _n("inline_retry_wait", 0, INLINE_RETRY_WAIT, 2))
+    total = int(_n("inline_retry", 0, INLINE_RETRY_MAX, 0))
+    if member:
+        try:
+            own = ((cfg or {}).get("retry_by_member") or {}).get(member)
+            if own is not None and not isinstance(own, bool):
+                total = int(max(0, min(float(own), float(INLINE_RETRY_MAX))))
+        except Exception:
+            pass
+    return (total, _n("inline_retry_wait", 0, INLINE_RETRY_WAIT, 2))
 
 
 def affinity_yield(members, warm, snap=None):
