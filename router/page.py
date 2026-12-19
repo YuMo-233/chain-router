@@ -2006,16 +2006,32 @@ function sdropRefresh(g, open){
   panel.hidden=!open;
   if(open) sdropPlace(wrap);
 }
+/* 自绘下拉面板的摆放：模型选择与「加入子组」共用这一套语义。
+   面板用 fixed 定位摆到输入框旁边——卡片有 overflow:hidden（裁圆角），
+   absolute 面板超出卡片就被剪掉；fixed 挂在视口层，谁也裁不到。
+   下方空间不够就向上弹，高度按实际可用空间收着（90~232px）。 */
+function placeDropdown(panel, inp){
+  if(!panel || !inp || panel.hidden) return;
+  var r=inp.getBoundingClientRect();
+  panel.style.position="fixed";
+  panel.style.left=r.left+"px";
+  panel.style.width=r.width+"px";
+  var below=window.innerHeight-r.bottom-10;
+  if(below>=90 || r.top<160){          // 下方放得下（或上方更挤）：向下弹
+    panel.style.top=(r.bottom+4)+"px";
+    panel.style.bottom="auto";
+    panel.style.maxHeight=Math.max(90, Math.min(232, below))+"px";
+  }else{                               // 向上弹
+    panel.style.top="auto";
+    panel.style.bottom=(window.innerHeight-r.top+4)+"px";
+    panel.style.maxHeight=Math.max(90, Math.min(232, r.top-12))+"px";
+  }
+}
 function sdropPlace(wrap){
   var panel=wrap.querySelector("[data-suddrop]");
   var inp=wrap.querySelector("[data-sudin]");
   if(!panel||!inp) return;
-  var w=inp.getBoundingClientRect(), pw=panel.getBoundingClientRect();
-  var left=w.left, top=w.bottom+6;
-  if(left+pw.width>window.innerWidth-10) left=Math.max(10, window.innerWidth-10-pw.width);
-  if(top+pw.height>window.innerHeight-10) top=Math.max(10, w.top-pw.height-6);
-  panel.style.left=left+"px";
-  panel.style.top=top+"px";
+  placeDropdown(panel, inp);
 }
 /* 把选中的组收成子组（占一格，调用时展开成它当前的成员） */
 function subPickAddBy(g, name){
@@ -3286,27 +3302,12 @@ async function pullModels(name, btn){
 }
 
 /* ---------------- 模型选择下拉（自绘） ---------------- */
-/* 下拉面板用 fixed 定位摆到输入框旁边：卡片有 overflow:hidden（裁圆角），
-   absolute 面板超出卡片就被剪掉。fixed 挂在视口层，谁也裁不到。
-   下方空间不够就向上弹，高度按实际可用空间收着。 */
+/* 摆放与「加入子组」下拉共用 placeDropdown，两边语义一致。 */
 function mdropPlace(row){
   var inp=row.querySelector("[data-minput]");
   var panel=row.querySelector("[data-mdrop]");
   if(!inp || !panel || panel.hidden) return;
-  var r=inp.getBoundingClientRect();
-  panel.style.position="fixed";
-  panel.style.left=r.left+"px";
-  panel.style.width=r.width+"px";
-  var below=window.innerHeight-r.bottom-10;
-  if(below>=90 || r.top<160){          // 下方放得下（或上方更挤）：向下弹
-    panel.style.top=(r.bottom+4)+"px";
-    panel.style.bottom="auto";
-    panel.style.maxHeight=Math.max(90, Math.min(232, below))+"px";
-  }else{                               // 向上弹
-    panel.style.top="auto";
-    panel.style.bottom=(window.innerHeight-r.top+4)+"px";
-    panel.style.maxHeight=Math.max(90, Math.min(232, r.top-12))+"px";
-  }
+  placeDropdown(panel, inp);
 }
 function mdropCloseOpen(){
   var p=document.querySelector("[data-mdrop]:not([hidden])");
