@@ -688,6 +688,10 @@ class Handler(BaseHTTPRequestHandler):
             # 组名就是模型名，客户端里直接填这个。别名另外列一份，
             # 这样只认固定模型名（gpt-4o 之类）的客户端也能选到你的组。
             for n in chain_names():
+                # 「暴露给下游」关掉的组不列出来；按正确模型名照样能调用，
+                # 开关只管列不列，不管能不能调。
+                if not group_exposed(CONFIG, n):
+                    continue
                 rows.append({"id": n, "object": "model", "owned_by": "chain-router",
                              "created": 0})
             for alias, target in (CONFIG.get("aliases") or {}).items():
@@ -867,7 +871,9 @@ class Handler(BaseHTTPRequestHandler):
                 is_off = m in off
                 if is_off:
                     off_total += 1
-                else:
+                elif not is_sub_ref(m):
+                    # 子组引用不算参与请求的成员：它只是一格引用，真正参与
+                    # 的是展开后的真实成员（那些已经在自己的组里计过了）
                     active.append(m)
                 # concur_snapshot 出口键是显示名（pid→name_map 翻译后），
                 # 内部按 pid 查；认不出 pid 的原样返回时两种键都兜一遍
@@ -936,7 +942,8 @@ class Handler(BaseHTTPRequestHandler):
             "started_at": int(STARTED),
             "stats": {"ok": STATS["ok"], "fail": STATS["fail"],
                       "chains": len(chains),
-                      "members": sum(len(v) for v in chains.values()),
+                      "members": sum(len([x for x in v if not is_sub_ref(x)])
+                                     for v in chains.values()),
                       "disabled": off_total,
                       "cooling": cooling, "untested": untested},
             "groups": groups,
@@ -1492,6 +1499,11 @@ class Handler(BaseHTTPRequestHandler):
         only = (req.get("member") or "").strip()
         # 前端可能传显示名（名字/模型）：翻成 pid 串再比对
         only_pid = resolve_direct_member(only, cfg) if only and "/" in only else only
+        if only and is_sub_ref(only):
+            # 子组那一格不单独测：它不是成员，要测就测它指的那个组
+            return self.send_json(200, {"ok": False,
+                                        "error": "子组「%s」那一格不单独测，请直接测它指向的组"
+                                                 % sub_ref_name(only)})
         chains = cfg.get("chains") or {}
         members = chains.get(group) or []
         if not members:
@@ -1510,6 +1522,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"ok": False,
                                             "error": "这个组的模型都被停用了，先去启用一个再测"})
             targets = apply_pin(group, targets)
+            # 测的应该是"请求真正会走的那条路"：子组引用展开成真实成员逐个测，
+            # 子组本身不测（它不是成员）
+            targets = expand_members(targets, cfg)
+            if not targets:
+                return self.send_json(200, {"ok": False,
+                                            "error": "这个组里没有可测的成员（子组的成员都被停用了？）"})
         body = {"model": group,
                 "messages": [{"role": "user", "content": "只回复两个字：正常"}],
                 "max_tokens": 256, "stream": False}
@@ -1747,6 +1765,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(400, {"ok": False, "error": "要么给 group，要么给 member"})
         # 前端可能传显示名（名字/模型）：翻成 pid 串再往下用
         member = resolve_direct_member(member, cfg) or member
+        if member and is_sub_ref(member):
+            # 子组不测速：速度看它的真实成员（页面上那一行也不发请求，这里兜底）
+            return self.send_json(200, {"ok": False,
+                                        "error": "子组不测速，速度看成员"})
         chains = cfg.get("chains") or {}
         if member:
             if "/" not in member:
@@ -1757,10 +1779,12 @@ class Handler(BaseHTTPRequestHandler):
             if not members:
                 return self.send_json(200, {"ok": False, "error": "没有这个组：%s" % group})
             off = disabled_of(cfg, group)
+            # 子组引用展开成真实成员：子组本身不测速，整组测速只测展开后的真实成员
+            members = expand_members(members, cfg)
             targets = [m for m in members if m not in off]
             if not targets:
                 return self.send_json(200, {"ok": False,
-                                            "error": "这个组的模型都被停用了，测了也不会被试到"})
+                                            "error": "这个组里没有能测速的成员（都被停用了，或子组展开后没有真实成员）"})
         # 一轮一轮来：两个测速同时跑会互相抢带宽，测出来的数谁都不准
         if state.SPEED_BUSY:
             return self.send_json(409, {"ok": False, "error": "已经在测了，等这一轮跑完再点"})
@@ -1952,6 +1976,17 @@ class Handler(BaseHTTPRequestHandler):
                                  % group, None, None, "request")
         # 临时置顶：只影响接下来的请求，已经跑着的那次不受影响
         members = apply_pin(group, members)
+        # 子组引用（@组名）：展开成目标组当前的成员链。引用语义——按请求进来
+        # 时这份最新配置展开，不是保存时的快照，所以子组改了，父组下一轮就生效。
+        # 放在置顶之后（置顶的那一格整体移动），亲和/降权之前（那两样都作用在
+        # 真实成员上）。冷却/速度/健康全记在展开出来的真实成员上，子组本身不进
+        # 任何一处。
+        sub_notes = []
+        members = expand_members(members, cfg, sub_notes)
+        if not members:
+            why = sub_notes[0] if sub_notes else "一个成员都没有"
+            return self.fail(400, "组「%s」里没有可用的成员：%s" % (group, why),
+                             None, None, "request")
         # 会话亲和：这个会话最近跑通的成员还健康就提到最前——同会话连打同一个
         # 成员，上游的隐式提示缓存才能命中（漂来漂去等于每轮全价重付 prompt）。
         # 只影响顺序，不改变换人/冷却逻辑：亲和的成员挂了照常往后换。
@@ -1983,7 +2018,7 @@ class Handler(BaseHTTPRequestHandler):
             members = order_by_demote(members)
 
         stream = bool(body.get("stream"))
-        tried = []
+        tried = list(sub_notes)
         t_start = time.time()
         total = float(cfg.get("chain_timeout") or 0)
         fuse = float(cfg.get("chain_fuse") or 0)

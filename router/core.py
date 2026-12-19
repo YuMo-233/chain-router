@@ -263,6 +263,118 @@ def disabled_of(cfg, group):
     return set()
 
 
+# ---------------- 子组（组里能放的另一个组） ----------------
+# 成员位除了「供应商/模型」还能放「@组名」，指向另一个路由组：调用到这一格时
+# 展开成它当前的成员链、按它自己的顺序试。子组只是引用不是副本：子组改了，
+# 引用它的父组下一轮就生效。冷却/速度/健康全记在展开后的真实成员上，
+# 子组本身不参与冷却、不测速、没有自己的失败记录。
+SUB_REF_MARK = "@"
+
+
+def is_sub_ref(m):
+    """这个成员位是不是子组引用（@组名）。成员位永远是「供应商/模型」形态，
+    且组名禁止以 @ 开头（加载/保存校验拦着），所以 @ 前缀只能是子组引用。"""
+    return isinstance(m, str) and m.startswith(SUB_REF_MARK)
+
+
+def sub_ref_name(m):
+    """子组引用指向的组名。"@god" -> "god"。"""
+    return m[len(SUB_REF_MARK):] if isinstance(m, str) else ""
+
+
+def group_refs(cfg, group):
+    """一个组用子组引用指向的组名列表（按成员位顺序，可重复）。"""
+    ms = ((cfg or {}).get("chains") or {}).get(group) or []
+    return [sub_ref_name(m) for m in ms if is_sub_ref(m)]
+
+
+def cycle_text(cyc):
+    """环的展示文本：["a","b","a"] -> "a → b → a"。"""
+    return " → ".join(cyc)
+
+
+def find_group_cycles(cfg):
+    """子组引用图找环：返回环列表，每个环首尾是同一个组名（A→B→A、自环 A→A 都算）。
+    没环返回空列表。指向不存在组的引用不成环（那是悬空引用，另行处理）。"""
+    chains = (cfg or {}).get("chains") or {}
+    GRAY, BLACK = 1, 2
+    color = {}
+    cycles = []
+
+    def walk(g, path):
+        color[g] = GRAY
+        for t in group_refs(cfg, g):
+            if t not in chains:
+                continue
+            c = color.get(t)
+            if c == GRAY:
+                cycles.append(path[path.index(t):] + [t])
+            elif c is None:
+                walk(t, path + [t])
+        color[g] = BLACK
+
+    for g in list(chains):
+        if color.get(g) is None:
+            walk(g, [g])
+    return cycles
+
+
+def expand_members(members, cfg=None, notes=None):
+    """把成员链里的 @子组 引用展开成目标组当前的成员链（引用语义：每次请求按
+    当时的最新配置展开，不是保存时的快照）。
+
+    - 子组占父组一格：展开成目标组当前的成员，按它自己的顺序，并滤掉目标组里
+      已停用的成员（与直接请求那个组看到的一致）。
+    - 嵌套引用递归展开。真遇到环（加载/保存已拦，这里只兜底）记清晰原因并跳过
+      这一格，不把请求打炸。
+    - 引用的组不存在 / 为空 / 成员全被停用：记原因、跳过这一格。
+    notes 用来收集原因，调用方可以写进请求记录。
+
+    冷却/测速/健康都记在展开出来的真实成员上，子组本身不进任何一处。"""
+    cfg = cfg if cfg is not None else CONFIG
+    chains = cfg.get("chains") or {}
+    out = []
+
+    def note(msg):
+        log(msg)
+        if notes is not None:
+            notes.append(msg)
+
+    def walk(ms, path):
+        for m in ms:
+            if not is_sub_ref(m):
+                out.append(m)
+                continue
+            name = sub_ref_name(m)
+            if name in path:
+                note("子组引用成环（%s），这一格跳过" % cycle_text(path + [name]))
+                continue
+            target = chains.get(name)
+            if not isinstance(target, list) or not target:
+                note("子组「%s」不存在或里面一个成员都没有，这一格跳过" % name)
+                continue
+            off = disabled_of(cfg, name)
+            sub = [x for x in target if x not in off]
+            if not sub:
+                note("子组「%s」的成员都被停用了，这一格跳过" % name)
+                continue
+            walk(sub, path + [name])
+
+    walk(list(members or []), [])
+    return out
+
+
+def group_exposed(cfg, group):
+    """这个组是否暴露给下游（要不要出现在 /v1/models 里）。按组配置存在
+    system_inject_by_chain（组嘱咐也存那儿），默认 true=暴露。
+    关掉不影响按正确模型名调用，只是不列出来。"""
+    sib = (cfg or {}).get("system_inject_by_chain")
+    gi = sib.get(group) if isinstance(sib, dict) else None
+    if not isinstance(gi, dict):
+        return True
+    return bool(gi.get("expose", True))
+
+
 class AmbiguousGroup(Exception):
     """一个名字同时对得上好几个组：不能瞎猜，要让调用方看到候选。"""
     def __init__(self, name, names):
@@ -1739,5 +1851,4 @@ def with_cache_breakpoints(payload):
         return p
     except Exception:
         return payload
-
 
