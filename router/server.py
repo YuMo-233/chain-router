@@ -2146,7 +2146,7 @@ class Handler(BaseHTTPRequestHandler):
                 live_member(getattr(self, "live_id", None), member, self.tries_member + 1)
                 # 抖动时先原地重试：这轮名额只占一次（tok 攥在手里），内部可以
                 # 连打这个成员好几次。次数 0 = 关掉，退回「一抖就换人」的老行为。
-                inline_total, inline_wait = inline_retry_policy(cfg)
+                inline_total, inline_wait = inline_retry_policy(cfg, member)
                 attempt_no = 0
                 waking = False
                 try:

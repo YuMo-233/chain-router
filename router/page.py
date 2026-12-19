@@ -414,6 +414,76 @@ td.num.tot{font-weight:600;color:var(--ink)}
 .sesscode{font-size:11.5px}
 td.nowrap{white-space:nowrap}
 
+/* ---------- Item 457 v3 结构件：分段卡 / 状态胶囊 / 常驻加入区 / 行内设置 ---------- */
+.segbar{display:flex;align-items:center;gap:12px;padding:9px 18px;background:#fbfbfd;
+  border-bottom:1px solid var(--line2);flex-wrap:wrap}
+.segbar .seg-hint{font-size:11.5px;color:var(--dim2);margin-left:auto}
+.segbar .seg button .cnt{font-size:11px;background:#e5e7eb;color:#4b5563;border-radius:20px;
+  padding:0 6px;line-height:16px}
+.segbar .seg button.on .cnt{background:var(--brand-soft,#eef2ff);color:var(--brand)}
+.segpane{display:none}
+.segpane.on{display:block}
+.segpane>.pad{padding:16px 18px}
+.expstat{display:inline-flex;align-items:center;gap:7px;padding:3px 11px;border-radius:20px;
+  border:1px solid var(--line);background:#fafbfc;font-size:12px;color:var(--dim);cursor:pointer;user-select:none}
+.expstat:hover{border-color:var(--brand-line,#c7d2fe);background:var(--brand-soft,#eef2ff);color:var(--brand)}
+.expstat .dot{width:7px;height:7px;border-radius:50%;background:var(--ok,#16a34a);flex:none}
+.expstat.off{border-color:#f3dfbc;background:var(--warn-soft,#fffbeb);color:#8a4b06}
+.expstat.off .dot{background:var(--warn,#d97706)}
+.flashrow{box-shadow:0 0 0 2px var(--brand-line,#c7d2fe)}
+.more{position:relative}
+.more .menu{position:absolute;right:0;top:calc(100% + 6px);z-index:70;min-width:170px;background:#fff;
+  border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 28px rgba(0,0,0,.12);padding:5px;display:none}
+.more.open .menu{display:block}
+.more .menu button{display:flex;width:100%;align-items:center;gap:8px;border:0;background:none;text-align:left;
+  padding:7px 10px;border-radius:7px;font-size:12.5px;color:#374151;cursor:pointer}
+.more .menu button:hover{background:#f3f4f6}
+.more .menu button.danger{color:var(--bad,#dc2626)}
+.more .menu button.danger:hover{background:var(--bad-soft,#fef2f2)}
+.more .menu hr{border:0;border-top:1px solid var(--line2);margin:5px 0}
+.btn.icon{width:34px;padding:0;font-size:15px}
+.addzone{padding:14px 18px;background:#fafbfc;border-top:1px solid var(--line2);display:flex;gap:22px;flex-wrap:wrap}
+.addblock{flex:1;min-width:280px}
+.addtitle{font-size:12.5px;font-weight:650;color:#374151;margin-bottom:6px}
+.addtitle .sub{font-weight:400;color:var(--dim2);font-size:11.5px;margin-left:4px}
+.sumstrip{display:flex;border:1px solid var(--line2);border-radius:10px;overflow:hidden;background:#fbfbfd;flex-wrap:wrap}
+.sumstrip .cell{flex:1;min-width:120px;padding:10px 14px;border-right:1px solid var(--line2)}
+.sumstrip .cell:last-child{border-right:0}
+.sumstrip .cell b{display:block;font-size:15px;font-weight:650}
+.sumstrip .cell span{font-size:11.5px;color:var(--dim2)}
+.memdet{display:none;flex:1 1 100%;order:4;border-top:1px dashed var(--line2);margin-top:8px;padding:10px 0 2px}
+.memdet.on{display:block}
+.memdet .grid2{gap:12px}
+.memdet .note{margin:0;padding:10px 14px;font-size:11.5px;line-height:1.6}
+.mdrop .mi .meta{font-size:11px;color:var(--dim2);white-space:nowrap}
+.mdrop .mi.taken{opacity:.55;cursor:not-allowed}
+.mdrop .mi.taken:hover{background:none}
+.rlog-lv{width:112px;flex:none}
+.radios{display:flex;flex-direction:column;gap:2px}
+.rrow{display:flex;align-items:center;gap:9px;padding:7px 10px;border-radius:8px;font-size:13px;cursor:pointer}
+.rrow:hover{background:#f8fafc}
+.rrow input{accent-color:var(--brand);width:15px;height:15px}
+.aliasrow{display:flex;align-items:center;gap:10px;padding:9px 18px;border-bottom:1px solid var(--line2);flex-wrap:wrap}
+.aliasrow:last-child{border-bottom:0}
+.aliasrow .ln{width:40%;min-width:150px}
+.aliasrow .gn{flex:1;min-width:130px}
+.aliasrow .ops{display:flex;gap:6px;justify-content:flex-end}
+.searchbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+@media(max-width:900px){
+  .segbar{padding:8px 14px;gap:8px}
+  .segbar .seg{width:100%}
+  .segbar .seg button{flex:1;justify-content:center;padding:6px;font-size:12px}
+  .segbar .seg-hint{margin-left:0;width:100%;font-size:11px}
+  .addzone{padding:12px 14px;gap:14px}
+  .addblock{min-width:0;flex:1 1 100%}
+  .sumstrip .cell{min-width:45%}
+  .memdet .grid2{grid-template-columns:1fr}
+  .aliasrow .ln,.aliasrow .gn{width:100%;min-width:0}
+}
+@media(max-width:420px){
+  .segbar .seg button .cnt{display:none}
+  .expstat{font-size:11.5px;padding:3px 9px}
+}
 /* toast */
 #toasts{position:fixed;right:22px;bottom:84px;z-index:90;display:flex;flex-direction:column;gap:8px;align-items:flex-end}
 .toast{background:#1f2937;color:#fff;padding:9px 14px;border-radius:9px;font-size:12.5px;
@@ -500,7 +570,7 @@ td.nowrap{white-space:nowrap}
 </div>
 
 <div class="savebar" id="savebar">
-  <span class="dotwarn"></span><b>有未保存的改动</b>
+  <span class="dotwarn"></span><b id="savetext">有未保存的改动</b>
   <span class="grow"></span>
   <button class="btn ghost" data-act="discard">放弃</button>
   <button class="btn primary" data-act="save">保存并生效</button>
@@ -525,6 +595,12 @@ var S = {tab:"chains", cfg:null, state:null, dirty:false, errors:[], models:{}, 
          cdOpen:false,    /* 各种失败分别歇多久 */
          cd2Open:false,   /* 单独给某个模型设冷却 */
          logPage:1, logSize:50, logOpen:{},
+         /* Item 457 v3：组卡片分段、成员行「这格设置」、过滤词、出厂值对照 —— 同 advOpen，
+            5 秒轮询重建 #view，状态只活在 DOM 上就会被冲掉，统一托管在这里 */
+         gseg:{},      /* {组名: "basic"|"members"}，缺省 = "members" */
+         memdet:{},    /* {"组名|成员pid": true}，成员行「这格设置」展开着没有 */
+         aliasQ:"", provQ:"", logQ:"", logLv:"", logFail:false,
+         baseCfg:null  /* 上次落盘的配置副本：算「未保存的改动 N 处」 */,
          settle:0,   /* 拖动松手后的一小段静默期（时间戳），让落位动画走完再重绘 */
          stateOk:true}; /* 最近一次 /_state 是否成功。决定 livedot 该绿还是红 */
 
@@ -913,6 +989,7 @@ function refreshPins(){
 function touch(){
   Store.gen++;   // 发出的拉配置请求回来时，看代际号变了没有——变了说明数据已经过期
   if(!S.dirty){ S.dirty=true; $("#savebar").classList.add("on"); }
+  var st=$("#savetext"); if(st) st.textContent="有未保存的改动 · "+dirtyCount()+" 处";
   syncTestButtons();
 }
 function cleanDirty(){
@@ -975,6 +1052,7 @@ function applyCfg(d, force){
   // 保存条也跟着消失，看起来就是"才改了一半自己弹回去了"。
   if(!changed && !force) return false;
   S.cfg=c; cleanDirty();
+  S.baseCfg=clone(c);   // 算「未保存的改动 N 处」的基准：分段切走的脏字段也要数到
   return true;
 }
 /* guard=true 只有轮询用：请求发出后用户改过配置（Store.gen 变了），
@@ -1061,6 +1139,7 @@ function render(){
   }
   else html+=viewData();
   $("#view").innerHTML=html;
+  applyAliasFilter(); applyProvFilter();   // 过滤条状态跟着整页重绘一起还原（日志页签走增量路径，不经过这里）
   Zones.html={};   // 整页 DOM 刚换过，分区去重缓存作废（否则第一次轮询会误判"没变"）
   // 动态分区（组卡片这类前缀:名字）跟着配置走：组删了旧条目就没人再用，
   // 不清掉的话每加删一次组就留一份选择器在内存里。下次 update 会按需现造
@@ -1797,6 +1876,204 @@ function subOpts(g){
   if(!cands.length) return '<option value="">（没有可以加进来当子组的组）</option>';
   return cands.map(function(x){ return '<option value="'+esc(x)+'">'+esc(x)+'</option>'; }).join("");
 }
+/* ---------------- Item 457 v3：组卡片结构件 ---------------- */
+/* 暴露给下游没有：缺键按 true（和后端 group_exposed 同一口径），只有明确 false 才关 */
+function exposeOf(g){
+  var gi=S.cfg&&S.cfg.system_inject_by_chain&&S.cfg.system_inject_by_chain[g];
+  if(!gi||typeof gi!=="object") return true;
+  if(!("expose" in gi)) return true;
+  return !!gi.expose;
+}
+/* 暴露状态胶囊：全页只这一个位置摆开关（点它就跳到「基本」段打开） */
+function exposePillHtml(g){
+  var on=exposeOf(g);
+  return '<span class="expstat'+(on?"":" off")+'" data-expstat data-act="expjump" data-group="'+esc(g)+'" '+
+    'title="'+(on?"下游拉模型列表时看得见这一组。点一下跳到「基本」段改这个开关"
+                :"下游拉模型列表时看不见这一组（按名字照样能调）。点一下跳到「基本」段改这个开关")+'">'+
+    '<i class="dot"></i><span>'+(on?"下游可见":"下游看不见")+'</span></span>';
+}
+/* 暴露开关一拨，就地更新胶囊和黄色提醒条，不整页重绘 */
+function syncExpUI(g){
+  var card=document.querySelector('[data-grpcard="'+CSS.escape(g)+'"]');
+  if(!card) return;
+  var on=exposeOf(g);
+  var pill=card.querySelector("[data-expstat]");
+  if(pill){
+    pill.classList.toggle("off",!on);
+    pill.querySelector("span").textContent=on?"下游可见":"下游看不见";
+    pill.title=on?"下游拉模型列表时看得见这一组。点一下跳到「基本」段改这个开关"
+                 :"下游拉模型列表时看不见这一组（按名字照样能调）。点一下跳到「基本」段改这个开关";
+  }
+  var warn=card.querySelector("[data-expwarn]");
+  if(warn) warn.style.display=on?"none":"";
+}
+/* 组头健康汇总：这一组现在几个正常、几个冷却、几个停用（数据来自轮询，没有就不画） */
+function groupHealthHtml(g){
+  var gg=null, gs=(S.state&&S.state.groups)||[];
+  for(var i=0;i<gs.length;i++) if(gs[i].name===g){ gg=gs[i]; break; }
+  if(!gg||!gg.members) return "";
+  var cool=0, ok=0;
+  gg.members.forEach(function(m){
+    if(m.disabled) return;
+    if(m.left>0) cool++; else if(m.ok_at) ok++;
+  });
+  var h="";
+  if(ok) h+='<span class="tag ok">'+ok+' 正常</span>';
+  if(cool) h+='<span class="tag bad">'+cool+' 冷却</span>';
+  var off=offOf(g).length;
+  if(off) h+='<span class="tag plain">'+off+' 停用</span>';
+  return h;
+}
+/* 这组现在什么样：占位 / 停用 / 最快速度 / 暴露状态。真实成员数直接数轮询里展开好的
+   members（子组已展开），state 还没到就先显示占位数 */
+function groupSummaryHtml(g){
+  var slots=((S.cfg.chains||{})[g]||[]).length, off=offOf(g).length;
+  var gg=null, gs=(S.state&&S.state.groups)||[];
+  for(var i=0;i<gs.length;i++) if(gs[i].name===g){ gg=gs[i]; break; }
+  var real=slots, fastest=null;
+  if(gg&&gg.members){
+    real=0;
+    gg.members.forEach(function(m){
+      if(m.disabled) return;
+      real++;
+      var p=speedOf(m.display||m.id);
+      if(p&&spdHas(p)&&(!fastest||p.tps>fastest.tps)) fastest=p;
+    });
+  }
+  function cell(v, l){ return '<div class="cell"><b>'+v+'</b><span>'+l+'</span></div>'; }
+  return '<div class="sumstrip" data-sumstrip style="margin-top:12px">'+
+    cell(real+(real!==slots?'<span style="font-size:11px;color:var(--dim2);font-weight:400"> / 占 '+slots+' 格</span>':""), "占位成员")+
+    cell(off||0, "停用")+
+    cell(fastest?spdShownText(fastest):"—", "最快速度")+
+    cell(exposeOf(g)?"可见":"不可见", "暴露")+
+    "</div>";
+}
+/* 「未保存的改动」按处数算：当前配置对上次落盘的副本逐叶子对比。分段切走的脏字段不在
+   当前 DOM 里，必须全局数，不能数输入框 */
+function diffCount(a, b){
+  if(a===b) return 0;
+  if(Array.isArray(a)||Array.isArray(b))
+    return JSON.stringify(a)===JSON.stringify(b)?0:1;
+  if(a===null||b===null||typeof a!=="object"||typeof b!=="object") return 1;
+  var keys={}, n=0;
+  Object.keys(a).forEach(function(k){ keys[k]=1; });
+  Object.keys(b).forEach(function(k){ keys[k]=1; });
+  Object.keys(keys).forEach(function(k){ n+=diffCount(a[k], b[k]); });
+  return n;
+}
+function dirtyCount(){ return S.baseCfg?diffCount(S.baseCfg, S.cfg):0; }
+/* 「加入子组」候选：全部组都列出来，不能选的置灰并写原因。
+   self＝本组自己；dup＝本组已经引用；cycle＝加进来会成环 */
+function subPickList(g){
+  var ms=((S.cfg.chains||{})[g]||[]), out=[];
+  Object.keys(S.cfg.chains||{}).forEach(function(x){
+    var reason="", i;
+    if(x===g) reason="本组自己，不能选";
+    else{
+      for(i=0;i<ms.length;i++) if(ms[i]==="@"+x){ reason="本组已经引用了它"; break; }
+      if(!reason&&reachGroups(x)[g]) reason="加进来会成环，不能选";
+    }
+    var n=((S.cfg.chains[x])||[]).length;
+    out.push({name:x, ok:!reason, reason:reason, meta:n+" 个成员"+(reason?"":" · 可加")});
+  });
+  return out;
+}
+function sdropRefresh(g, open){
+  var wrap=document.querySelector('[data-subpick="'+CSS.escape(g)+'"]');
+  if(!wrap) return;
+  var panel=wrap.querySelector("[data-suddrop]");
+  var inp=wrap.querySelector("[data-sudin]");
+  if(!panel||!inp) return;
+  if(open===undefined) open=!panel.hidden;
+  var q=(inp.value||"").trim().toLowerCase();
+  var items=subPickList(g).filter(function(x){
+    return !q||x.name.toLowerCase().indexOf(q)>=0;
+  });
+  if(!items.length){
+    panel.innerHTML='<div class="mh">'+(q?("没有匹配「"+esc(q)+"」的组"):"没有别的组可以当子组")+'</div>';
+  }else{
+    panel.innerHTML='<div class="mhead">可以收进本组的组 · 已引用的和会成环的自动排除'+
+      '<span style="flex:1"></span><span>↑↓ 选 · Enter 加 · Esc 关</span></div>'+
+      items.map(function(x){
+        return '<div class="mi'+(x.ok?"":" taken")+'" data-sval="'+esc(x.name)+'" '+
+          'title="'+esc(x.ok?"点一下就收进本组":x.reason)+'">'+
+          '<span>'+esc(x.name)+'</span><span class="meta">'+esc(x.meta)+'</span></div>';
+      }).join("");
+  }
+  panel.hidden=!open;
+  if(open) sdropPlace(wrap);
+}
+function sdropPlace(wrap){
+  var panel=wrap.querySelector("[data-suddrop]");
+  var inp=wrap.querySelector("[data-sudin]");
+  if(!panel||!inp) return;
+  var w=inp.getBoundingClientRect(), pw=panel.getBoundingClientRect();
+  var left=w.left, top=w.bottom+6;
+  if(left+pw.width>window.innerWidth-10) left=Math.max(10, window.innerWidth-10-pw.width);
+  if(top+pw.height>window.innerHeight-10) top=Math.max(10, w.top-pw.height-6);
+  panel.style.left=left+"px";
+  panel.style.top=top+"px";
+}
+/* 把选中的组收成子组（占一格，调用时展开成它当前的成员） */
+function subPickAddBy(g, name){
+  var hit=null, why="";
+  subPickList(g).forEach(function(x){ if(x.name===name){ if(x.ok) hit=x; else why=x.reason; } });
+  if(!hit){
+    toast(why?("「"+name+"」"+why+"（已引用 / 本组 / 会成环的都不能加）"):"组「"+name+"」不能加","bad");
+    return;
+  }
+  var c=S.cfg;
+  if(c.chains[g].indexOf("@"+name)<0) c.chains[g].push("@"+name);
+  var wrap=document.querySelector('[data-subpick="'+CSS.escape(g)+'"]');
+  var inp=wrap&&wrap.querySelector("[data-sudin]");
+  if(inp) inp.value="";
+  touch(); render();
+  toast("已加入子组「"+name+"」·点保存后生效","ok");
+}
+function subPickAdd(g){
+  var wrap=document.querySelector('[data-subpick="'+CSS.escape(g)+'"]');
+  var inp=wrap&&wrap.querySelector("[data-sudin]");
+  var v=inp?(inp.value||"").trim():"";
+  if(!v){
+    toast("先搜一个组名：候选一直在，点输入框就能挑","bad");
+    if(inp) inp.focus();
+    return;
+  }
+  subPickAddBy(g, v);
+}
+/* 成员行「这格设置」的值：空 = 跟全局走 */
+function tmRequestOf(pid){ var t=((S.cfg.timeout_by_member||{})[pid]||{}).request; return Number(t)>0?Number(t):""; }
+function cdMemberOf(pid){ var v=(S.cfg.cooldown_by_member||{})[pid]; return typeof v==="number"?v:""; }
+function rtMemberOf(pid){ var v=(S.cfg.retry_by_member||{})[pid]; return typeof v==="number"?v:""; }
+function memdetHtml(g, m){
+  var c=S.cfg;
+  var on=S.memdet[g+"|"+m];
+  var tm=tmRequestOf(m), cd=cdMemberOf(m), rt=rtMemberOf(m);
+  var gt=Number(c.request_timeout)||360;
+  function row(name, val, unit, ph, hint, field){
+    return '<div class="field"><label>'+name+'</label><div class="numwrap">'+
+      '<input class="inp" type="number" data-memdet="'+field+'" data-group="'+esc(g)+'" data-member="'+esc(m)+'" '+
+      'value="'+esc(val)+'" placeholder="'+esc(ph)+'"><span class="unit">'+unit+'</span></div>'+
+      (val!==""&&val!=null?'<button class="btn sm" data-act="memdet-clear" data-group="'+esc(g)+'" data-member="'+esc(m)+'" data-field="'+field+'" style="margin-top:6px">恢复全局</button>':'')+
+      '<div class="hint" style="margin-top:3px">'+hint+'</div></div>';
+  }
+  var h='<div class="memdet'+(on?" on":"")+'">';
+  if(on){
+    h+='<div class="grid2">';
+    h+=row("单次读取超时", tm, "秒", String(gt),
+      "这一格流式读取超时；空＝跟全局「单次读取超时」", "request");
+    h+=row("这格单独冷却", cd, "秒", "跟全局",
+      "这一格失败后的固定冷却（秒），不再按失败次数翻倍；空＝跟全局「各种失败分别歇多久」", "cooldown");
+    h+=row("这格原地重试", rt, "次", String(c.inline_retry),
+      "这一格抖动时原地重试几次再换人；空＝跟全局「抖动时原地重试次数」", "retry");
+    h+='</div>';
+  }else{
+    h+='<div class="note"><span>这一格可以单独定 <b>超时 / 冷却 / 原地重试</b>，空着就是跟全局走。'+
+      '<button class="btn sm" style="margin-left:8px" data-act="memdet" data-group="'+esc(g)+'" data-member="'+esc(m)+'">展开这格设置</button></span></div>';
+  }
+  h+='</div>';
+  return h;
+}
 function chainRowsHtml(g, hmap){
   var c=S.cfg;
   var off=offOf(g);
@@ -1830,8 +2107,11 @@ function chainRowsHtml(g, hmap){
           ' token 的小请求，量按输出 200 token 折算的平均速度（首字等待也算在里面），所以这是你实际感受到的快慢"')+' data-act="speed" data-group="'+esc(g)+'" data-member="'+esc(m)+'" aria-label="测速 '+esc(dn)+'">测速</button>'+
         '<button class="btn op pbtn'+(pn?" pinon":"")+'" '+(isOff?'disabled title="这个成员已停用，置顶也不会被试到。先点「启用」再置顶"':('title="'+(pn?"取消置顶：恢复配置里原来的顺序":"临时置顶：接下来的一段时间，新请求都会先试它，到点自动恢复。只影响请求顺序，不改配置")+'"'))+' data-act="pin" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(pn?"取消置顶 ":"临时置顶 ")+esc(dn)+'">'+(pn?"取消置顶":"置顶")+'</button>'+
         '<button class="btn op" title="'+(isOff?"重新启用：保存后它会重新参与这个组":"停用：留在组里但不参与请求，保存后生效。想删干净请点右边的「删除」")+'" data-act="toggle-off" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="'+(isOff?"启用 ":"停用 ")+esc(dn)+'">'+(isOff?"启用":"停用")+'</button>'+
+        '<button class="btn op" data-act="memdet" data-group="'+esc(g)+'" data-member="'+esc(m)+'" title="这一格单独定超时 / 冷却 / 原地重试，空着跟全局走">'+(S.memdet[g+"|"+m]?"收起这格设置":"这格设置")+'</button>'+
         '<button class="btn op danger-gap" title="从这个组里删除 '+esc(dn)+'（不会动供应商本身，别的组还在用它就没影响）" data-act="del-member" data-group="'+esc(g)+'" data-i="'+i+'" aria-label="从组里删除 '+esc(dn)+'">删除</button>'+
-      '</span></div>';
+      '</span>'+
+      memdetHtml(g, m)+
+    '</div>';
   }).join("");
   return rows||'<div class="empty">空的，往下面加一个模型</div>';
 }
@@ -1853,7 +2133,7 @@ function viewChains(){
     '<span style="display:block">按顺序从上往下试：第一个能用就直接返回，坏了才看下一个，所以把最稳的放最上面。<br>'+
     '调顺序就按住每行最左边的 <b>⋮⋮</b> 上下拖——被拖的行跟着手走，其他行自动让位，拖到屏幕边上页面还会自己滚（拖完要点保存才写进配置）。<br>'+
     '「<b>停用</b>」把成员摘出去但不删配置（点保存后生效）；「<b>置顶</b>」让接下来一段时间先试它（<b>点了就生效，不用保存</b>，到期自动恢复）。<br>'+
-    '「<b>＋子组</b>」把另一个路由组收进本组：占一格，调用时展开成那个组当前的成员、按那个组的顺序试（子组本身照样能被直接调用；子组不测速）。<br>'+
+    '「<b>加入子组</b>」把另一个路由组收进本组（在「成员与优先级」段底下）：占一格，调用时展开成那个组当前的成员、按那个组的顺序试（子组本身照样能被直接调用；子组不测速）。<br>'+
     '两者都只影响<b>之后发起的请求</b>：正在出字的流不会被掐断，别的会话也不会被牵连。<br>'+
     '客户端里的模型名就填<b>组名本身</b>，不用加 <code>combo:</code> 前缀（老写法还认，只是页面上不再显示）。</span></div>';
   if(!names.length){
@@ -1861,39 +2141,75 @@ function viewChains(){
   }
   var hm=chainHmap();   // 整页建一次，所有组共用
   names.forEach(function(g){
+    var memb=c.chains[g];
     var lastP=S.lastProv[g]||"";
     var opts=Object.keys(c.providers).map(function(p){
       return '<option value="'+esc(p)+'"'+(p===lastP?" selected":"")+'>'+esc(p)+'</option>';
     }).join("");
+    var seg=S.gseg[g]||"members";
     h+='<div class="card" data-grpcard="'+esc(g)+'" data-oc="'+esc(g)+'">'+
       '<div class="card-h"><b class="mid" title="'+esc(g)+'">'+esc(g)+'</b>'+
         groupConcurHtml(g)+
+        groupHealthHtml(g)+
         '<span class="grow"></span>'+
-        '<button class="btn ghost sm" data-act="copy" data-text="'+esc(g)+'">复制模型名</button>'+
+        exposePillHtml(g)+
         '<button class="btn sm" data-act="test" data-group="'+esc(g)+'" title="按组里的顺序，把每个启用的成员都发一个最小请求，逐个给结果。冷却中的成员也会测，测通了冷却直接解除">测一下</button>'+
         '<button class="btn ghost sm" data-act="speed-group" data-group="'+esc(g)+'" title="给这个组里每个启用的成员发一个极小的请求，各量一次 tok/s（只花一点点额度）">测速度</button>'+
-        '<button class="btn ghost sm" data-act="add-sub" data-group="'+esc(g)+'" title="把一个已有的组收进本组当子组：占一格，调用时展开成那个组当前的成员。可拖动、可置顶；子组不测速">＋子组</button>'+
-        '<button class="btn ghost sm" data-act="sort-speed" data-group="'+esc(g)+'" title="按已测出来的速度从快到慢重排（没测过的排最后；只改本组顺序，点保存才生效）">按速度排</button>'+
-        '<button class="btn ghost sm" data-act="rename-chain" data-group="'+esc(g)+'">改名</button>'+
-        '<button class="btn ghost sm" data-act="del-chain" data-group="'+esc(g)+'">删除</button>'+
-      '</div>'+
-      '<div class="card-b tight">'+chainRowsHtml(g, hm)+'</div>'+
-      '<div style="padding:12px 18px;background:#fafbfc;border-top:1px solid var(--line2)">'+
-        (Object.keys(c.providers).length?'':'<div class="note warn" style="margin-bottom:10px"><span>还没添加供应商，没地方拿模型。<button class="btn sm" style="margin-left:8px" data-act="tab" data-tab="providers">去添加供应商</button></span></div>')+
-        '<div class="flexrow" style="flex-wrap:wrap" data-addrow="'+esc(g)+'">'+
-          '<select class="inp" style="width:130px;flex:none">'+opts+'</select>'+
-          '<div class="mwrap">'+
-            '<input class="inp mono" data-minput="'+esc(g)+'" autocomplete="off" placeholder="点开下拉挑模型，或直接打字搜索">'+
-            '<div class="mdrop" data-mdrop="'+esc(g)+'" hidden></div>'+
+        '<div class="more" data-more="'+esc(g)+'">'+
+          '<button class="btn ghost sm icon" data-act="moretoggle" data-group="'+esc(g)+'" title="更多操作：复制模型名 / 按速度排 / 改名 / 删除">⋯</button>'+
+          '<div class="menu">'+
+            '<button data-act="copy" data-text="'+esc(g)+'">复制模型名</button>'+
+            '<button data-act="sort-speed" data-group="'+esc(g)+'" title="按已测出来的速度从快到慢重排（没测过的排最后；只改本组顺序，点保存才生效）">按速度排</button>'+
+            '<button data-act="rename-chain" data-group="'+esc(g)+'">改名</button>'+
+            '<hr>'+
+            '<button class="danger" data-act="del-chain" data-group="'+esc(g)+'">删除组…</button>'+
           '</div>'+
-          '<button class="btn" data-act="pull-for" data-group="'+esc(g)+'">拉模型列表</button>'+
-          '<button class="btn primary" data-act="add-member" data-group="'+esc(g)+'">加入</button>'+
         '</div>'+
-        '<div class="hint" style="margin-top:7px">点输入框会列出这个供应商的模型，打字即过滤；加入之后列表还在，接着挑下一个就行。</div>'+
-        '<div class="flexrow" style="flex-wrap:wrap;margin-top:8px" data-subpick="'+esc(g)+'" hidden>'+
-          '<select class="inp" style="width:200px;flex:none" data-subsel="'+esc(g)+'"></select>'+
-          '<button class="btn primary" data-act="add-sub-yes" data-group="'+esc(g)+'">加入子组</button>'+
-          '<span class="hint">子组得先是一个独立的路由组；只能选不会成环的组。加入后拖动即可调位置。</span>'+
+      '</div>'+
+      '<div class="segbar">'+
+        '<div class="seg">'+
+          '<button class="'+(seg==="basic"?"on":"")+'" data-act="gseg" data-group="'+esc(g)+'" data-seg="basic">基本</button>'+
+          '<button class="'+(seg==="basic"?"":"on")+'" data-act="gseg" data-group="'+esc(g)+'" data-seg="members">成员与优先级 <span class="cnt">'+memb.length+'</span></button>'+
+        '</div>'+
+        '<span class="seg-hint">'+(seg==="basic"?"暴露给下游、只给这一组的嘱咐，都在这改":"行尾「这格设置」直接改超时 / 冷却 / 重试，改完点顶栏保存")+'</span>'+
+      '</div>'+
+      '<div class="segpane'+(seg==="basic"?" on":"")+'" data-pane="basic"><div class="pad">'+
+        (exposeOf(g)?'':'<div class="note warn" data-expwarn style="margin-bottom:12px"><span><b>下游现在看不见这一组</b>：/v1/models 里不列它，但客户端按正确模型名照样能调。子组引用不受这个开关影响。</span></div>')+
+        '<div class="swrow"><div class="txt"><b>组嘱咐启用</b><span>关掉后这一组的嘱咐一个字不发（全局预设不受影响）。没写文案时这个开关不起作用</span></div>'+
+          '<label class="sw"><input type="checkbox" '+P("system_inject_by_chain",g,"on")+' '+((((c.system_inject_by_chain||{})[g]||{}).on)?"checked":"")+'><i></i></label></div>'+
+        '<div class="swrow" data-expswrow>'+
+          '<div class="txt"><b>暴露给下游</b><span>决定下游拉模型列表时看不看得见这一组。关掉后按正确模型名照样能调；子组引用不受这个开关影响。</span></div>'+
+          '<label class="sw"><input type="checkbox" data-expinput data-group="'+esc(g)+'" '+(exposeOf(g)?"checked":"")+'><i></i></label>'+
+        '</div>'+
+        '<div class="field" style="margin-top:14px"><label>只给这一组的嘱咐</label>'+
+          '<textarea class="inp ta sm" '+P("system_inject_by_chain",g,"text")+' maxlength="2000" placeholder="留空则回落全局预设">'+esc(((c.system_inject_by_chain||{})[g]||{}).text||"")+'</textarea>'+
+          '<div class="hint" style="margin-top:3px">拼进上游请求的 system 末尾，客户端看不到、不写历史。写了就完全顶替全局预设，留空则回落。'+
+          '<button class="btn sm" style="margin-left:6px" data-act="clear-sys-inject" data-group="'+esc(g)+'">清空</button></div></div>'+
+        groupSummaryHtml(g)+
+      '</div></div>'+
+      '<div class="segpane'+(seg==="basic"?"":" on")+'" data-pane="members"><div class="card-b tight" data-memlist="'+esc(g)+'">'+chainRowsHtml(g, hm)+'</div>'+
+        (Object.keys(c.providers).length?'':'<div class="note warn" style="margin:12px 18px 0"><span>还没添加供应商，没地方拿模型。<button class="btn sm" style="margin-left:8px" data-act="tab" data-tab="providers">去添加供应商</button></span></div>')+
+        '<div class="addzone">'+
+          '<div class="addblock"><div class="addtitle">加入模型 <span class="sub">选供应商，输入即过滤</span></div>'+
+            '<div class="flexrow" style="flex-wrap:wrap" data-addrow="'+esc(g)+'">'+
+              '<select class="inp" style="width:130px;flex:none">'+opts+'</select>'+
+              '<div class="mwrap" style="max-width:340px;flex:1">'+
+                '<input class="inp mono" data-minput="'+esc(g)+'" autocomplete="off" placeholder="点一下列出模型，或直接打字过滤">'+
+                '<div class="mdrop" data-mdrop="'+esc(g)+'" hidden></div>'+
+              '</div>'+
+              '<button class="btn" data-act="pull-for" data-group="'+esc(g)+'">拉模型列表</button>'+
+              '<button class="btn primary" data-act="add-member" data-group="'+esc(g)+'">加入</button>'+
+            '</div></div>'+
+          '<div class="addblock"><div class="addtitle">加入子组 <span class="sub">候选常驻，点一下直接挑</span></div>'+
+            '<div class="flexrow" style="flex-wrap:wrap" data-subpick="'+esc(g)+'">'+
+              '<div class="mwrap" style="max-width:340px;flex:1">'+
+                '<input class="inp" data-sudin autocomplete="off" placeholder="搜索组名，点一下直接挑">'+
+                '<div class="mdrop" data-suddrop hidden></div>'+
+              '</div>'+
+              '<button class="btn primary" data-act="addsub" data-group="'+esc(g)+'">加入子组</button>'+
+            '</div>'+
+            '<div class="hint" style="font-size:11.5px;color:var(--dim2);margin-top:7px">子组得先是一个独立的路由组；本组自己、已经引用过的、加上会成环的会在候选里置灰并写明原因。加入后拖一下就能调位置。</div>'+
+          '</div>'+
         '</div>'+
       '</div>'+
       '<div class="tres" data-tres="'+esc(g)+'" style="padding:0 18px">'+testBox(g)+'</div>'+
@@ -1924,7 +2240,9 @@ function viewProviders(){
   var c=S.cfg, names=provOrder();
   var h='<div class="note" style="margin-bottom:14px"><span>'+
     '密钥存在本机 config.json 里，页面只显示「已设置」，不会回显明文，截图发出去也不会漏。'+
-    '右边目录里按住 <b>⋮⋮</b> 可以拖动供应商换显示位置（只影响这里的排列，不影响路由）。</span></div>';
+    '右边目录里按住 <b>⋮⋮</b> 可以拖动供应商换显示位置（只影响这里的排列，不影响路由）。模型清单不在这里列：点路由组卡片里的「加入模型」或「拉模型列表」，当场拉这一家的模型。</span></div>';
+  h+='<div class="searchbar"><div class="mwrap" style="flex:1;max-width:320px">'+
+     '<input class="inp" data-provq value="'+esc(S.provQ||'')+'" placeholder="按供应商名过滤"></div></div>';
   if(!names.length) h+='<div class="card"><div class="empty">还没有供应商<br><br><button class="btn primary" data-act="add-provider">添加一个</button></div></div>';
   names.forEach(function(n){
     var p=c.providers[n];
@@ -1979,28 +2297,56 @@ function viewProviders(){
 }
 
 /* ---------------- 别名 ---------------- */
+/* 过滤条只是把行藏起来，不改配置（列表整页重绘后由 render() 调一次还原） */
+function applyAliasFilter(){
+  if(S.tab!=="aliases") return;
+  var q=(S.aliasQ||"").trim().toLowerCase();
+  [].forEach.call(document.querySelectorAll("#view [data-aliasrow]"), function(row){
+    var k=(row.getAttribute("data-aliasrow")||"").toLowerCase();
+    row.style.display=(!q||k.indexOf(q)>=0)?"":"none";
+  });
+}
+function applyProvFilter(){
+  if(S.tab!=="providers") return;
+  var q=(S.provQ||"").trim().toLowerCase();
+  [].forEach.call(document.querySelectorAll('#view .card[data-oc]'), function(cd){
+    var nm=(cd.getAttribute("data-oc")||"").toLowerCase();
+    cd.style.display=(!q||nm.indexOf(q)>=0)?"":"none";
+  });
+}
 function viewAliases(){
   var c=S.cfg, groups=Object.keys(c.chains), keys=Object.keys(c.aliases);
-  var h='<div class="card" data-oc="默认组"><div class="card-h"><b>默认组</b></div><div class="card-b">'+
-    '<div class="field" style="max-width:340px"><label>客户端不填 model 时用哪个组</label>'+
-      '<select class="inp" '+P("default_chain")+'>'+
-        '<option value="">（不指定）</option>'+
-        groups.map(function(g){ return '<option value="'+esc(g)+'"'+(c.default_chain===g?" selected":"")+'>'+esc(g)+'</option>'; }).join("")+
-      '</select></div></div></div>';
+  var h='<div class="card" data-oc="默认组"><div class="card-h"><b>默认组</b>'+
+      '<span class="grow"></span><span class="dim2" style="font-size:11.5px">客户端不填 model 时走这个组</span></div>'+
+    '<div class="card-b"><div class="radios">'+
+      '<label class="rrow'+(c.default_chain?"":" on")+'"><input type="radio" name="defchain" value="" '+P("default_chain")+' '+(c.default_chain?"":"checked")+'>'+
+        '<span><b>不指定</b><span class="dim2">模型名对不上就直接报错，不偷偷换人</span></span></label>'+
+      groups.map(function(g){
+        return '<label class="rrow'+(c.default_chain===g?" on":"")+'"><input type="radio" name="defchain" value="'+esc(g)+'" '+P("default_chain")+' '+(c.default_chain===g?"checked":"")+'>'+
+          '<span><b class="mono">'+esc(g)+'</b><span class="dim2">没写 model 的请求都走它</span></span></label>';
+      }).join("")+
+    '</div>'+
+    (groups.length?'':'<div class="hint" style="margin-top:8px">还没有路由组，先去「路由组」建一个。</div>')+
+    '</div></div>';
 
   h+='<div class="card" data-oc="别名"><div class="card-h"><b>别名</b><span class="grow"></span>'+
-     '<span class="dim2" style="font-size:11.5px">客户端写左边的名字，实际走右边这个组</span></div>';
+     '<span class="dim2" style="font-size:11.5px">客户端写左边的名字，实际走右边这个组</span></div>'+
+     '<div class="card-b" style="padding-bottom:12px"><div class="searchbar">'+
+       '<input class="inp" data-aliasq value="'+esc(S.aliasQ||'')+'" placeholder="按别名过滤（只滤显示，不删东西）">'+
+     '</div></div>';
   if(!keys.length) h+='<div class="empty">还没有别名。比如把 <code>gpt-4o</code> 指到你自己的组。</div>';
   else{
-    h+='<table><tr><th style="width:42%">客户端写的名字</th><th>实际用的组</th><th style="width:60px"></th></tr>';
+    h+='<div class="card-b tight">';
     keys.forEach(function(a){
-      h+='<tr><td><input class="inp mono" data-alias="'+esc(a)+'" value="'+esc(a)+'"></td>'+
-         '<td><select class="inp" '+P("aliases",a)+'>'+
-           groups.map(function(g){ return '<option value="'+esc(g)+'"'+(c.aliases[a]===g?" selected":"")+'>'+esc(g)+'</option>'; }).join("")+
-         '</select></td>'+
-         '<td><button class="btn sm" data-act="del-alias" data-name="'+esc(a)+'" title="删掉这个别名，客户端里这个别名从此不再可用">删除</button></td></tr>';
+      h+='<div class="aliasrow" data-aliasrow="'+esc(a)+'">'+
+        '<input class="inp mono ln" data-alias="'+esc(a)+'" value="'+esc(a)+'" title="客户端写这个名字">'+
+        '<select class="inp gn" '+P("aliases",a)+'>'+
+          groups.map(function(g){ return '<option value="'+esc(g)+'"'+(c.aliases[a]===g?" selected":"")+'>'+esc(g)+'</option>'; }).join("")+
+        '</select>'+
+        '<div class="ops"><button class="btn sm" data-act="del-alias" data-name="'+esc(a)+'" title="删掉这个别名，客户端里这个别名从此不再可用">删除</button></div>'+
+      '</div>';
     });
-    h+='</table>';
+    h+='</div>';
   }
   h+='<div class="card-b"><button class="btn" data-act="add-alias">＋ 添加别名</button></div></div>';
   return h;
@@ -2213,7 +2559,7 @@ function viewSettings(){
         // 系统提示词注入（嘱咐）
         '<details id="advbox-inj"'+injOpenAttr()+' style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">系统提示词注入（嘱咐）</summary>'+
           '<div class="hint" style="margin:10px 0 2px">把一段固定的话拼进上游请求的 system 消息末尾（没 system 就新建一条插最前）。客户端看不到、不写历史、不落盘。'+
-            '全局预设：打开开关、写了字才生效；下面每个组可单独开关、单独写话（写了就完全顶替预设，留空则回落预设）。'+
+            '全局预设：打开开关、写了字才生效；每个组在路由组卡片的「基本」段里单独开关、单独写话（写了就完全顶替预设，留空则回落预设）。'+
             '组开关关＝一个字不发。全局预设开关关掉只影响预设本身，组框里写了字的组照发。'+
             '单次最多 2000 字（system 在超长裁剪时一条不丢，太长会把对话历史挤掉）。测速 / 页面测试不注入；DSML 唤醒沿用同一对话里的注入。'+
             '组名变了该组的行自动消失，保存时自动清理。'+
@@ -2227,25 +2573,7 @@ function viewSettings(){
                 esc(c.system_inject&&c.system_inject.text?c.system_inject.text:"")+'</textarea>'+
               '<button class="btn op" data-act="reset-sys-inject" title="把预设文案填回出厂推荐值">恢复默认</button>'+
             '</div></div>'+
-          '<div style="margin-top:10px"><b>各组嘱咐与暴露开关（每组一行）</b></div>'+
-          (Object.keys(c.chains).length?
-          (function(){ var out=""; Object.keys(c.chains).sort().forEach(function(g){
-            var gi=(c.system_inject_by_chain||{})[g]||{};
-            out+='<div style="margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--line2)">'+
-              '<div class="swrow" style="padding:0 0 6px;border-bottom:0;align-items:center">'+
-                '<div class="txt" style="flex:1"><b style="display:inline">'+esc(g)+'</b>'+
-                  '<span style="margin-left:10px">组开关</span></div>'+
-                '<label class="sw"><input type="checkbox" '+P("system_inject_by_chain",g,"on")+'" '+(gi.on?"checked":"")+'><i></i></label></div>'+
-              '<div class="swrow" style="padding:0 0 6px;border-bottom:0;align-items:center">'+
-                '<div class="txt" style="flex:1"><b style="display:inline">暴露给下游</b>'+
-                  '<span style="margin-left:10px">下游拉模型列表时是否显示这一组；关掉后按正确模型名照样能调用</span></div>'+
-                '<label class="sw"><input type="checkbox" '+P("system_inject_by_chain",g,"expose")+'" '+(gi.expose!==false?"checked":"")+'><i></i></label></div>'+
-              '<div class="flexrow" style="align-items:flex-start">'+
-                '<textarea class="inp ta sm" '+P("system_inject_by_chain",g,"text")+' maxlength="2000" placeholder="留空则回落预设文案">'+
-                  esc(gi.text||"")+'</textarea>'+
-                '<button class="btn op sm" data-act="clear-sys-inject" data-group="'+esc(g)+'" title="清空这组的文案（回落预设）">清空</button>'+
-              '</div></div>';
-          }); return out; })() : '<div class="hint">还没有路由组（先建个组，这行才会出现）</div>')+
+          '<div class="hint" style="margin-top:10px">每个组自己的开关、暴露开关和嘱咐，挪到「路由组」页卡片的「基本」段了——跟组摆在一起，改哪个组不会看错行。</div>'+
         '</details>'+
         // 失败冷却：按类型三格 × 6 类，一屏塞不下，再折一层
         '<details id="advbox-cd"'+cdOpenAttr()+' style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line2)"><summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink)">各种失败分别歇多久</summary>'+
@@ -2283,6 +2611,23 @@ function viewSettings(){
         '</details>'+
       '</div></details></div></div>';
 
+  var dflt=(S.meta&&S.meta.defaults)||{};
+  // 只看 cfg 里真有这份键的：缺键 == 在用出厂值，不该标成「被改过」
+  var diffs=Object.keys(dflt).filter(function(k){ return k in c && JSON.stringify(dflt[k])!==JSON.stringify(c[k]); });
+  h+='<div class="card" data-oc="出厂值对照"><div class="card-h"><b>出厂值对照</b>'+'<span class="grow"></span>'+
+      (diffs.length?'<span class="tag warn">'+diffs.length+' 项和出厂值不同</span>':'<span class="tag ok">和出厂值一致</span>')+
+    '</div><div class="card-b">'+
+    (diffs.length?
+      '<div class="hint" style="margin-bottom:10px">这些项被改过。点「恢复这个」只动这一项，别的设置不碰。'+
+      '单格的超时 / 冷却 / 重试不在这里——去「路由组」页每一行的「这格设置」。</div>'+
+      '<div style="display:flex;flex-wrap:wrap;gap:8px">'+
+      diffs.map(function(k){
+        return '<span class="chip" style="cursor:default" title="出厂：'+esc(JSON.stringify(dflt[k]))+'">'+esc(k)+'：'+esc(JSON.stringify(c[k]))+
+          '<button class="btn sm" style="height:20px;padding:0 6px;margin-left:6px" data-act="reset-key" data-key="'+esc(k)+'" title="把这一项填回出厂推荐值">恢复这个</button></span>';
+      }).join("")+'</div>'
+    :'<div class="hint">一个都没改过。</div>')+
+    '</div></div>';
+
   h+='<div class="card" data-oc="隐私"><div class="card-h"><b>隐私</b></div><div class="card-b">'+
     '<div class="field"><label>调用记录里「问的什么」怎么显示</label>'+
       '<div class="seg">'+
@@ -2302,10 +2647,19 @@ function viewSettings(){
 function viewRawlog(){
   // 每次进页签都从头拉一遍：清屏/离开页签后序号已经推到最新，
   // 不重置的话回来是一片空白
-  if(!S.rlog) S.rlog={since:0, follow:true, timer:null, rows:[], total:null, missed:0};
+  if(!S.rlog) S.rlog={since:0, follow:true, timer:null, rows:[], total:null, missed:0, all:[]};
   else { S.rlog.since=0; S.rlog.rows=[]; S.rlog.missed=0; }
   setTimeout(startRawlog, 0);   // DOM 还没插进文档，拉数据放下一拍
   return '<div class="card"><div class="card-b">'+
+    '<div class="searchbar" style="margin-bottom:10px">'+
+      '<input class="inp" data-logq value="'+esc(S.logQ||'')+'" placeholder="按关键字过滤（只滤显示，不删记录）">'+
+      '<select class="inp rlog-lv" data-loglv>'+
+        '<option value=""'+(S.logLv?"":" selected")+'>全部级别</option>'+
+        '<option value="warn"'+(S.logLv==="warn"?" selected":"")+'>警告及以上</option>'+
+        '<option value="err"'+(S.logLv==="err"?" selected":"")+'>只看报错</option>'+
+      '</select>'+
+      '<label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer"><input type="checkbox" data-logfail '+(S.logFail?"checked":"")+' style="accent-color:var(--brand)">只看失败</label>'+
+    '</div>'+
     '<div class="rlog-bar"><b>运行日志</b><span class="rlog-cnt" id="rlog-cnt">正在载入…</span>'+
       '<div style="flex:1"></div>'+
       '<button class="btn sm ghost" data-act="rlog-clear" title="只清网页上这一份，终端和服务器都没被清">清屏</button>'+
@@ -2316,10 +2670,39 @@ function viewRawlog(){
       '按时间混排。只存在内存里，服务一重启就清空（跟关掉终端窗口一样）。</div>'+
   '</div></div>';
 }
+/* 日志行的级别：后端只给原始文本，级别从文本里认 */
+function rlogLv(r){
+  var m=(r&&r.m)||"";
+  if(/\b(ERROR|CRITICAL|Traceback)\b|报错|失败|异常|错误/.test(m)) return "err";
+  if(/\b(WARN|WARNING)\b|警告|重试|超时/.test(m)) return "warn";
+  return "";
+}
+/* 过滤条口径：关键字（不分大小写）· 级别 · 只看失败。纯函数，方便单测 */
+function rlogMatch(r, q, lv, failOnly){
+  var m=(r&&r.m)||"";
+  if(q&&m.toLowerCase().indexOf(String(q).toLowerCase())<0) return false;
+  var own=rlogLv(r);
+  if(lv==="warn"&&own!=="warn") return false;
+  if(lv==="err"&&own!=="err") return false;
+  if(failOnly&&own!=="err") return false;
+  return true;
+}
+function rlogCurFilter(){ return {q:S.logQ||"", lv:S.logLv||"", fail:!!S.logFail}; }
+function rlogActive(){ var f=rlogCurFilter(); return !!(f.q||f.lv||f.fail); }
+/* 过滤条件一变就整块重画：日志只在内存里，重画不丢东西 */
+function rlogRerender(){
+  var box=$("#rlog-box"); if(!box) return;
+  var st=S.rlog||{all:[]}; var f=rlogCurFilter();
+  box.innerHTML=(st.all||[]).filter(function(r){ return rlogMatch(r,f.q,f.lv,f.fail); }).map(rlogLineHtml).join("");
+  box.scrollTop=box.scrollHeight;
+  var cnt=$("#rlog-cnt");
+  if(cnt&&rlogActive()) cnt.textContent="过滤后显示 "+box.querySelectorAll(".rw").length+" 条";
+}
 function rlogLineHtml(r){
   // log 行：绿色时间戳 + 正文；raw 行（横幅/多行指引）整行原样，不挂时间戳
+  var lv=rlogLv(r);
   if(r.k==="raw") return '<div class="rw plain">'+esc(r.m)+'</div>';
-  return '<div class="rw"><span class="lt">['+esc(r.t)+']</span> '+esc(r.m)+'</div>';
+  return '<div class="rw'+(lv?(" "+lv):"")+'"><span class="lt">['+esc(r.t)+']</span> '+esc(r.m)+'</div>';
 }
 function syncRawlog(){
   var box=$("#rlog-box"); if(!box) return;
@@ -2328,8 +2711,11 @@ function syncRawlog(){
   // 之前写反了，导致往上翻也不暂停、暂停了也照样往下滚
   var nearBottom = box.scrollHeight-box.scrollTop-box.clientHeight < 40;
   if(st.rows.length){
+    var f=rlogCurFilter();
+    var keep=st.rows.filter(function(r){ return rlogMatch(r,f.q,f.lv,f.fail); });
+    st.all=(st.all||[]).concat(st.rows);
     var frag=document.createDocumentFragment();
-    st.rows.forEach(function(r){
+    keep.forEach(function(r){
       var tmp=document.createElement("div");
       tmp.innerHTML=rlogLineHtml(r);
       frag.appendChild(tmp.firstChild);
@@ -2339,6 +2725,7 @@ function syncRawlog(){
     if(st.follow && nearBottom) box.scrollTop=box.scrollHeight;
   }
   // 本地也不留无限长：后端最多 2000 条，多留一倍余量够防抖了
+  if(st.all&&st.all.length>4000) st.all=st.all.slice(-4000);
   while(box.childNodes.length>4000) box.removeChild(box.firstChild);
   var cnt=$("#rlog-cnt");
   if(cnt) cnt.textContent = (st.total==null ? "" : ("本次启动共 "+st.total+" 条，内存里最多留 2000 条"))
@@ -2355,6 +2742,7 @@ async function rawlogFetch(){
     if(d.reset){
       // 服务重启过：序号从头开始，页面上的旧行已经是上一个进程的了
       var box=$("#rlog-box"); if(box) box.innerHTML="";
+      st.all=[];
       st.since=0; st.missed=0;
       var again=await fetch("/_logs?since=0",{cache:"no-store"}).then(function(x){ return x.json(); });
       if(again&&again.ok) d=again;
@@ -2996,6 +3384,10 @@ function localCheck(){
   var irw=Number(c.inline_retry_wait);
   if(!(irw>=0&&irw<=15))
     e.push({msg:"「原地重试间隔」要在 0 ~ 15 秒之间",tab:"settings",path:["inline_retry_wait"]});
+  Object.keys(c.retry_by_member||{}).forEach(function(m){
+    var v=Number(c.retry_by_member[m]);
+    if(!(v>=0&&v<=5)) e.push({msg:m+" 的单独重试次数要在 0 ~ 5 之间",tab:"settings"});
+  });
   Object.keys(c.cooldown_by_member||{}).forEach(function(m){
     var v=c.cooldown_by_member[m];
     if(typeof v==="object"){
@@ -3510,12 +3902,117 @@ document.addEventListener("keydown", function(ev){
   }
 });
 
+/* Item 457 v3：暴露开关、成员行「这格设置」、日志/别名/供应商过滤条 */
+document.addEventListener("change", function(ev){
+  var el=ev.target;
+  if(el.dataset&&el.dataset.path&&el.type==="radio"&&el.checked){
+    var pr=JSON.parse(el.dataset.path);
+    setPath(pr, el.value);
+    touch(); render();
+    return;
+  }
+  if(el.dataset&&el.dataset.expinput){
+    var cg=el.dataset.group;
+    var sib0=S.cfg.system_inject_by_chain||(S.cfg.system_inject_by_chain={});
+    var gi0=sib0[cg];
+    if(!gi0||typeof gi0!=="object"){ gi0={}; sib0[cg]=gi0; }
+    gi0.expose=el.checked;
+    touch();
+    syncExpUI(cg);
+    return;
+  }
+  if(el.dataset&&el.dataset.memdet){
+    var g2=el.dataset.group, m2=el.dataset.member, f2=el.dataset.memdet;
+    var c2=S.cfg, v=(el.value||"").trim();
+    el.classList.remove("bad");
+    if(f2==="request"){
+      if(v===""){
+        var t2=(c2.timeout_by_member||{})[m2];
+        if(t2){ delete t2.request; if(!Object.keys(t2).length) delete c2.timeout_by_member[m2]; }
+      }else{
+        var n2=Number(v);
+        if(!(n2>0&&n2<=3600)){ el.classList.add("bad"); el.title="填 1 ~ 3600 秒"; return; }
+        var tm2=c2.timeout_by_member||(c2.timeout_by_member={});
+        var e2=tm2[m2]; if(!e2||typeof e2!=="object") e2={}; e2.request=n2; tm2[m2]=e2;
+      }
+    }else if(f2==="cooldown"){
+      var cm2=c2.cooldown_by_member||(c2.cooldown_by_member={});
+      if(v===""){ delete cm2[m2]; }
+      else{
+        var n3=Number(v);
+        if(!(n3>=1&&n3<=604800)){ el.classList.add("bad"); el.title="填 1 ~ 604800 秒（7 天）"; return; }
+        cm2[m2]=n3;
+      }
+    }else if(f2==="retry"){
+      var rm2=c2.retry_by_member||(c2.retry_by_member={});
+      if(v===""){ delete rm2[m2]; }
+      else{
+        var n4=Number(v);
+        if(!(n4>=0&&n4<=5)){ el.classList.add("bad"); el.title="填 0 ~ 5 次"; return; }
+        rm2[m2]=n4;
+      }
+    }
+    touch(); render();
+    return;
+  }
+  if(el.hasAttribute("data-loglv")){ S.logLv=el.value; rlogRerender(); return; }
+  if(el.hasAttribute("data-logfail")){ S.logFail=el.checked; rlogRerender(); return; }
+});
+document.addEventListener("input", function(ev){
+  var el=ev.target;
+  if(el.hasAttribute("data-logq")){ S.logQ=el.value; rlogRerender(); return; }
+  if(el.hasAttribute("data-aliasq")){ S.aliasQ=el.value; applyAliasFilter(); return; }
+  if(el.hasAttribute("data-provq")){ S.provQ=el.value; applyProvFilter(); return; }
+});
+document.addEventListener("focusin", function(ev){
+  var el=ev.target;
+  if(el.hasAttribute("data-sudin")){
+    var sw2=el.closest("[data-subpick]");
+    if(sw2) sdropRefresh(sw2.getAttribute("data-subpick"), true);
+  }
+});
+document.addEventListener("keydown", function(ev){
+  var si=ev.target.closest&&ev.target.closest("[data-sudin]");
+  if(!si) return;
+  var sw=si.closest("[data-subpick]");
+  if(!sw) return;
+  var sg=sw.getAttribute("data-subpick");
+  if(ev.key==="Escape"){
+    var pp=sw.querySelector("[data-suddrop]");
+    if(pp) pp.hidden=true;
+    ev.stopPropagation();
+    return;
+  }
+  if(ev.key==="ArrowDown"||ev.key==="ArrowUp"){
+    ev.preventDefault();
+    var pan=sw.querySelector("[data-suddrop]");
+    if(pan&&pan.hidden) sdropRefresh(sg, true);
+    var items=[].slice.call(sw.querySelectorAll("[data-suddrop] .mi:not(.taken)"));
+    if(!items.length) return;
+    var on=sw.querySelector("[data-suddrop] .mi.on");
+    var idx=items.indexOf(on);
+    idx=ev.key==="ArrowDown"?(idx+1)%items.length:(idx-1+items.length)%items.length;
+    items.forEach(function(x){ x.classList.remove("on"); });
+    items[idx].classList.add("on");
+    var r=items[idx].getBoundingClientRect(), pr=pan.getBoundingClientRect();
+    if(r.bottom>pr.bottom) pan.scrollTop+=r.bottom-pr.bottom;
+    if(r.top<pr.top) pan.scrollTop-=pr.top-r.top;
+    return;
+  }
+  if(ev.key==="Enter"){
+    var on10=sw.querySelector("[data-suddrop] .mi.on");
+    if(on10){ ev.preventDefault(); subPickAddBy(sg, on10.dataset.sval); }
+    return;
+  }
+});
 document.addEventListener("click", async function(ev){
   // 模型下拉的点选要赶在 [data-act] 分发前面：下拉项自己不带 data-act
   var mi=ev.target.closest(".mi");
   if(mi){
     var row0=mi.closest("[data-addrow]");
-    if(row0){ mdropPick(row0, mi.dataset.mid); }
+    if(row0){ mdropPick(row0, mi.dataset.mid); return; }
+    var wrap0=mi.closest("[data-subpick]");
+    if(wrap0&&mi.dataset.sval){ subPickAddBy(wrap0.getAttribute("data-subpick"), mi.dataset.sval); return; }
     return;
   }
   // 点在下拉面板外面：把开着的下拉都收起来
@@ -3523,7 +4020,12 @@ document.addEventListener("click", async function(ev){
     [].forEach.call(document.querySelectorAll("[data-mdrop]"), function(p2){
       if(!p2.hidden) p2.hidden=true;
     });
+    [].forEach.call(document.querySelectorAll("[data-suddrop]"), function(p2){
+      if(!p2.hidden) p2.hidden=true;
+    });
   }
+  // 点菜单外面：收起所有「更多」菜单
+  [].forEach.call(document.querySelectorAll("[data-more].open"), function(x){ x.classList.remove("open"); });
   var b=ev.target.closest("[data-act]"); if(!b) return;
   // 拖拽把手由自己的 pointer 逻辑处理，别当成一次点击（否则拖动后还会弹一次提示）
   if(b.dataset.act==="grip") return;
@@ -3933,33 +4435,64 @@ document.addEventListener("click", async function(ev){
     toast("已加入「"+g2+"」，可以接着挑下一个");
     return;
   }
-  if(act==="add-sub"){
-    var g8=b.dataset.group;
-    var pk=document.querySelector('[data-subpick="'+CSS.escape(g8)+'"]');
-    if(!pk) return;
-    if(pk.hidden){
-      // 打开时现刷候选：能加哪些子组取决于当前配置（已引用的、会成环的都排掉）
-      var sel8=pk.querySelector("select");
-      sel8.innerHTML=subOpts(g8);
-      pk.hidden=false;
-      sel8.focus();
-    } else {
-      pk.hidden=true;
+  if(act==="addsub"){
+    subPickAdd(b.dataset.group);
+    return;
+  }
+  if(act==="gseg"){
+    S.gseg[b.dataset.group]=b.dataset.seg;
+    render();
+    return;
+  }
+  if(act==="moretoggle"){
+    var mw=b.closest("[data-more]");
+    if(mw){
+      var wasOpen=mw.classList.contains("open");
+      [].forEach.call(document.querySelectorAll("[data-more].open"), function(x){ x.classList.remove("open"); });
+      if(!wasOpen) mw.classList.add("open");
     }
     return;
   }
-  if(act==="add-sub-yes"){
-    var g9=b.dataset.group;
-    var pk9=document.querySelector('[data-subpick="'+CSS.escape(g9)+'"]');
-    var sel9=pk9&&pk9.querySelector("select");
-    var sub=sel9?sel9.value:"";
-    if(!sub){ toast("先选一个组","bad"); return; }
-    var ref="@"+sub;
-    if((c.chains[g9]||[]).indexOf(ref)>=0){ toast("子组「"+sub+"」已经在这个组里了","bad"); return; }
-    c.chains[g9].push(ref);
-    if(pk9) pk9.hidden=true;
+  if(act==="expjump"){
+    var gj=b.dataset.group;
+    S.gseg[gj]="basic";
+    render();
+    var cardj=document.querySelector('[data-grpcard="'+CSS.escape(gj)+'"]');
+    if(cardj){
+      var sw=cardj.querySelector("[data-expswrow]");
+      if(sw){
+        sw.scrollIntoView({block:"center"});
+        sw.classList.add("flashrow");
+        setTimeout(function(){ sw.classList.remove("flashrow"); },1400);
+        var cb=sw.querySelector("input[type=checkbox]");
+        if(cb) cb.focus();
+      }
+    }
+    return;
+  }
+  if(act==="memdet"){
+    var mk=b.dataset.group+"|"+b.dataset.member;
+    S.memdet[mk]=!S.memdet[mk];
+    render();
+    return;
+  }
+  if(act==="memdet-clear"){
+    var c9=S.cfg, g10=b.dataset.group, m10=b.dataset.member, f10=b.dataset.field;
+    var tmo=(c9.timeout_by_member||{})[m10]||{};
+    if(f10==="request"){
+      delete tmo.request;
+      if(!Object.keys(tmo).length) delete c9.timeout_by_member[m10];
+    }else if(f10==="cooldown"){
+      if(c9.cooldown_by_member) delete c9.cooldown_by_member[m10];
+    }else if(f10==="retry"){
+      if(c9.retry_by_member) delete c9.retry_by_member[m10];
+    }
     touch(); render();
-    toast("已把子组「"+sub+"」加进「"+g9+"」·点保存后生效·子组「"+sub+"」本身没变");
+    return;
+  }
+  if(act==="reset-key"){
+    var dflt=(S.meta&&S.meta.defaults)||{};
+    if(b.dataset.key in dflt){ S.cfg[b.dataset.key]=clone(dflt[b.dataset.key]); touch(); render(); }
     return;
   }
   if(act==="goto-group"){
