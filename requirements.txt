@@ -1,0 +1,8 @@
+# chain_router CI 依赖清单（云端 runner 安装用）
+# 由 AST 扫描 router/*.py + chain_router.py 的全部顶层 import 得出，仅这 4 个第三方包。
+# any_llm 即 PyPI 的 any-llm-sdk；本机 C:/pylibs/any_llm 与 PyPI 1.55.0 wheel 内 193 个 .py 逐个哈希一致，
+# 因此云端直接 pip 安装，无需 vendored 源码。
+anthropic==2.14.0
+pydantic==2.14.4
+zstandard==0.26.0
+any-llm-sdk==1.55.0
