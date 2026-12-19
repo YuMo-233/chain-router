@@ -2474,6 +2474,8 @@ function viewSettings(){
       '<span class="grow"></span><span class="dim2" style="font-size:11.5px">模型失败后先歇一会儿再试它</span></div>'+
     '<div class="card-b">'+
       row("连续失败几次才冷却","2 = 连着挂两次才歇（默认，抖一下不至于少一个能用的人）；1 = 挂一次就歇","fail_threshold","次")+
+      row("连续软失败几次升级","反复 5xx/断流不再无限当「抖一下」：连着抖这么多次就照真失败记账冷却；1~10，默认 3。0 = 关掉升级（回到「抖动一律只降权」）","soft_fail_streak","次")+
+      row("软失败连续窗口","超过这个秒数没再失败，连续计数归零（别把几天前的失败连到一起）。默认 600 秒","soft_streak_window","秒")+
       '<div class="field"><label>成功一次之后</label><div class="seg">'+
         '<button data-act="seg" '+P("heal_on_success")+' data-val="reset" class="'+(c.heal_on_success!=="step"?"on":"")+'">直接恢复（推荐）</button>'+
         '<button data-act="seg" '+P("heal_on_success")+' data-val="step" class="'+(c.heal_on_success==="step"?"on":"")+'">一级一级恢复</button>'+
@@ -3423,6 +3425,12 @@ function localCheck(){
   var thr=Number(c.fail_threshold);
   if(!(thr>=1&&thr<=10))
     e.push({msg:"「连续失败几次才冷却」要在 1 ~ 10 之间",tab:"settings",path:["fail_threshold"]});
+  var sfs=Number(c.soft_fail_streak);
+  if(!(sfs>=1&&sfs<=10))
+    e.push({msg:"「连续软失败几次升级」要在 1 ~ 10 之间",tab:"settings",path:["soft_fail_streak"]});
+  var sfw=Number(c.soft_streak_window);
+  if(!(sfw>=30&&sfw<=21600))
+    e.push({msg:"「软失败连续窗口」要在 30 ~ 21600 秒之间",tab:"settings",path:["soft_streak_window"]});
   var smt=Number(c.speed_max_tokens);
   if(!(smt>=8&&smt<=512))
     e.push({msg:"「测速请求最多输出」要在 64 ~ 512 token 之间",tab:"settings",path:["speed_max_tokens"]});

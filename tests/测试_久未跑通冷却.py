@@ -29,8 +29,10 @@ MEMBERS = ["fake/s%d" % i for i in range(1, 6)]
 state.CONFIG.clear()
 state.CONFIG.update({"chains": {"g": MEMBERS}, "providers": {}})
 
-# fail_threshold 用出厂默认 2：这份测试盯的是「软故障也要攒得到阈值」
-CFG = {"demote_seconds": 60, "fail_threshold": 2}
+# fail_threshold 用出厂默认 2：这份测试盯的是「软故障也要攒得到阈值」。
+# soft_fail_streak 抬到 6：第 2 节要验的是「阈值内的抖动只降权」，所以把连续
+# 软失败的升级阈值调到比 5 次还高，让 5 次抖动都留在「降权」这一档。
+CFG = {"demote_seconds": 60, "fail_threshold": 2, "soft_fail_streak": 6}
 h = Health()
 
 fails = []
@@ -69,7 +71,7 @@ check("第 2 次进冷却（老代码这里永不冷却）", s["cooling"] is Tru
 check("冻的是最短那一档（15 秒）", 10 <= s["left"] <= 15, s["left"])
 check("冷却原因还是 transient，没改成 quota", s["kind"] == "transient", s["kind"])
 
-print("---- 2. 刚跑通过的成员：维持「抖一下只降权」 ----")
+print("---- 2. 刚跑通过的成员：阈值内的抖动只降权（soft_fail_streak=6） ----")
 settle("fake/s2", True)
 for _ in range(5):
     settle("fake/s2", False, "transient", "HTTP 429 频率限制")
