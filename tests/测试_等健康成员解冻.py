@@ -264,14 +264,20 @@ try:
     FLAG["b"]["fail"] = True
     bg = {}
     threading.Thread(target=ask_chain, args=("warm", "bg-fail", bg), daemon=True).start()
-    # 让位逻辑会在派发前多跳几轮，0.6 秒有时还没轮到 good；放宽到 2 秒。
-    time.sleep(2.0)
-    st = get("/_state")
+    # 后台 503 从发出到落到成员状态，快慢看机器速度：固定 sleep 在慢的 CI 机上
+    # 常常在避让还没出现时就去查状态，改成轮询 /_state 等避让出现（最多 6 秒）。
     good = None
-    for g in st.get("groups") or []:
-        for m in g.get("members") or []:
-            if (m.get("display") or "") == "pb/good":
-                good = m
+    deadline = time.time() + 6.0
+    while time.time() < deadline:
+        st = get("/_state")
+        good = None
+        for g in st.get("groups") or []:
+            for m in g.get("members") or []:
+                if (m.get("display") or "") == "pb/good":
+                    good = m
+        if good is not None and float(good.get("left") or 0) > 0:
+            break
+        time.sleep(0.2)
     check("健康成员已进入避让（但没记故障）",
           good is not None and float(good.get("left") or 0) > 0
           and int(good.get("fails") or 0) == 0, good)
