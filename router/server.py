@@ -39,6 +39,7 @@ from .config import *
 from .page import *
 from . import members      # 成员快照：完整历史 = 全局记录 ∪ 快照，按 id 去重
 from . import sessions     # 会话指纹：调用记录里「这条属于哪个会话」，内容自算不靠代理
+from . import rawlog       # 原始回复：上游回复处理前的原样快照，按调用 id 单独存（Item 517）
 
 
 def _declared_tool_names(body):
@@ -757,6 +758,13 @@ class Handler(BaseHTTPRequestHandler):
             page = (q.get("page") or ["1"])[0]
             size = (q.get("size") or ["50"])[0]
             return self.session_history(sess, page, size)
+        if path == "/_raw":
+            # 「原始回复」弹层：按调用 id 取这次上游回复处理前的原样（Item 517）
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(self.path).query)
+            return self.raw_view((q.get("id") or [""])[0])
         if path == "/_logs":
             # 终端镜像的增量拉取：?since=上次拿到的最大序号，只回比它新的。
             # since 省略（首次打开页签）= 把手上还留着的全给它（最多 RAW_KEEP 行）。
@@ -1615,6 +1623,32 @@ class Handler(BaseHTTPRequestHandler):
         row.update(usage or {})
         remember(row, count=False)
 
+    def _raw_save(self, result, ok, member=""):
+        """调用记录落账之后，把这次请求抓到的原始回复存起来（Item 517）。
+
+        只有真抓到东西（打到上游、拿到回复）才存；存失败只影响这份附属品，
+        不影响调用记录与响应。紧跟在 remember() 后面调。"""
+        cap = getattr(self, "_rawcap", None)
+        if cap is None or not cap.has_content():
+            return
+        rawlog.save(getattr(self, "live_id", None),
+                    {"time": time.strftime("%H:%M:%S"),
+                     "group": getattr(self, "group", "") or "",
+                     "member": member, "result": result, "ok": ok},
+                    cap)
+
+    def raw_view(self, cid):
+        """按调用 id 取一份原始回复（Item 517）。读不到回明确错误，不甩 500。"""
+        if not cid:
+            return self.admin_bad(400, "缺 id 参数")
+        doc, err = rawlog.load(cid)
+        if err:
+            return self.admin_bad(404, err)
+        # 不走 send_json：它认 _anthropic_mode，这条管理路由不参与那套转换
+        doc["ok"] = True
+        return self.send_bytes(200, "application/json; charset=utf-8",
+                               json.dumps(doc, ensure_ascii=False).encode("utf-8"))
+
     def member_history(self, member, page="1", size="50"):
         """某成员的完整历史：全局调用记录里属于它的行 ∪ 它的快照，按 id
         （老行回落指纹）去重，时间倒序分页。每页 20/50/100 可调，默认 50。
@@ -1939,6 +1973,9 @@ class Handler(BaseHTTPRequestHandler):
         self.stream_error_kind = ""  # keep-alive 下 Handler 实例跨请求复用，不重置会把上一请求的记账类型带过来
         self._dsml_woke = False    # 同上：DSML 唤醒每请求最多一次
 
+        # 原始回复收集器（Item 517）：每次 chat 新起一份。上游回复在交给
+        # MarkupFilter/strip 处理之前快照进来，调用落账时随记录一起存。
+        self._rawcap = rawlog.RawCapture()
         self.recovery = StreamRecovery()
         self.last_tok = 0          # 本轮成功时上游报的输出 token 数（写进调用记录供自动测速）
         self.last_est = False      # 那个 token 数是上游给的还是我们自己估的
@@ -2238,6 +2275,7 @@ class Handler(BaseHTTPRequestHandler):
                                           "member": member, "result": "截断",
                                           "ms": int((time.time() - t0) * 1000), "ask": ask, "sess": sess,
                                           "ok": False, "attempts": self.attempts})
+                                self._raw_save("截断", False, member)
                                 self.finish_truncated()
                                 return
                             HEALTH.settle(member, True, tok=tok, cfg=self.cfg, inflight=inf0)
@@ -2269,6 +2307,7 @@ class Handler(BaseHTTPRequestHandler):
                             # （页面显示「—」），绝不拿估算的数冒充上游报的数
                             row_ok.update(getattr(self, "last_usage", None) or {})
                             remember(row_ok)
+                            self._raw_save(row_ok["result"], True, member)
                             return
                         last_kind = kind or "other"
                         # ---- 抖动：先原地重试同一成员，别急着降权换人 ----
@@ -2433,15 +2472,17 @@ class Handler(BaseHTTPRequestHandler):
         left = HEALTH.soonest(members)
         probing = HEALTH.busy(members)
         sat = HEALTH.saturated(members)
-        remember({"time": time.strftime("%H:%M:%S"), "id": getattr(self, "live_id", None),
-                  "group": group, "member": "",
-                  "result": ("截断" if (recovery.terminal or recovery.error) and self.headers_sent else
-                             "没有可用成员" if no_hope else
-                             "全部冷却" if left else
-                             "恢复中" if probing else
-                             "全部占满" if sat else "全部失败"),
-                  "ms": int((time.time() - t_start) * 1000), "ask": ask, "sess": sess,
-                  "ok": False, "attempts": list(self.attempts)})
+        row_end = {"time": time.strftime("%H:%M:%S"), "id": getattr(self, "live_id", None),
+                   "group": group, "member": "",
+                   "result": ("截断" if (recovery.terminal or recovery.error) and self.headers_sent else
+                              "没有可用成员" if no_hope else
+                              "全部冷却" if left else
+                              "恢复中" if probing else
+                              "全部占满" if sat else "全部失败"),
+                   "ms": int((time.time() - t_start) * 1000), "ask": ask, "sess": sess,
+                   "ok": False, "attempts": list(self.attempts)}
+        remember(row_end)
+        self._raw_save(row_end["result"], False, "")
         if recovery.terminal and self.headers_sent:
             self.finish_truncated()
             return
@@ -2586,6 +2627,11 @@ class Handler(BaseHTTPRequestHandler):
                 wait = min(wait, left)
             read_timeout(resp, wait)
             raw = first + resp.read()
+        # 原始回复抓取（Item 517）：整包快照，排在 json 解析/字段规范化/DSML 清理/
+        # 工具标记修复之前——页面「原始回复」弹层要的就是上游发来的原样。
+        cap = getattr(self, "_rawcap", None)
+        if cap is not None:
+            cap.add_plain(member, raw)
         try:
             data = json.loads(raw.decode("utf-8", "ignore"))
         except Exception:
@@ -3117,6 +3163,11 @@ class Handler(BaseHTTPRequestHandler):
                         raise ClientGone("客户端在读流途中断开")
                     log("上游连接中断（%s），按断流收尾" % e.__class__.__name__)
                     break
+                # 原始帧抓取（Item 517）：每一行在任何处理之前快照，保留上游
+                # 原样（含注释行/空行，那就是原始流的一部分）。
+                _cap = getattr(self, "_rawcap", None)
+                if _cap is not None:
+                    _cap.add_stream_line(member, line)
                 if not line:
                     if trace is not None and trace.upstream_protocol == 'openai':
                         trace.event('upstream', 'eof')

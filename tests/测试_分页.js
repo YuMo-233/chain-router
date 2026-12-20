@@ -99,7 +99,7 @@ check("冷却跳过写清原因", h1.includes("冷却中，还要 40 秒"));
 check("有耗时的显示耗时", h1.includes("1200ms") && h1.includes("900ms"));
 check("表头写清试了几个", h1.includes("这次请求内部试了 3 个"));
 // 列数跟着表头走：时间/组/问的什么/模型/结果/耗时 + 输入/输出/合计 = 9
-check("明细横跨整行（列数加了缓存列，9→10）", h1.includes('colspan="10"'));
+check("明细横跨整行（列数加了缓存列与原始回复列，10→11）", h1.includes('colspan="11"'));
 
 const h2 = f.attemptsRow({ time: "x", ts: 1, attempts: [] });
 check("旧记录没明细时给一句人话", h2.includes("旧记录"));

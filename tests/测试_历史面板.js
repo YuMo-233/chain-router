@@ -33,7 +33,7 @@ function pickVar(name) {
 }
 
 // 核心函数 + 它们各自用到的依赖，一起抠进同一个作用域
-const names = ["esc", "mhistKey", "sessCell", "logWhen", "logMeta", "mhistRowHtml",
+const names = ["esc", "rawBtnHtml", "mhistKey", "sessCell", "logWhen", "logMeta", "mhistRowHtml",
                "mhistTbodyHtml", "mhistCountText", "mhistScrollTopOf", "mhistPager",
                "fmtTok", "tokOf", "tokMissWhy", "tokCacheWhy", "tokCell", "attemptsRow",
                "pidNames", "dispName", "fmtMs"];

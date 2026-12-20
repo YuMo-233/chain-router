@@ -404,6 +404,21 @@ td.num.tot{font-weight:600;color:var(--ink)}
 .dialog.wide .mhist-hint{font-size:12px;color:var(--dim);line-height:1.5;flex:1;min-width:160px}
 .mhist-foot{padding:10px 18px;background:#fafbfc;border-top:1px solid var(--line2);
   display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+/* 原始回复弹层（Item 517）：宽容器 + 暗色代码面板。
+   浅色弹层体配终端式暗色代码区：暗底用低饱和暗蓝灰（不用纯黑），
+   靠亮度差 + 1px 顶边高光跟弹层体分层，长文本跟页面配色不打架 */
+.dialog.rawdlg{width:880px;max-width:96vw}
+.dialog.rawdlg .db{padding:0 0 4px;max-height:74vh;overflow:auto}
+.rawwrap{padding:12px 18px 16px;display:flex;flex-direction:column;gap:14px}
+.rawseg-h{display:flex;align-items:baseline;gap:8px;font-size:12px;color:var(--dim);margin-bottom:6px;flex-wrap:wrap}
+.rawpre{background:#1c232b;color:#d9e1ea;border:1px solid #2b3540;border-top-color:#3d4a57;
+  border-radius:10px;padding:12px 14px;margin:0;max-height:52vh;overflow:auto;
+  font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;
+  font-size:13px;line-height:1.55;white-space:pre;tab-size:4}
+.rawnote{font-size:12px;color:var(--dim2);line-height:1.5}
+/* 键盘焦点环：≥2px、浅底深底都看得清（可达性硬要求） */
+.btn:focus-visible{outline:2px solid var(--brand);outline-offset:1px}
+.rawpre:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 .mem .name{cursor:pointer}
 .mem .name:hover{text-decoration:underline;color:var(--brand)}
 /* 会话格：emoji 当会话的脸，短号小字跟在后面 */
@@ -1255,6 +1270,7 @@ function mhistRowHtml(x, ri, sessMode){
     tokCell(tk&&tk.tout,"tokio",x,"输出",estOut)+
     tokCell(tk&&tk.cache,"tokio",x,"缓存命中",false,tokCacheWhy(x))+
     tokCell(tk&&tk.tot,"tot",x,"合计")+
+    rawBtnHtml(x)+
     '</tr>'+
     (open?attemptsRow(x):"");
 }
@@ -1314,7 +1330,7 @@ function mhistBindClose(){
   // 注意挂 window 的名字不能叫 mhistKey——那名字已经被行键函数占了
   if(!window.mhistEsc){
     window.mhistEsc=function(ev){
-      if(ev.key==="Escape" && S.mhist){ ev.preventDefault(); closeMhist(); }
+      if(ev.key==="Escape" && S.mhist && !S.rawview){ ev.preventDefault(); closeMhist(); }
     };
     document.addEventListener("keydown", window.mhistEsc);
   }
@@ -1342,7 +1358,7 @@ function renderMhist(resetScroll){
         '<th>结果</th><th class="num">耗时</th>'+
         '<th class="num tokio">输入</th><th class="num tokio">输出</th>'+
         '<th class="num tokio" title="这次输入里有多少 token 是从上游缓存读的（上游报的，不估算）">缓存</th>'+
-        '<th class="num">合计</th></tr>'+
+        '<th class="num">合计</th><th>原始回复</th></tr>'+
       // 已完成的行单独占一个 tbody：上面 data-live="1" 那个是 Live.fill 装进行中行的，
       // 两个必须分开，否则 Live.fill 每次重写都会把已完成行一起抹掉。
       '<tbody data-live="1" data-lvmode="'+(isSess?"sess":"member")+'" data-lvkey="'+esc(s.key)+'"></tbody>'+
@@ -1378,6 +1394,7 @@ function renderMhist(resetScroll){
    每页条数的下拉一个都不动，所以不会闪白、也不会把滚动位置冲掉。 */
 function mhistRefresh(){
   var s=S.mhist; if(!s) return;
+  if(S.rawview) return;   // 原始回复弹层正占着遮罩：这时重建历史表是白做（关掉时会整体重建回来）
   var m=$("#mask");
   var tb=m && m.querySelector && m.querySelector('[data-mhrows="1"]');
   if(!tb){ renderMhist(false); return; }   // 外壳还没建好（比如还停在空状态）：退化成重建，不留空指针
@@ -1406,6 +1423,148 @@ function mhistFetch(resetScroll){
     // 翻页/换每页条数这类「内容整页换了」的，传 true 让滚动归零。
     if(resetScroll) renderMhist(true); else mhistRefresh();
   }).catch(function(){ toast(bad,"bad"); });
+}
+/* ---------------- 原始回复弹层（Item 517） ----------------
+   点调用行上的「原始回复」才拉 /_raw 开弹层，默认永不展开。
+   里面是网关处理之前上游回复的原样：标记没修、DSML 没删、思考没剥。
+   非流式整包通常是一行 JSON，缩进开看（只动空白、内容不改，复制按钮
+   给的永远是原文）；流式按帧逐行原样。代码面板用暗色终端式分层，
+   跟浅色弹层体拉开亮度差，长文本不跟页面配色打架。 */
+function rawBtnHtml(x){
+  // 调用行最后一格：有 id 才给按钮（没 id 的老记录查不到，显示破折号）
+  var id=(x&&x.id)||"";
+  if(!id) return '<td><span class="dim2" title="这条记录没有存原始回复">—</span></td>';
+  return '<td><button class="btn sm" data-act="rawview" data-rid="'+esc(id)+'" title="看这次上游回复处理前的原样（标记、DSML、思考都还在）">原始回复</button></td>';
+}
+function fmtB(n){
+  n=Number(n)||0;
+  if(n<1024) return n+" B";
+  if(n<1024*1024) return (n/1024).toFixed(1)+" KB";
+  return (n/1024/1024).toFixed(2)+" MB";
+}
+function rawSegHtml(seg, i, total){
+  var isStream=(seg&&seg.kind==="stream");
+  var who=(seg&&seg.member)?(" · "+esc(seg.member)):"";
+  var text=(seg&&seg.text)||"";
+  var h='<div class="rawseg">';
+  h+='<div class="rawseg-h"><span>段 '+(i+1)+(total>1?(" / "+total):"")+' · '+
+    (isStream?"流式帧（逐行原样）":"非流式整包")+who+'</span>'+
+    '<span class="dim2">'+text.length+' 字</span></div>';
+  var shown=text, note="";
+  if(!isStream && text){
+    // 非流式整包一般是上游发来的一行 JSON：缩进开看。解析不了（上游发了
+    // 别的东西）就原样展示，不硬套。
+    try{ shown=JSON.stringify(JSON.parse(text),null,2); note="已按 JSON 缩进展示（只动空白，内容未改）"; }
+    catch(e){ note="不是标准 JSON，按原样展示"; }
+  }
+  h+='<pre class="rawpre" tabindex="0">'+esc(shown)+'</pre>';
+  if(note) h+='<div class="rawnote">'+note+'</div>';
+  return h+'</div>';
+}
+function openRawView(rid){
+  if(!rid) return;
+  S.rawview={id:rid, state:"loading", doc:null, err:""};
+  renderRawView();
+  fetch("/_raw?id="+encodeURIComponent(rid),{cache:"no-store"})
+    .then(function(r){ return r.json(); })
+    .then(function(d){
+      if(!S.rawview || S.rawview.id!==rid) return;   // 已关掉或换了别的：这份响应作废
+      if(!d || d.ok===false || d.errors){
+        S.rawview.state="err";
+        S.rawview.err=(d&&d.errors&&d.errors[0])||"读不到这份原始回复";
+      }else{ S.rawview.state="ok"; S.rawview.doc=d; }
+      renderRawView();
+    })
+    .catch(function(){
+      if(!S.rawview || S.rawview.id!==rid) return;
+      S.rawview.state="err"; S.rawview.err="网络异常，拉不到这份原始回复";
+      renderRawView();
+    });
+}
+function closeRawView(){
+  if(!S.rawview) return;
+  var hadMhist=!!S.mhist;
+  S.rawview=null;
+  if(window.rawEsc){ document.removeEventListener("keydown", window.rawEsc); window.rawEsc=null; }
+  if(hadMhist){ renderMhist(false); return; }   // 从成员/会话历史弹层里点开的：退回那个弹层
+  var m=$("#mask");
+  m.classList.remove("on"); m.innerHTML=""; m.onclick=null;
+}
+function rawViewBindClose(){
+  // Esc 关原始回复弹层。历史弹层那头的 Esc 见到 S.rawview 就让位，两个不打架。
+  if(!window.rawEsc){
+    window.rawEsc=function(ev){
+      if(ev.key==="Escape" && S.rawview){ ev.preventDefault(); closeRawView(); }
+    };
+    document.addEventListener("keydown", window.rawEsc);
+  }
+}
+function rawCopy(){
+  var s=S.rawview; if(!s||!s.doc) return;
+  var segs=s.doc.segments||[];
+  // 复制的是存的原文：页面上看的可能缩进了，复制出去必须是原文
+  var t=segs.map(function(x){ return (x&&x.text)||""; }).join("\n\n");
+  var done=function(okc){
+    toast(okc?"已复制原文（未排版的原始文本）":"复制失败：浏览器没给剪贴板权限，请手动选中复制", okc?"":"bad");
+  };
+  try{
+    navigator.clipboard.writeText(t).then(function(){ done(true); }, function(){ rawLegacyCopy(t,done); });
+  }catch(e){ rawLegacyCopy(t,done); }
+}
+function rawLegacyCopy(t, done){
+  var okc=false;
+  try{
+    var ta=document.createElement("textarea");
+    ta.value=t; ta.style.position="fixed"; ta.style.opacity="0";
+    document.body.appendChild(ta); ta.select();
+    okc=document.execCommand("copy");
+    ta.remove();
+  }catch(_){}
+  done(okc);
+}
+function renderRawView(){
+  var s=S.rawview; if(!s) return;
+  var m=$("#mask");
+  var body;
+  if(s.state==="loading"){
+    body='<div class="dim" style="padding:26px 18px;text-align:center">正在拉取原始回复…</div>';
+  }else if(s.state==="err"){
+    body='<div class="dim" style="padding:26px 18px;text-align:center">'+esc(s.err||"读不到这份原始回复")+'</div>';
+  }else{
+    var doc=s.doc||{};
+    var segs=doc.segments||[];
+    if(!segs.length){
+      body='<div class="dim" style="padding:26px 18px;text-align:center">这份原始回复是空的，没有可看的内容</div>';
+    }else{
+      body='<div class="rawwrap">';
+      for(var i=0;i<segs.length;i++) body+=rawSegHtml(segs[i], i, segs.length);
+      if(doc.truncated){
+        body+='<div class="rawnote" style="color:#92400e">⚠ 这条回复超过了存储上限：只存下前 '+
+          fmtB(doc.size||0)+'，后面还有 '+fmtB(doc.dropped||0)+' 没存进来。</div>';
+      }
+      body+='</div>';
+    }
+  }
+  m.innerHTML=
+    '<div class="dialog rawdlg" role="dialog" aria-modal="true" aria-labelledby="raw-ttl">'+
+      '<div class="dh" id="raw-ttl">原始回复 · <span class="dim2" style="font-weight:400;font-size:12px">'+
+        esc(s.id)+'</span></div>'+
+      '<div class="db">'+body+'</div>'+
+      '<div class="df">'+
+        (s.state==="ok"&&s.doc&&(s.doc.segments||[]).length?
+          '<button class="btn ghost" data-act="raw-copy" title="复制未排版的原始文本">复制原文</button>':'')+
+        '<button class="btn" data-act="raw-close">关闭</button>'+
+      '</div>'+
+    '</div>';
+  m.classList.add("on");
+  rawViewBindClose();
+  // 点遮罩空白处关掉（点弹层内部不关）；加 250ms 缓冲防误触
+  var opened=Date.now();
+  m.onclick=function(ev){
+    if(ev.target===m && Date.now()-opened>250) closeRawView();
+  };
+  var cb=m.querySelector('.df .btn:last-child');
+  if(cb && cb.focus) cb.focus();
 }
 /* ---------------- 每次请求的 token ----------------
    只摆上游真报的三个数：输入 / 输出 / 合计。老记录里我们只存过输出，
@@ -1456,7 +1615,7 @@ function attemptsRow(x, lp){
   var seen={}, mcount=0;
   list.forEach(function(a){ if(a.member&&!seen[a.member]){ seen[a.member]=1; mcount++; } });
   var extra = list.length>mcount ? ("，共打了 "+list.length+" 次") : "";
-  var h='<tr class="logdetail"><td colspan="10"><div class="attbox">'+
+  var h='<tr class="logdetail"><td colspan="11"><div class="attbox">'+
         '<div class="atth">这次请求内部试了 '+mcount+' 个'+extra+'（从上往下按先后顺序）</div>';
   list.forEach(function(a,i){
     var cls = a.skip ? "dim2" : (a.ok ? "ok" : "bad");
@@ -1514,18 +1673,20 @@ function liveRowHtml(x, mode){
   var cacheCell='<td class="num tokio"><span class="dim2">—</span></td>';
   var totCell='<td class="num"><span class="dim2">—</span></td>';
   var resCell='<td><span class="tag livetag">'+okTag+'</span>'+badge+'</td>';
+  // 进行中的行还没有原始回复（调用落账时才存盘）：显示破折号，说清「结束后才能看」
+  var rawCell='<td><span class="dim2" title="原始回复在调用结束后才能看">—</span></td>';
   var elCell='<td class="num dim2" data-lv="el">'+elHtml+'</td>';
   var tokCellHtml='<td class="num tokio">'+tokHtml+'</td>';
   var cols;
   if(mode==="main"){
     cols='<td class="dim2" style="white-space:nowrap">'+esc(tm)+'</td><td>'+esc(x.group||"—")+'</td>'+
-      sessCell(x)+'<td class="mono">'+esc(x.member||"—")+'</td>'+resCell+elCell+tinCell+tokCellHtml+cacheCell+totCell;
+      sessCell(x)+'<td class="mono">'+esc(x.member||"—")+'</td>'+resCell+elCell+tinCell+tokCellHtml+cacheCell+totCell+rawCell;
   }else if(mode==="sess"){
     cols='<td class="dim2" style="white-space:nowrap">'+esc(tm)+'</td><td>'+esc(x.group||"—")+'</td>'+
-      '<td class="mono">'+esc(x.member||"—")+'</td>'+resCell+elCell+tinCell+tokCellHtml+cacheCell+totCell;
+      '<td class="mono">'+esc(x.member||"—")+'</td>'+resCell+elCell+tinCell+tokCellHtml+cacheCell+totCell+rawCell;
   }else{ // member 弹层：第三列和完成态一致，是会话格（点得进会话历史）
     cols='<td class="dim2" style="white-space:nowrap">'+esc(tm)+'</td><td>'+esc(x.group||"—")+'</td>'+
-      sessCell(x)+resCell+elCell+tinCell+tokCellHtml+cacheCell+totCell;
+      sessCell(x)+resCell+elCell+tinCell+tokCellHtml+cacheCell+totCell+rawCell;
   }
   var h='<tr class="logrow live'+(canopen?" canopen":"")+(open?" open":"")+'" data-live-id="'+esc(x.id)+'"'+
     (canopen?' data-act="liveopen" data-lid="'+esc(x.id)+'" title="点开看这一次内部过了哪些模型、为什么换人"':'')+'>'+
@@ -1770,11 +1931,12 @@ function logCardHtml(){
      '<th class="num tokio" title="这次请求发给上游的输入 token（上游报的，不估算；含缓存命中的部分）">输入</th>'+
      '<th class="num tokio" title="这次请求上游吐出的输出 token（含思考）">输出</th>'+
      '<th class="num tokio" title="这次输入里有多少 token 是从上游缓存读的（上游报的，不估算）">缓存</th>'+
-     '<th class="num" title="这次请求一共花了多少 token（上游报的合计；没报就按输入+输出算）">合计</th></tr>';
+     '<th class="num" title="这次请求一共花了多少 token（上游报的合计；没报就按输入+输出算）">合计</th>'+
+     '<th>原始回复</th></tr>';
   // 进行中的调用单独装一个 tbody：后端每 1~2 秒推一次，只重绘这一块，
   // 已完成的行（走 5 秒轮询、参与分页）不受影响。位置固定在表头下面、永不翻页。
   h+='<tbody data-live="1" data-lvmode="main"></tbody>';
-  if(!lp.rows.length && !Live.rows.length) h+='<tr><td colspan="10" class="dim" style="padding:16px 12px">还没有调用</td></tr>';
+  if(!lp.rows.length && !Live.rows.length) h+='<tr><td colspan="11" class="dim" style="padding:16px 12px">还没有调用</td></tr>';
   lp.rows.forEach(function(x,ri){
     var okk=(x.ok===true)||(x.ok==null&&(x.result==="成功"||x.result==="成功（已裁剪重试）"));
     var m=logMeta(x);
@@ -1794,6 +1956,7 @@ function logCardHtml(){
        tokCell(tk&&tk.tout,"tokio",x,"输出",estOut)+
        tokCell(tk&&tk.cache,"tokio",x,"缓存命中",false,tokCacheWhy(x))+
        tokCell(tk&&tk.tot,"tot",x,"合计")+
+       rawBtnHtml(x)+
        '</tr>';
     if(open) h+=attemptsRow(x);
   });
@@ -4154,6 +4317,9 @@ document.addEventListener("click", async function(ev){
 
   if(act==="member-history"){ openMemberHistory(b.dataset.member); return; }
   if(act==="session-history"){ openSessionHistory(b.dataset.sess); return; }
+  if(act==="rawview"){ openRawView(b.dataset.rid); return; }
+  if(act==="raw-close"){ closeRawView(); return; }
+  if(act==="raw-copy"){ rawCopy(); return; }
   if(act==="mhist-close"){ if(S.mhist) closeMhist(); return; }
   if(act==="mhist-page"){
     if(!S.mhist) return;
