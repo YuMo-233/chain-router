@@ -1615,7 +1615,7 @@ function attemptsRow(x, lp){
   var seen={}, mcount=0;
   list.forEach(function(a){ if(a.member&&!seen[a.member]){ seen[a.member]=1; mcount++; } });
   var extra = list.length>mcount ? ("，共打了 "+list.length+" 次") : "";
-  var h='<tr class="logdetail"><td colspan="12"><div class="attbox">'+
+  var h='<tr class="logdetail"><td colspan="11"><div class="attbox">'+
         '<div class="atth">这次请求内部试了 '+mcount+' 个'+extra+'（从上往下按先后顺序）</div>';
   list.forEach(function(a,i){
     var cls = a.skip ? "dim2" : (a.ok ? "ok" : "bad");

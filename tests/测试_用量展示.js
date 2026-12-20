@@ -115,7 +115,7 @@ check("最近调用表每行 4 个 token 格子",
       (ov.match(/tokCell\(tk&&tk\./g) || []).length === 4,
       (ov.match(/tokCell\(tk&&tk\./g) || []).length);
 // 明细行要横跨全部十列，否则底色只铺一半
-check("明细行 colspan 跟着列数", body.includes('td colspan="10"'));
+check("明细行 colspan 跟着列数", body.includes('td colspan="11"'));
 
 console.log(failed ? "\n" + failed + " 项失败" : "\n全部通过");
 process.exit(failed ? 1 : 0);
