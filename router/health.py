@@ -273,6 +273,46 @@ def affinity_yield(members, warm, snap=None):
     return False
 
 
+def order_by_balance(members, cfg=None, group=None, warm=None):
+    """均衡负载重排（只在组的 balance 开关打开时由 chat() 调用；关着不走这里，
+    原配置顺序一字不动——ADR 0002）。
+
+    四档，档内稳定（并列保持进来时的顺序，即配置顺序，靠前先）：
+      0 置顶成员最前——手动指定压过均衡；
+      1 本会话亲和钉着的成员（若没被降权）——保缓存、会话内粘住；
+      2 其余成员按负载率升序：负载率＝在跑数÷并发上限；cap=0（无限并发）
+        按在跑数计（在跑÷1），不特殊优待；
+      3 被降权的成员最后——排除出均衡候选，仅当全组只剩它们才轮到。
+
+    只决定先试谁：成员是否真的能用（冷却、并发满）仍由 acquire 硬挡，
+    这里不替它把关；满/冷却的成员照样能被排在前面，只是敲不动。
+    """
+    if not members:
+        return list(members)
+    pinned = set()
+    if group:
+        now = time.time()
+        with PINS_LOCK:
+            p = PINS.get(group)
+            if p and p["until"] > now and p["member"] in members:
+                pinned.add(p["member"])
+
+    def bucket(m):
+        if m in pinned:
+            return 0
+        if HEALTH.demote_left(m) > 0:
+            return 3
+        if m == warm:
+            return 1
+        return 2
+
+    def load(m):
+        cap = concur_cap(m, cfg)
+        return HEALTH.inflight_of(m) / float(cap if cap > 0 else 1)
+
+    return sorted(members, key=lambda m: (bucket(m), load(m)))
+
+
 def order_by_demote(members):
     """把刚抖过的成员挪到队尾。稳定的保持原来的顺序（排序要稳，不然
     配置里精心排的顺序每 5 秒就变一次，人根本记不住谁是谁）。"""

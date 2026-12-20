@@ -375,6 +375,18 @@ def group_exposed(cfg, group):
     return bool(gi.get("expose", True))
 
 
+def group_balance(cfg, group):
+    """这个组是否打开均衡负载。按组配置存在 system_inject_by_chain（组嘱咐/暴露
+    也存那儿），默认 false=不均衡，完全保持原配置顺序（ADR 0002：先榨上方
+    免费额度）。打开后只在「没满、能接活」的成员里挑负载率最低的先试；
+    并发上限仍由 acquire 硬挡，均衡只决定先试谁。"""
+    sib = (cfg or {}).get("system_inject_by_chain")
+    gi = sib.get(group) if isinstance(sib, dict) else None
+    if not isinstance(gi, dict):
+        return False
+    return bool(gi.get("balance", False))
+
+
 class AmbiguousGroup(Exception):
     """一个名字同时对得上好几个组：不能瞎猜，要让调用方看到候选。"""
     def __init__(self, name, names):
