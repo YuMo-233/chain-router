@@ -856,6 +856,9 @@ def public_config():
         "demote_seconds": demote_seconds(CONFIG),
         "inline_retry": inline_retry_policy(CONFIG)[0],
         "inline_retry_wait": int(inline_retry_policy(CONFIG)[1]),
+        # 软失败连续计数阈值与窗口：下发 clamp 后的实际生效值，页面才不会出现 null
+        "soft_fail_streak": soft_fail_streak(CONFIG),
+        "soft_streak_window": soft_streak_window(CONFIG),
         # 每个成员的耐心值（只配过的下发，没配的吃全局默认；页面按"缺省"显示）
         "timeout_by_member": {m: dict(v) for m, v in
                               (CONFIG.get("timeout_by_member") or {}).items()
