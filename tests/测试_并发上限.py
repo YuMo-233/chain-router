@@ -210,5 +210,40 @@ check("全部停用 → 0/False/0",
       == {"cap": 0, "unlimited": False, "inflight": 0},
       gc([{"disabled": True, "concur": {"cap": 8, "inflight": 8}}]))
 
+
+# ---------------------------------------------------------------- 10 冷却成员不计入组并发合计
+# 郁酱那条口径：冷却（红，left>0）和暂让/避让（黄，avoid）此刻都不接请求，
+# 「总并发上限」要把它们排除掉；只降权排队尾（demote>0 而 left==0）的照旧计入。
+rows3 = [
+    {"id": "p/a", "left": 0,   "concur": {"cap": 8, "inflight": 1}},
+    {"id": "p/b", "left": 120, "concur": {"cap": 8, "inflight": 0}},   # 红色冷却
+    {"id": "p/c", "left": 5,   "avoid": True, "concur": {"cap": 4, "inflight": 0}},  # 黄色暂让/避让
+    {"id": "p/d", "left": 0,   "demote": 60, "concur": {"cap": 2, "inflight": 0}},   # 只排队尾，能接请求
+]
+check("冷却/暂让成员不计入合计（cap=8+2=10），降权排队尾的计入",
+      gc(rows3) == {"cap": 10, "unlimited": False, "inflight": 1}, gc(rows3))
+check("冷却中的「不限」成员也不再判成 unlimited",
+      gc([{"left": 30, "concur": {"cap": 0, "inflight": 0}},
+          {"left": 0,  "concur": {"cap": 6, "inflight": 0}}])
+      == {"cap": 6, "unlimited": False, "inflight": 0},
+      gc([{"left": 30, "concur": {"cap": 0, "inflight": 0}},
+          {"left": 0,  "concur": {"cap": 6, "inflight": 0}}]))
+check("冷却中的「不限」成员仍能把组判成 unlimited",
+      gc([{"left": 0, "concur": {"cap": 6, "inflight": 0}},
+          {"left": 0, "concur": {"cap": 0, "inflight": 0}}])
+      == {"cap": 6, "unlimited": True, "inflight": 0},
+      gc([{"left": 0, "concur": {"cap": 6, "inflight": 0}},
+          {"left": 0, "concur": {"cap": 0, "inflight": 0}}]))
+check("全组都在冷却 → 0/False/0（跟全停用一样空）",
+      gc([{"left": 9, "concur": {"cap": 8, "inflight": 3}},
+          {"left": 1, "concur": {"cap": 2, "inflight": 1}}])
+      == {"cap": 0, "unlimited": False, "inflight": 0},
+      gc([{"left": 9, "concur": {"cap": 8, "inflight": 3}},
+          {"left": 1, "concur": {"cap": 2, "inflight": 1}}]))
+check("没有 left 字段（老行）不受影响，行为跟以前一致",
+      gc([{"concur": {"cap": 8, "inflight": 1}}, {"concur": {"cap": 8, "inflight": 2}}])
+      == {"cap": 16, "unlimited": False, "inflight": 3},
+      gc([{"concur": {"cap": 8, "inflight": 1}}, {"concur": {"cap": 8, "inflight": 2}}]))
+
 print("\n失败 %d 项" % len(fails))
 sys.exit(1 if fails else 0)

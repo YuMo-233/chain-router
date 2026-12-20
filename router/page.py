@@ -3058,7 +3058,9 @@ function concurTag(m){
   return '<span class="'+cls+'" title="'+esc(tip)+'">'+esc(label)+'</span>';
 }
 /* 组卡片的并发徽标：数字是后端算好的各成员上限合计（只显示，不是组级限流）。
-   和成员徽标一样，跑满（每个未停用成员都 inflight>=cap 且 cap>0）时变黄。 */
+   和成员徽标同口径：停用的、以及正在冷却/暂让（left>0）的成员此刻一个请求都不接，
+   都不算进合计；只是降权排队尾（demote>0 而 left==0）的成员照旧算（排队尾也是队里）。
+   和成员徽标一样，跑满（每个计入的成员都 inflight>=cap 且 cap>0）时变黄。 */
 function groupOf(g){
   var gs=(S.state&&S.state.groups)||[];
   for(var i=0;i<gs.length;i++){ if(gs[i].name===g) return gs[i]; }
@@ -3070,7 +3072,11 @@ function groupConcurInfo(g){
   var inf=parseInt(cc.inflight,10)||0;
   var cap=parseInt(cc.cap,10)||0;
   var unl=!!cc.unlimited;
-  var live=(grp&&grp.members?grp.members:[]).filter(function(x){ return !x.disabled; });
+  var all=(grp&&grp.members?grp.members:[]).filter(function(x){ return !x.disabled; });
+  var leftOf=function(x){ return parseInt(x.left,10)||0; };
+  // 冷却（红）和暂让/避让（黄）都算「此刻不接请求」，不计入合计；降权排队尾的照旧算
+  var cold=all.filter(function(x){ return leftOf(x)>0; });
+  var live=all.filter(function(x){ return leftOf(x)<=0; });
   // 有成员不限时"组上限"这个概念不成立，也就谈不上跑满
   var full=!unl&&cap>0&&live.length>0&&live.every(function(x){
     var c=parseInt((x.concur||{}).cap,10)||0;
@@ -3084,16 +3090,20 @@ function groupConcurInfo(g){
     return (x.display||x.id||"")+" "+i2+"/"+(c>0?c:"不限");
   }).join("\n");
   tip+=(tip?"\n":"")+"这是各成员上限的合计，不是组级限流";
+  if(cold.length){
+    tip+="\n已排除冷却/暂让成员 "+cold.length+" 个（此刻不接请求）："+
+      cold.map(function(x){ return (x.display||x.id||"")+"（冷却 "+leftOf(x)+" 秒）"; }).join("、");
+  }
   return {cls:full?"tag warn":"tag plain", text:text, title:tip};
 }
 function groupConcurHtml(g){
   var i=groupConcurInfo(g);
   return '<span class="'+i.cls+'" data-gconcur="'+esc(g)+'" title="'+esc(i.title)+'">'+esc(i.text)+'</span>';
 }
-/* 子组那一格的并发上限：直接取现成组并发统计（就是该组所有成员上限合计），不另写计算 */
+/* 子组那一格的并发上限：直接取现成组并发统计（就是该组计入成员的上限合计），不另写计算 */
 function subConcurHtml(sub){
   var i=groupConcurInfo(sub);
-  return '<span class="'+i.cls+'" data-sconcur="'+esc(sub)+'" title="这一格是子组，它的并发上限 = 组「'+esc(sub)+'」所有成员的并发上限合计。\n'+esc(i.title)+'">'+esc(i.text)+'</span>';
+  return '<span class="'+i.cls+'" data-sconcur="'+esc(sub)+'" title="这一格是子组，它的并发上限 = 组「'+esc(sub)+'」计入成员（排除停用/冷却/暂让）的并发上限合计。\n'+esc(i.title)+'">'+esc(i.text)+'</span>';
 }
 /* 组卡片头不在轮询重绘的分区里（只换 .card-b），所以刷新要单独戳一下 */
 function refreshGroupConcur(g){
@@ -3108,7 +3118,7 @@ function refreshGroupConcur(g){
   card.querySelectorAll("[data-sconcur]").forEach(function(el){
     var sub=el.getAttribute("data-sconcur");
     var ii=groupConcurInfo(sub);
-    el.className=ii.cls; el.textContent=ii.text; el.title="这一格是子组，它的并发上限 = 组「"+sub+"」所有成员的并发上限合计。\n"+ii.title;
+    el.className=ii.cls; el.textContent=ii.text; el.title="这一格是子组，它的并发上限 = 组「"+sub+"」计入成员（排除停用/冷却/暂让）的并发上限合计。\n"+ii.title;
   });
 }
 /* 成员行只显示一个读数：真实采样优先，没有才用手动测的。

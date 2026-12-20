@@ -225,14 +225,17 @@ def group_concur(rows):
     """组的并发汇总（只给页面显示，不改请求循环、不做组级限流）。
 
     rows 是 state_json 已经算好的成员行，里面的 concur 直接拿来用，不重算一遍。
-    停用的成员不算；一个未停用成员都没有时就是空的 0/False/0。
+    停用、以及正在冷却/暂让（left>0，含红色「冷却」与黄色「暂让/避让」）的成员都不算——
+    它们此刻一个请求都不接，算进上限只会让「总并发上限」虚高。
+    只降权排队尾（demote>0 而 left==0）的成员照旧计入：排队尾也是队里，还能接请求。
+    一个要算的成员都没有时就是空的 0/False/0。
     """
     cap = 0
     unlimited = False
     inflight = 0
     for r in rows or []:
-        if r.get("disabled"):
-            continue
+        if r.get("disabled") or int(r.get("left") or 0) > 0:
+            continue        # 停用/冷却/暂让的成员此刻不接请求，不计入组并发
         cc = r.get("concur") or {}
         inflight += int(cc.get("inflight") or 0)
         c = int(cc.get("cap") or 0)
