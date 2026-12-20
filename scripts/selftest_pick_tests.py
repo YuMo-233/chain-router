@@ -17,8 +17,8 @@ PICK = os.path.join(HERE, "pick_tests.py")
 PY = sys.executable
 
 
-def run(changed, diff="", prev_green=False):
-    """调用 pick_tests.py，返回 (mode, filters, reason)。"""
+def run(changed, diff="", prev_green=False, env_gaps=None):
+    """调用 pick_tests.py，返回 (mode, filters, reason, skipped)。"""
     with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False,
                                      encoding="utf-8") as fh:
         fh.write(diff)
@@ -31,13 +31,17 @@ def run(changed, diff="", prev_green=False):
                 "--json"]
         for c in changed:
             argv += ["--changed-file", c]
+        env = dict(os.environ)
+        if env_gaps is not None:
+            env["PICK_TESTS_ENV_GAPS"] = env_gaps
         proc = subprocess.run(argv, capture_output=True, text=True,
-                              encoding="utf-8", cwd=ROOT)
+                              encoding="utf-8", cwd=ROOT, env=env)
         if proc.returncode != 0:
             raise SystemExit("pick_tests.py 退出码 %s\n%s" % (proc.returncode, proc.stderr))
         import json
         data = json.loads(proc.stdout)
-        return data["mode"], data["filters"], data["reason"]
+        return (data["mode"], data["filters"], data["reason"],
+                data.get("skipped", []))
     finally:
         os.unlink(patch)
 
@@ -64,7 +68,7 @@ FAILS = []
 
 
 def check(name, got, want_mode, want_filter_rule=None):
-    mode, filters, reason = got
+    mode, filters, reason, skipped = got
     ok = mode == want_mode
     detail = "mode=%s reason=%s" % (mode, reason)
     if want_filter_rule and not want_filter_rule(filters):
@@ -79,7 +83,8 @@ def check(name, got, want_mode, want_filter_rule=None):
 def main():
     # 仓库真实文件先确认存在，避免用例跟着文件改名悄悄失效
     for path in ["router/page.py", "router/config.py", "router/core.py",
-                 "router/speed.py", "chain_router.py", "tests/_run_all.py"]:
+                 "router/speed.py", "chain_router.py", "tests/_run_all.py",
+                 "tests/测试_常驻壳.py", "tests/测试_重启.py"]:
         if not os.path.exists(os.path.join(ROOT, path)):
             raise SystemExit("仓库缺少 %s，自测前提不成立" % path)
 
@@ -118,6 +123,34 @@ def main():
     check("直接改某个测试 -> 只跑它",
           run(["tests/测试_子组嵌套.py"]), "filters",
           lambda f: f == ["测试_子组嵌套"])
+
+    # ⑥ 环境能力缺口：用 PICK_TESTS_ENV_GAPS 强制指定，不依赖跑自测的这台机器
+    env_tests = sorted(p for p in os.listdir(os.path.join(ROOT, "tests"))
+                       if p.startswith("测试_") and p.endswith((".py", ".js")))
+    env_two = {"测试_常驻壳", "测试_重启"}
+    check("环境无缺口时 full -> filters 为空（运行器照常全跑）",
+          run(["router/config.py"], env_gaps="none"), "full",
+          lambda f: f == [])
+    check("缺 wmic/GBK 时 full -> 只剔掉那两个环境测试",
+          run(["router/config.py"], env_gaps="wmic,gbk936"), "full",
+          lambda f: len(f) == len(env_tests) - 2 and not (set(f) & env_two))
+    check("直接改环境剔除的测试 + 有缺口 -> skip",
+          run(["tests/测试_常驻壳.py"], env_gaps="wmic,gbk936"), "skip")
+    check("直接改环境剔除的测试 + 无缺口 -> 照常只跑它",
+          run(["tests/测试_常驻壳.py"], env_gaps="none"), "filters",
+          lambda f: f == ["测试_常驻壳"])
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "pick_tests_envprobe", os.path.join(HERE, "pick_tests.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    gaps = mod.detect_env_gaps()
+    ok = set(gaps) == {"wmic", "gbk936"} and all(
+        isinstance(v, bool) for v in gaps.values())
+    print("%-58s %s" % ("真机检测返回 wmic/gbk936 两个布尔键", "PASS" if ok else "FAIL"))
+    print("      gaps=%s" % gaps)
+    if not ok:
+        FAILS.append("真机检测返回 wmic/gbk936 两个布尔键")
 
     # 边界：改动清单为空 -> skip
     check("空改动 -> skip", run([]), "skip")

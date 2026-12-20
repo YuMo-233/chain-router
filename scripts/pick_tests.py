@@ -7,6 +7,7 @@
   ④ 碰公共基础层（全局配置/常量/工具库/公共数据模型与协议/构建脚本/tests/_run_all.py）
                                                  → full（无条件全量）
   ⑤ 其余按改动模块映射到对应测试文件名关键词      → filters
+  ⑥ 当前环境跑不了的测试（缺 wmic / ANSI 代码页不是 936）→ 从范围里剔除并注明原因
 
 映射不是手填表：模块清单、导入图、反向依赖闭包、UI 判定、测试引用关系
 全部在运行时从仓库实际文件扫描算出来，仓库加文件/改名不会漂移。
@@ -16,7 +17,7 @@
   git diff --name-only origin/main...HEAD | python scripts/pick_tests.py --changed-file-from - --json
   python scripts/pick_tests.py --changed-file router/server.py --diff-file d.patch --prev-green 1
 
-输出 mode：skip / full / filters，filters 可直接给 tests/_run_all.py 当位置参数。
+输出 mode：skip / full / filters，filters 可直接给 tests/_run_all.py 当位置参数；skipped 是当前环境跑不了的测试及原因。
 """
 
 from __future__ import annotations
@@ -24,7 +25,9 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -203,7 +206,77 @@ def diff_touched_files(diff_text: str) -> dict:
     return files
 
 
-def decide(root: Path, changed: list, diff_text: str = "", prev_green: bool = False) -> dict:
+# ---- ⑥ 环境能力缺口 ------------------------------------------------------------
+# 新版 Windows 镜像已移除 wmic，英文系统的 ANSI 代码页不是 936(GBK)。本仓的进程枚举/
+# GBK 日志解码用例只在中国区 Windows 上通过（实测：GitHub windows-latest 上 测试_常驻壳 /
+# 测试_重启 稳定失败，根因是 WinError 2 与 cp1252 把 GBK 解成乱码）。
+# 哪些测试依赖哪种能力不手填：扫描测试源码特征算出来。
+WMIC_USE = re.compile(r"wmic|find_instances|_list_processes")
+GBK_BUILD = re.compile(r"""encode\(\s*['"]gbk['"]""", re.IGNORECASE)
+GAP_REASONS = {
+    "wmic": "wmic 已被新版 Windows 镜像移除，进程枚举类测试跑不了",
+    "gbk936": "ANSI 代码页不是 936(GBK)，GBK 日志解码用例会误判",
+}
+
+
+def _ansi_codepage():
+    """Windows ANSI 代码页（936=GBK，1252=西欧等）；非 Windows 或取不到时返回 None。"""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        return int(ctypes.windll.kernel32.GetACP())
+    except Exception:
+        return None
+
+
+def detect_env_gaps() -> dict:
+    """本机环境能力缺口：{"wmic": 缺?, "gbk936": 缺?}，True 表示缺。
+    自测可用环境变量 PICK_TESTS_ENV_GAPS 强制指定（none 表示都不缺，或逗号分隔的缺口名）。"""
+    forced = os.environ.get("PICK_TESTS_ENV_GAPS")
+    if forced is not None:
+        forced = forced.strip().lower()
+        if forced in {"", "none", "0"}:
+            return {"wmic": False, "gbk936": False}
+        want = {k.strip() for k in forced.split(",") if k.strip()}
+        return {k: (k in want) for k in ("wmic", "gbk936")}
+    return {
+        "wmic": shutil.which("wmic") is None,
+        "gbk936": os.name == "nt" and _ansi_codepage() not in (None, 936),
+    }
+
+
+def env_dependent_tests(root: Path) -> dict:
+    """测试文件 stem -> 它依赖的环境能力集合；按测试源码特征扫描，不手填清单。"""
+    need = {}
+    for t in discover_tests(root):
+        try:
+            text = t.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        hits = set()
+        if WMIC_USE.search(text):
+            hits.add("wmic")
+        if GBK_BUILD.search(text):
+            hits.add("gbk936")
+        if hits:
+            need[t.stem] = hits
+    return need
+
+
+def env_skips(root: Path, gaps: dict) -> list:
+    """当前环境跑不了的测试：[{"file", "missing", "reason"}]。"""
+    out = []
+    for stem, hits in sorted(env_dependent_tests(root).items()):
+        missing = sorted(k for k in hits if gaps.get(k))
+        if missing:
+            out.append({"file": stem, "missing": missing,
+                        "reason": "；".join(GAP_REASONS[k] for k in missing)})
+    return out
+
+
+def decide(root: Path, changed: list, diff_text: str = "", prev_green: bool = False,
+           env: dict = None) -> dict:
     root = Path(root)
     modules = discover_modules(root)
     graph = import_graph(modules)
@@ -212,10 +285,34 @@ def decide(root: Path, changed: list, diff_text: str = "", prev_green: bool = Fa
     changed = [_norm(c) for c in changed if _norm(c)]
     detail = {"changed": changed, "modules": [], "ui": [], "foundation": [], "unknown": []}
 
+    # ⑥ 先算出当前环境跑不了的测试，任何返回结果都统一从范围里剔除
+    gaps = env if env is not None else detect_env_gaps()
+    skips = env_skips(root, gaps)
+    skip_stems = {s["file"] for s in skips}
+
     def out(mode, reason, filters=None, **extra):
         result = {"mode": mode, "reason": reason, "filters": sorted(set(filters or [])),
+                  "skipped": skips,
                   "details": detail}
         result.update(extra)
+        if result["mode"] != "skip" and skips:
+            if result["mode"] == "full":
+                # full = 跑当前环境能跑的全部：把可跑集合变成 filters 交给运行器
+                result["filters"] = sorted({t.stem for t in tests} - skip_stems)
+                dropped = skips
+            else:
+                dropped = [s for s in skips if s["file"] in result["filters"]]
+                result["filters"] = [f for f in result["filters"]
+                                     if f not in skip_stems]
+            if dropped:
+                names = "、".join(s["file"] for s in dropped)
+                if not result["filters"]:
+                    result["mode"] = "skip"
+                    result["reason"] = ("改动只命中当前环境跑不了的测试（%s），"
+                                        "不跑任何测试" % names)
+                else:
+                    result["reason"] = "%s；剔除当前环境跑不了的测试：%s" % (
+                        reason, names)
         return result
 
     if not changed:
@@ -342,6 +439,8 @@ def main(argv=None) -> int:
     else:
         print("mode: " + result["mode"])
         print("reason: " + result["reason"])
+        for s in result.get("skipped", []):
+            print("skipped: %s（%s）" % (s["file"], s["reason"]))
         if result["filters"]:
             print("filters: " + " ".join(result["filters"]))
     return 0

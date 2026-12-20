@@ -6,6 +6,7 @@
 # 跑的是仓库自带的统一测试运行器，这里不另起一套：
 #   python -I -X utf8 tests/_run_all.py [filters...] [--lang js]
 # 66 个测试文件（56 py + 10 js）由该运行器自己按 测试_* glob 收集。
+# 依赖 wmic / GBK 代码页的测试在当前环境缺能力时由 pick_tests.py ⑥ 自动剔除并打印原因。
 
 name: tests
 
@@ -58,7 +59,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ steps.pipcache.outputs.dir }}
-          key: pip-${{ runner.os }}-py${{ env.PY_VER }}-${{ hashFiles('requirements.txt') }}
+          key: pip-${{ runner.os }}-py${{ env.PY_VER }}-${{ hashFiles('requirements.txt') }}-${{ hashFiles('tests/_run_all.py') }}
           restore-keys: |
             pip-${{ runner.os }}-py${{ env.PY_VER }}-
 
@@ -68,7 +69,7 @@ jobs:
         with:
           path: |
             **/__pycache__
-          key: pyc-${{ runner.os }}-py${{ env.PY_VER }}-${{ hashFiles('requirements.txt') }}
+          key: pyc-${{ runner.os }}-py${{ env.PY_VER }}-${{ hashFiles('requirements.txt') }}-${{ hashFiles('tests/_run_all.py') }}
           restore-keys: |
             pyc-${{ runner.os }}-py${{ env.PY_VER }}-
 
@@ -148,6 +149,7 @@ jobs:
           Write-Host "mode=$($scope.mode)"
           Write-Host "reason=$($scope.reason)"
           if ($scope.filters) { Write-Host "filters=$($scope.filters -join ' ')" }
+          foreach ($s in @($scope.skipped)) { if ($s) { Write-Host "SKIP $($s.file)：$($s.reason)" } }
 
       - name: run tests
         shell: pwsh
@@ -157,10 +159,11 @@ jobs:
             Write-Host "##[notice] 不跑测试：$($scope.reason)"
             return
           }
-          if ($scope.mode -eq 'full') {
-            python -I -X utf8 tests/_run_all.py
-          } else {
+          # full 且无环境缺口时 filters 为空 -> 照常全跑；有缺口时 filters 是「当前环境可跑的全部」
+          if ($scope.filters) {
             python -I -X utf8 tests/_run_all.py @($scope.filters)
+          } else {
+            python -I -X utf8 tests/_run_all.py
           }
 
       - name: upload test log on failure
