@@ -1672,7 +1672,8 @@ function liveRowHtml(x, mode){
   var tinCell='<td class="num tokio"><span class="dim2" title="输入用量上游跑完才报，进行中不估算">—</span></td>';
   var cacheCell='<td class="num tokio"><span class="dim2">—</span></td>';
   var totCell='<td class="num"><span class="dim2">—</span></td>';
-  var resCell='<td><span class="tag livetag">'+okTag+'</span>'+badge+'</td>';
+  var resCell='<td><span class="tag livetag">'+okTag+'</span>'+badge+
+    (mode==="main"?' <button class="btn sm danger" data-act="livecut" data-lid="'+esc(x.id)+'" title="切断这次调用：网关立刻停上游，客户端收到干净的错误；这是人叫停，不算模型失败">切断</button>':'')+'</td>';
   // 进行中的行还没有原始回复（调用落账时才存盘）：显示破折号，说清「结束后才能看」
   var rawCell='<td><span class="dim2" title="原始回复在调用结束后才能看">—</span></td>';
   var elCell='<td class="num dim2" data-lv="el">'+elHtml+'</td>';
@@ -2646,6 +2647,9 @@ function viewSettings(){
       '<b>兼容</b>：思考包成 &lt;think&gt;…&lt;/think&gt; 混进正文——给只认正文的客户端。'+
       '带工具的请求（agent 类）始终会回传历史思考，工具循环不受影响。'+
       '高级项（思考字段名 / 历史思考回传）改 config.json 可调，平时不用动。</div></div>'+
+    '<div class="swrow"><div class="txt"><b>思考打转防范</b><span>思考陷入死循环时自动切断，同成员重试一次；也能在「进行中的调用」手动切断</span></div>'+
+      '<label class="sw"><input type="checkbox" '+P("loop_guard")+' '+(c.loop_guard?"checked":"")+'><i></i></label></div>'+
+    row("重复阈值","同一段思考原样/近原样连续重复到这个次数才判打转（默认 3，范围 2~12）；正常长思考不会被碰","loop_repeat_threshold","次")+
   '</div></div>';
 
   var cd=c.cooldown||{};
@@ -4345,6 +4349,24 @@ document.addEventListener("click", async function(ev){
     // 别走 Zones.update("logcard")：手风琴展开态存在 Live 里、不在 logCardHtml
     // 生成的字符串里，那张表 HTML 没变会被去重跳过、白刷一次。直接让 fill 按新签名重画 tbody。
     Live.fill(); Live.tick();
+    return;
+  }
+  if(act==="livecut"){
+    // 手动切断（Item 518）：让网关把这条进行中的调用停掉。防重复点：
+    // 点完置灰改文案；调用已结束（行已刷新消失）就什么都不做。
+    var lid=b.dataset.lid||"";
+    if(!lid||b.dataset.lidcut) return;
+    b.dataset.lidcut="1";
+    var oldTxt=b.textContent; b.disabled=true; b.textContent="切断中…";
+    try{
+      var rr=await fetch("/_live_cut",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({id:lid})});
+      var dd=await rr.json();
+      if(dd.ok) toast("已切断这条调用","ok");
+      else{ toast((dd.errors&&dd.errors[0])||"切断失败","bad"); b.dataset.lidcut=""; b.disabled=false; b.textContent=oldTxt; }
+    }catch(e){
+      toast("切断失败："+e,"bad"); b.dataset.lidcut=""; b.disabled=false; b.textContent=oldTxt;
+    }
     return;
   }
 
