@@ -69,6 +69,18 @@ def _blocks_close(run, unit, k, L):
     return True
 
 
+def _min_period(s):
+    """字符串的最小周期长（整个串是某个长度为 p 的片段的整数次重复）。
+    平凡情形返回 len(s) 本身。用来排除「单字刷屏」这类假重复：
+    「思」×2718 在 L=32 下也能凑出 32 字的同块，但它的最小周期是 1，
+    不是真的一段话在打转。"""
+    n = len(s)
+    for p in range(1, n // 2 + 1):
+        if n % p == 0 and s[:p] * (n // p) == s:
+            return p
+    return n
+
+
 def tail_loop_unit(tail_norm, threshold=DEFAULT_THRESHOLD):
     """文本的尾部是不是「某单元连续重复 threshold 次」。
 
@@ -90,6 +102,10 @@ def tail_loop_unit(tail_norm, threshold=DEFAULT_THRESHOLD):
         run = tail_norm[-kL:]
         unit = run[:L]
         if _blocks_close(run, unit, k, L):
+            # 单元本身得是一段真话（最小周期 ≥ MIN_UNIT），不是单字/短词的
+            # 无脑循环凑出来的同块——「只认明显重复」的口径在这里落第二道闸。
+            if _min_period(unit) < MIN_UNIT:
+                continue
             return unit, k
     return None
 
