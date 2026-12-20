@@ -149,6 +149,7 @@ def save(call_id, meta, capture):
         if v is not None:
             doc[k] = v
     view = capture.view()
+    doc["size"] = capture.size
     doc["segments"] = view["segments"]
     doc["truncated"] = view["truncated"]
     doc["dropped"] = view["dropped"]
