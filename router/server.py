@@ -2530,6 +2530,13 @@ class Handler(BaseHTTPRequestHandler):
             # 保险丝只在「派发 / 读上游」时走表：排队等成员自己好不算在内——
             # 客户端还在、成员过会儿就会解冻，这时候把请求判死没有意义。
             # 整组总时限（chain_timeout>0）是用户明说的上限，照常算。
+            # 思考打转（Item 518）：这一轮的失败全是打转切断时，等冷却没有意义
+            # ——模型思考是坏的，不是抖动。不等位，直接失败给打转口径。
+            loop_all_wait = bool(self.attempts) and fired and all(
+                (a.get("why") or "") == loopguard.LOOP_CUT_REASON
+                for a in self.attempts if not a.get("ok") and not a.get("skip"))
+            if loop_all_wait:
+                break
             fuse_mode = getattr(self, "deadline_kind", "") == "保险丝"
             wait_s, why = HEALTH.wait_plan(
                 members, None if fuse_mode else self.deadline, dead_set)
@@ -2710,12 +2717,19 @@ class Handler(BaseHTTPRequestHandler):
         t0 = time.time()          # 自动测速：请求真正发出的时刻
         with upstream(member, body, False,
                       budget=self.budget(), cfg=cfg) as resp:
-            # 手动切断（Item 518）：非流式靠关连接把阻塞读打断
+            # 手动切断（Item 518）：非流式靠关连接把阻塞读打断。
+            # 注意关的是底层 socket 而不是 resp：resp.close() 要拿读文件锁，
+            # 读线程正阻塞在 readline 上时锁不放，这个回调就会把设置页的请求
+            # 一起挂住（Windows 上实测阻塞到读超时）。sock.close() 立刻返回，
+            # 阻塞读靠读超时兜底醒来后走切断收尾。
             def _cut_abort(r=resp):
                 try:
-                    r.close()
+                    r.fp.raw._sock.close()
                 except Exception:
-                    pass
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
             live_cut_attach(getattr(self, "live_id", None), _cut_abort)
             ctype = resp.headers.get("Content-Type") or ""
             # 非流式是一口气把整个回答吐出来的，生成期间上游一个字节都不发是正常的
@@ -3227,12 +3241,17 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=keep_stream_alive, daemon=True, name="sse-heartbeat").start()
         try:
             resp = upstream(member, body, True, budget=self.budget(), cfg=cfg, trace=trace)
-            # 手动切断（Item 518）：关闭动作挂进进行中登记，设置页随时可触发
+            # 手动切断（Item 518）：关闭动作挂进进行中登记，设置页随时可触发。
+            # 关底层 socket 而不是 resp：resp.close() 要拿读文件锁，读线程阻塞
+            # 在 readline 上时锁不放，会把设置页的请求一起挂住（见 try_plain 注释）。
             def _cut_abort(r=resp):
                 try:
-                    r.close()
+                    r.fp.raw._sock.close()
                 except Exception:
-                    pass
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
             live_cut_attach(getattr(self, "live_id", None), _cut_abort)
             read_timeout(resp, wait0)
             while True:
