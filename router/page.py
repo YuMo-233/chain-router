@@ -3325,11 +3325,18 @@ function mdropCloseOpen(){
   var p=document.querySelector("[data-mdrop]:not([hidden])");
   if(p) mdropSet(p.closest("[data-addrow]"), false);
 }
+/* 页面滚动时不关下拉：按各自输入框的新位置重新摆位，模型侧与子组侧都跟着页面一起移动 */
+function mdropRepositionOpen(){
+  var p=document.querySelector("[data-mdrop]:not([hidden])");
+  if(p) mdropPlace(p.closest("[data-addrow]"));
+  var q=document.querySelector("[data-suddrop]:not([hidden])");
+  if(q){ var w=q.closest("[data-subpick]"); if(w) sdropPlace(w); }
+}
 window.addEventListener("scroll", function(ev){
   // 面板自己 overflow:auto：滚轮翻选项、键盘 scrollIntoView 都会在面板里滚，
-  // 这些不能把面板关掉；只有页面/卡片本身的滚动才收起
-  if(ev.target && ev.target.closest && ev.target.closest("[data-mdrop]")) return;
-  mdropCloseOpen();
+  // 这些不算页面滚动；只有页面/卡片本身的滚动才把开着的下拉重新摆位，不关闭
+  if(ev.target && ev.target.closest && (ev.target.closest("[data-mdrop]")||ev.target.closest("[data-suddrop]"))) return;
+  mdropRepositionOpen();
 }, true);
 window.addEventListener("resize", mdropCloseOpen);
 
