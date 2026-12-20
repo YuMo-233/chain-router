@@ -2212,7 +2212,7 @@ function viewChains(){
           '<div class="addblock"><div class="addtitle">加入模型 <span class="sub">选供应商，输入即过滤</span></div>'+
             '<div class="flexrow" style="flex-wrap:wrap" data-addrow="'+esc(g)+'">'+
               '<select class="inp" style="width:130px;flex:none">'+opts+'</select>'+
-              '<div class="mwrap" style="max-width:340px;flex:1">'+
+              '<div class="mwrap" style="flex:none;width:240px;min-width:240px">'+
                 '<input class="inp mono" data-minput="'+esc(g)+'" autocomplete="off" placeholder="点一下列出模型，或直接打字过滤">'+
                 '<div class="mdrop" data-mdrop="'+esc(g)+'" hidden></div>'+
               '</div>'+
@@ -2221,7 +2221,7 @@ function viewChains(){
             '</div></div>'+
           '<div class="addblock"><div class="addtitle">加入子组 <span class="sub">候选常驻，点一下直接挑</span></div>'+
             '<div class="flexrow" style="flex-wrap:wrap" data-subpick="'+esc(g)+'">'+
-              '<div class="mwrap" style="max-width:340px;flex:1">'+
+              '<div class="mwrap" style="flex:none;width:160px;min-width:160px">'+
                 '<input class="inp" data-sudin autocomplete="off" placeholder="搜索组名，点一下直接挑">'+
                 '<div class="mdrop" data-suddrop hidden></div>'+
               '</div>'+
