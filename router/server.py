@@ -2304,6 +2304,17 @@ class Handler(BaseHTTPRequestHandler):
                                                   "ms": int((time.time() - t0) * 1000)})
                             log("%s 思考陷入死循环，已切断，同成员重试一次" % member)
                             continue
+                        if (not ok and getattr(self, "loop_cut", False)
+                                and loop_retries.get(member)):
+                            # 同成员已重试过一次还在打转：不进抖动等待（它不是抖，
+                            # 是病），直接记软故障换下一个成员。
+                            HEALTH.settle(member, False, kind or "other", reason, tok,
+                                          inflight=inf0)
+                            tried.append("%s（%s）" % (member, reason))
+                            self.attempts.append({"member": member, "ok": False,
+                                                  "kind": kind or "other", "why": reason,
+                                                  "ms": int((time.time() - t0) * 1000)})
+                            break
                         if recovery.action in ('wake', 'handoff', 'continue'):
                             # 每次派发都用独立的流解析器。只有已发正文和交付状态跨尝试保留。
                             body = recovery.request_body(body_base)
@@ -2583,6 +2594,11 @@ class Handler(BaseHTTPRequestHandler):
         tried_kinds = [a.get("kind") for a in self.attempts
                        if not a.get("ok") and not a.get("skip")]
         agg = worst_kind(tried_kinds, last_kind)
+        # 思考打转（Item 518）：这一轮失败全是打转切断时，终局直接给打转口径，
+        # 不包成泛泛的「暂时不可用」——这不是抖动，叫用户干等重试没用。
+        loop_all = bool(tried_kinds) and all(
+            (a.get("why") or "") == loopguard.LOOP_CUT_REASON
+            for a in self.attempts if not a.get("ok") and not a.get("skip"))
         if fired and agg and not (timed_out and agg in ("transient", "other")):
             # 软原因（抖动/5xx）又恰好等到时限：那属于「等到头了」，
             # 交给下面的 timed_out 分支说清楚；硬原因（没钱/key/模型/风控）
@@ -2600,6 +2616,9 @@ class Handler(BaseHTTPRequestHandler):
                 extra = {"retry_after": HEALTH.soonest(members) or 3}
                 head = ("组 %s 暂时不可用（上游限流或抖动），请几秒后重试"
                         % group)
+            if loop_all:
+                head = REASONING_LOOP_TEXT
+                extra = None
             return self.fail(KIND_TO_CODE.get(agg, 502), head, tried, extra, agg)
         if timed_out:
             # 等位是被自己的时限（整组时限 / 保险丝）掐断的。这一轮可能一个都
