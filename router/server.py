@@ -1998,9 +1998,11 @@ class Handler(BaseHTTPRequestHandler):
         # 后面，等于置顶失效——有 pin 就不提亲和
         with PINS_LOCK:
             has_pin = group in PINS
+        warm_member = None    # 本会话亲和钉着的成员（均衡负载重排要用；让位时为 None）
         if sess and not has_pin and cfg.get("session_affinity", True):
             warm = take_affinity(sess + "\x00" + group, members, HEALTH)
             if warm:
+                warm_member = warm
                 # 亲和必须让位于优先级：配置顺序里排在 warm 前面的成员（「上方」），
                 # 只要还有一个「当前可用」（不在冷却、不在降权避让），就不能因为
                 # 亲和把 warm 提到队首。否则一旦上方因偶发错误临时冷却、本会话漂到
@@ -2063,8 +2065,13 @@ class Handler(BaseHTTPRequestHandler):
         last_request = None    # 上游说"你这个请求本身不行"时记下来，最后再透给客户端
         self.last_upstream_reason = ""   # 本轮上游原始报错，归一化文案之外另存一份，供 x-router-upstream-reason 头用
         last_kind = ""         # 最后一次失败的类别，决定最后回给客户端的错误形状
+        balance_on = group_balance(cfg, group)
         while True:
             fired = 0
+            # 均衡负载打开的组：每轮（含等位后的回头重扫）都按「置顶 → 亲和 →
+            # 负载率升序 → 降权」重排再逐个试；关着的一行不改走原路径。
+            if balance_on:
+                members = order_by_balance(members, cfg, group, warm=warm_member)
             for i, member in enumerate(members):
                 # 客户端在首字前就断开时，别把这一组剩下的成员挨个敲完——
                 # 敲了要给成员记冷却、写尝试记录，正是「断线收手」要避免的后台空转。

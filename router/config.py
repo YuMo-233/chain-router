@@ -875,8 +875,10 @@ def public_config():
         # placeholder——placeholder 是灰的、点不到，用户没法直接改默认。
         "system_inject": _public_system_inject(),
         # expose（暴露给下游）永远下发：老配置里没这个键就按默认 true 补上，
-        # 页面拿到的每个组都带得上这个开关
-        "system_inject_by_chain": {k: {**dict(v), "expose": bool(v.get("expose", True))}
+        # 页面拿到的每个组都带得上这个开关；balance（均衡负载）同一模板：
+        # 老配置没这个键按默认 false 补上
+        "system_inject_by_chain": {k: {**dict(v), "expose": bool(v.get("expose", True)),
+                                       "balance": bool(v.get("balance", False))}
                                    for k, v in
                                    (CONFIG.get("system_inject_by_chain") or {}).items()
                                    if isinstance(v, dict)},
@@ -1515,6 +1517,10 @@ def config_from_ui(raw, old):
                 # （group_exposed 缺键就是 true），老保存形态一个字节都不变。
                 if "expose" in v:
                     item["expose"] = bool(v.get("expose"))
+                # 均衡负载同一模板：只有提交方给了 balance 才写这个键，
+                # 没给 = 按默认不均衡读（group_balance 缺键就是 false）。
+                if "balance" in v:
+                    item["balance"] = bool(v.get("balance"))
                 sib_out[g] = item
         if sib_out:
             cfg["system_inject_by_chain"] = sib_out
