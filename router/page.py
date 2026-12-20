@@ -2209,11 +2209,11 @@ function viewChains(){
           '<label class="sw"><input type="checkbox" '+P("system_inject_by_chain",g,"on")+' '+((((c.system_inject_by_chain||{})[g]||{}).on)?"checked":"")+'><i></i></label></div>'+
         '<div class="swrow" data-expswrow>'+
           '<div class="txt"><b>暴露给下游</b><span>决定下游拉模型列表时看不看得见这一组。关掉后按正确模型名照样能调；子组引用不受这个开关影响。</span></div>'+
-          '<label class="sw"><input type="checkbox" data-expinput data-group="'+esc(g)+'" '+(exposeOf(g)?"checked":"")+'><i></i></label>'+
+          '<label class="sw"><input type="checkbox" '+P("system_inject_by_chain",g,"expose")+' '+(exposeOf(g)?"checked":"")+'><i></i></label>'+
         '</div>'+
         '<div class="swrow" data-balswrow>'+
           '<div class="txt"><b>均衡负载</b><span>打开后这一组不再优先压排最前、没满的成员能接活的成员，而是挑当下最闲的那个；会话亲和、置顶、降权照旧。关掉保持原来的优先顺序。</span></div>'+
-          '<label class="sw"><input type="checkbox" data-balinput data-group="'+esc(g)+'" '+(balanceOf(g)?"checked":"")+'><i></i></label>'+
+          '<label class="sw"><input type="checkbox" '+P("system_inject_by_chain",g,"balance")+' '+(balanceOf(g)?"checked":"")+'><i></i></label>'+
         '</div>'+
         '<div class="field" style="margin-top:14px"><label>只给这一组的嘱咐</label>'+
           '<textarea class="inp ta sm" '+P("system_inject_by_chain",g,"text")+' maxlength="2000" placeholder="留空则回落全局预设">'+esc(((c.system_inject_by_chain||{})[g]||{}).text||"")+'</textarea>'+
@@ -3931,6 +3931,8 @@ document.addEventListener("input", function(ev){
   var v = el.type==="checkbox" ? el.checked : el.value;
   if(el.dataset.type==="num") v = v==="" ? "" : Number(v);
   setPath(S.cfg, path, v);
+  // 「暴露给下游」是数据驱动的特例：这个开关一拨，就地同步组卡上的状态胶囊和黄色警示条
+  if(path[0]==="system_inject_by_chain" && path[path.length-1]==="expose") syncExpUI(path[1]);
   if(path[0]==="listen_key" && v && S.cfg.listen_key_clear){
     // 口令框重新输入了内容 = 用户反悔了清除操作：撤掉 clear 标记，
     // 否则服务端 clear 优先级最高，新口令会被静默扔掉（文案承诺过可取消）
@@ -4004,25 +4006,6 @@ document.addEventListener("change", function(ev){
     var pr=JSON.parse(el.dataset.path);
     setPath(pr, el.value);
     touch(); render();
-    return;
-  }
-  if(el.dataset&&el.dataset.expinput){
-    var cg=el.dataset.group;
-    var sib0=S.cfg.system_inject_by_chain||(S.cfg.system_inject_by_chain={});
-    var gi0=sib0[cg];
-    if(!gi0||typeof gi0!=="object"){ gi0={}; sib0[cg]=gi0; }
-    gi0.expose=el.checked;
-    touch();
-    syncExpUI(cg);
-    return;
-  }
-  if(el.dataset&&el.dataset.balininput){
-    var cg=el.dataset.group;
-    var sib0=S.cfg.system_inject_by_chain||(S.cfg.system_inject_by_chain={});
-    var gi0=sib0[cg];
-    if(!gi0||typeof gi0!=="object"){ gi0={}; sib0[cg]=gi0; }
-    gi0.balance=el.checked;
-    touch();
     return;
   }
   if(el.dataset&&el.dataset.memdet){
