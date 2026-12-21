@@ -2289,14 +2289,20 @@ class Handler(BaseHTTPRequestHandler):
                             break
                         if (not ok and getattr(self, "loop_cut", False)
                                 and not loop_retries.get(member)
-                                and not self.headers_sent
                                 and not recovery.error
+                                and not recovery.delivered
                                 and not (self.deadline and time.time() > self.deadline)):
-                            # 网关判了思考打转，且客户端还没收到任何字节：
-                            # 这一刀对客户端透明——同成员重试一次；再打转就走
-                            # 下面的软故障换人。
+                            # 网关判了思考打转：这一刀对客户端透明——哪怕
+                            # 已发头（只发过思考帧）也在同一条 SSE 里继续：
+                            # 先剔除毒思考重试同成员一次；再打转就走下面的
+                            # 软故障换人。
                             loop_retries[member] = True
                             self.loop_cut = False
+                            # 重试前剔毒：用刚记入脏档的指纹把历史再洗一遍，
+                            # 与切断思考同源的段落不再发给上游；本轮切断的
+                            # 思考也不经 recovery.thought 拼回重试 body。
+                            loopguard.strip_loop_thinking_from_history(body)
+                            recovery.thought = ''
                             tried.append("%s（思考打转切断，同成员重试）" % member)
                             self.attempts.append({"member": member, "ok": False,
                                                   "kind": "transient",
@@ -2624,8 +2630,10 @@ class Handler(BaseHTTPRequestHandler):
                 head = ("组 %s 暂时不可用（上游限流或抖动），请几秒后重试"
                         % group)
             if loop_all:
-                head = REASONING_LOOP_TEXT
-                extra = None
+                # 死循环口径只进内部排查（attempts 明细仍记 LOOP_CUT_REASON）；
+                # 客户端拿正常人类可读的失败口径，绝不出现「思考死循环」。
+                head = "组 %s 这轮没能给出可用回答，请过一会再试" % group
+                extra = {"retry_after": HEALTH.soonest(members) or 3}
             return self.fail(KIND_TO_CODE.get(agg, 502), head, tried, extra, agg)
         if timed_out:
             # 等位是被自己的时限（整组时限 / 保险丝）掐断的。这一轮可能一个都
@@ -3767,23 +3775,30 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.loop_cut = True
                 msg, code = loopguard.LOOP_CUT_REASON, "reasoning_loop"
-            if not self.headers_sent:
-                # 客户端还没收到任何字节：这一刀对客户端是透明的。
-                # 主循环决定后续（打转→同成员重试一次；手动→整组放弃）。
+            if manual_cut:
+                # 手动切断：保持原样收尾——「被手动切断」是人话，可以给客户端。
+                if not self.headers_sent:
+                    return False, msg, "transient"
+                self.stream_error = {"message": msg, "type": "server_error", "code": code}
+                self.stream_error_kind = "transient"
+                try:
+                    self.write(b"data: " + json.dumps({"error": self.stream_error},
+                                                      ensure_ascii=False).encode("utf-8") + b"\n\n")
+                    self.write(b"data: [DONE]\n\n")
+                except Exception:
+                    pass
+                self.truncated = True
+                return True, '', ''
+            # 自动打转切断（返工口径）：绝不给客户端写「思考死循环」错误帧。
+            # 正文还没发出去时——哪怕已发头、只发过思考帧——都把失败交回
+            # 主循环，在同一条 SSE 里继续：先剔除毒思考重试同成员，还打转
+            # 再换成员。
+            if not saw_content:
                 return False, msg, "transient"
-            # 已发头：不能原地重试，恢复/续写一概不走——切掉的半截流
-            # 不该换个成员续成完整回答。写一条明确错误帧收场。
-            self.stream_error = {"message": (REASONING_LOOP_TEXT if not manual_cut else msg),
-                                 "type": "server_error", "code": code}
-            self.stream_error_kind = "transient"
-            try:
-                self.write(b"data: " + json.dumps({"error": self.stream_error},
-                                                  ensure_ascii=False).encode("utf-8") + b"\n\n")
-                self.write(b"data: [DONE]\n\n")
-            except Exception:
-                pass
-            self.truncated = True
-            return True, '', ''
+            # 正文已发出：原地重试/换人会重说一遍回答，不做；落到下面的
+            # 正常断流收尾，口径是惯用的「内容可能不完整」。清掉打转标志，
+            # 让主循环按正常截断处理（续写/接手）。
+            self.loop_cut = False
         # 工具帧可能一直扣着，这次尝试即使还没开始下发，也要先收齐正文尾巴。
         # 尾巴和续写开头一起去重，实际下发后才计入下一次接手的前缀。
         if frag_on and frag.pending:
@@ -3842,7 +3857,9 @@ class Handler(BaseHTTPRequestHandler):
                 recovery.action = recovery.interrupt(payload, ''.join(d_out) if started else '',
                                                      tool=tool_retry, can_continue=can_continue)
                 if recovery.action != 'stop':
-                    recovery.thought = ''.join(auto_think) if can_continue else ''
+                    # 打转切断落下来的这一趟：切掉的思考是毒，不拼进续写体。
+                    recovery.thought = (''.join(auto_think)
+                                        if (can_continue and not loop_cut) else '')
                     return False, payload['error']['message'], kind
                 if not self.headers_sent:
                     return False, payload['error']['message'], kind
