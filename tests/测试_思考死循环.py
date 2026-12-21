@@ -48,7 +48,10 @@ check("归类 transient 而不是 quota", C.classify_text(LOOP_MSG) == "transien
 check("结构化 code 也认",
       C.kind_from_error_obj({"code": "REASONING_LOOP"}) == "transient",
       C.kind_from_error_obj({"code": "REASONING_LOOP"}))
-check("给客户端的文案收成一句人话", C.clean_reason(LOOP_MSG) == C.REASONING_LOOP_TEXT,
+check("给客户端的文案是类别人话（死循环口径不出客户端）",
+      C.clean_reason(LOOP_MSG) != C.REASONING_LOOP_TEXT
+      and "死循环" not in C.clean_reason(LOOP_MSG)
+      and C.clean_reason(LOOP_MSG) == C.client_error_message("transient"),
       C.clean_reason(LOOP_MSG))
 check("明细清洗保留成员名",
       C.clean_tried(["p_x/loomy/m1（" + LOOP_MSG + "）"]) ==
@@ -192,8 +195,10 @@ try:
     MODE["bad"] = "loop_after_content"
     txt, errs = call("solo")
     check("错误帧不是原文", all("去重率" not in (e.get("message") or "") for e in errs), errs)
-    check("错误帧是一句人话",
-          any((e.get("message") or "") == C.REASONING_LOOP_TEXT for e in errs), errs)
+    check("错误帧是一句人话（类别归一化固定文案）",
+          bool(errs) and all((e.get("message") or "")
+                            == C.client_error_message("transient")
+                            for e in errs), errs)
     check("错误帧 code=reasoning_loop",
           any(e.get("code") == "reasoning_loop" for e in errs), errs)
     check("前面已发的正文照常保留", "先说一句正文" in txt, txt)
