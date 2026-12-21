@@ -119,6 +119,43 @@ def live_end(rid):
         LIVE.pop(rid, None)
 
 
+# ---- 手动切断（Item 518）：设置页「进行中的调用」每行一个「切断」按钮 ----
+# 每条进行中的调用登记一个切断事件；try_stream/try_plain 拿到上游连接后把
+# 关闭动作挂进来，端点 /_live_cut 置事件 + 调关闭，读循环随即退出。
+LIVE_CUTS = {}   # rid -> {"event": threading.Event, "abort": callable|None}
+
+
+def live_cut_reg(rid):
+    if not rid:
+        return None
+    rec = {"event": threading.Event(), "abort": None}
+    with LIVE_LOCK:
+        LIVE_CUTS[rid] = rec
+    return rec
+
+
+def live_cut_attach(rid, abort):
+    with LIVE_LOCK:
+        rec = LIVE_CUTS.get(rid)
+        if rec is not None:
+            rec["abort"] = abort
+
+
+def live_cut_request(rid):
+    """置切断事件并取回 abort 回调。返回 (是否存在, abort|None)。"""
+    with LIVE_LOCK:
+        rec = LIVE_CUTS.get(rid)
+        if rec is None:
+            return False, None
+        rec["event"].set()
+        return True, rec.get("abort")
+
+
+def live_cut_unreg(rid):
+    with LIVE_LOCK:
+        LIVE_CUTS.pop(rid, None)
+
+
 def live_rows():
     """进行中记录的浅拷贝列表，最新开始的在最前。
 

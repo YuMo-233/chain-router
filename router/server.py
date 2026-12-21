@@ -26,6 +26,7 @@ from . import state
 from .core import *
 from .thinking import *
 from . import thinking_shape
+from . import loopguard
 from .recovery import StreamRecovery, TextReplay, ToolBatch
 from .stream_trace import StreamTrace, transport_failure
 from .thinking import _tag_prefix_len, _tag_prefix_len_any, strip_injected_blocks_from_history
@@ -1159,6 +1160,31 @@ class Handler(BaseHTTPRequestHandler):
             "msg": ("已忘掉 %d 个自学值，之后重新学" % n if n
                     else "没有可忘的自学值（手填的不算）")})
 
+    def live_cut_route(self):
+        """手动切断一条进行中的调用（Item 518）。
+
+        事件由 _chat_with_memory_recovery 登记、chat() 主循环消费；abort 回调是
+        try_stream/try_plain 拿到上游连接后挂进来的。切断不算成员故障，不记
+        冷却——是人主动叫停的。"""
+        try:
+            body = json.loads((getattr(self, "body_raw", b"") or b"{}").decode("utf-8") or "{}")
+        except Exception as e:
+            return self.admin_bad(400, "请求体不是合法 JSON：%s" % e)
+        if not isinstance(body, dict):
+            return self.admin_bad(400, "请求体要是一个 JSON 对象")
+        rid = str(body.get("id") or "").strip()
+        if not rid:
+            return self.admin_bad(400, "缺少 id（要切断哪一条）")
+        found, abort = live_cut_request(rid)
+        if not found:
+            return self.send_json(200, {"ok": False, "errors": ["这条调用已经结束或不存在"]})
+        if abort is not None:
+            try:
+                abort()
+            except Exception:
+                pass
+        return self.send_json(200, {"ok": True, "id": rid})
+
     def pin_member(self):
         """
         页面上的「置顶 N 分钟」。只写内存里的一张表，不动 config.json：
@@ -1327,6 +1353,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
             return self.pin_member()
+        if path == "/_live_cut":
+            if not self.same_origin_ok():
+                return self.fail(403, "只接受本机页面发起的请求")
+            return self.live_cut_route()
         if path == "/_clear_cooldown":
             if not self.same_origin_ok():
                 return self.fail(403, "只接受本机页面发起的请求")
@@ -1441,6 +1471,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 # 接单就亮：拿到执行槽立刻登记一行进行中，finally 里随这次尝试撤掉。
                 self.live_id = live_begin(bool(body.get("stream")))
+                self._cut_event = (live_cut_reg(self.live_id) or {}).get("event")
                 if body.get('stream'):
                     trace = StreamTrace(self.live_id, 'anthropic' if self._anthropic_mode else 'openai')
                 self._stream_trace = trace
@@ -1463,6 +1494,11 @@ class Handler(BaseHTTPRequestHandler):
                         # 进行中记录只是展示；响应已发出时也不能再分配重试。
                         pass
                 finally:
+                    try:
+                        live_cut_unreg(getattr(self, "live_id", None))
+                    except Exception:
+                        pass
+                    self._cut_event = None
                     if trace is not None:
                         try:
                             trace.event('request', outcome)
@@ -1925,6 +1961,12 @@ class Handler(BaseHTTPRequestHandler):
         # <system-reminder> 等）不是用户说的话，在这里整块剥掉，不进发往
         # 上游的 messages——否则模型回显后随历史回传，越滚越大形成循环。
         strip_injected_blocks_from_history(body)
+        # 思考打转防范（Item 518，历史侧）：被切过的脏段和别的来历的打转段
+        # 整段不递上游——切掉的思考不再是下一轮打转的饲料。
+        if CONFIG.get("loop_guard", True):
+            nd, nl = loopguard.strip_loop_thinking_from_history(body)
+            if nd or nl:
+                log("剔除打转思考：脏段 %d 段、口径打转段 %d 段" % (nd, nl))
         # 请求进入时把配置"冻"住：后面不管谁在页面上保存，这次请求
         # 全程都用同一份（members 顺序、供应商地址、超时）。
         # 另一个会话改了顺序，也碰不到我已经开始的这一轮。
@@ -1972,6 +2014,9 @@ class Handler(BaseHTTPRequestHandler):
         self.stream_error = None   # 上游在流里报的错，原样转给客户端
         self.stream_error_kind = ""  # keep-alive 下 Handler 实例跨请求复用，不重置会把上一请求的记账类型带过来
         self._dsml_woke = False    # 同上：DSML 唤醒每请求最多一次
+        self.loop_cut = False      # 本趟思考打转被切断（Item 518），主循环消费
+        self.manual_cut = False    # 用户在设置页手动切断（Item 518）
+        loop_retries = {}          # 每成员同成员重试只给一次（Item 518）
 
         # 原始回复收集器（Item 517）：每次 chat 新起一份。上游回复在交给
         # MarkupFilter/strip 处理之前快照进来，调用落账时随记录一起存。
@@ -2104,6 +2149,8 @@ class Handler(BaseHTTPRequestHandler):
         last_kind = ""         # 最后一次失败的类别，决定最后回给客户端的错误形状
         balance_on = group_balance(cfg, group)
         while True:
+            if getattr(self, "manual_cut", False):
+                break
             fired = 0
             # 均衡负载打开的组：每轮（含等位后的回头重扫）都按「置顶 → 亲和 →
             # 负载率升序 → 降权」重排再逐个试；关着的一行不改走原路径。
@@ -2229,6 +2276,45 @@ class Handler(BaseHTTPRequestHandler):
                         if trace is not None:
                             trace.event('router', 'attempt_end', ok=ok and not self.truncated,
                                         action=recovery.action or 'none', error_kind=kind or None)
+                        # ---- 思考打转防范（Item 518）主循环侧 ----
+                        cev0 = getattr(self, "_cut_event", None)
+                        if not ok and cev0 is not None and cev0.is_set():
+                            self.manual_cut = True
+                        if not ok and getattr(self, "manual_cut", False):
+                            tried.append("%s（手动切断）" % member)
+                            self.attempts.append({"member": member, "ok": False,
+                                                  "kind": "transient",
+                                                  "why": loopguard.MANUAL_CUT_TEXT,
+                                                  "ms": int((time.time() - t0) * 1000)})
+                            break
+                        if (not ok and getattr(self, "loop_cut", False)
+                                and not loop_retries.get(member)
+                                and not self.headers_sent
+                                and not recovery.error
+                                and not (self.deadline and time.time() > self.deadline)):
+                            # 网关判了思考打转，且客户端还没收到任何字节：
+                            # 这一刀对客户端透明——同成员重试一次；再打转就走
+                            # 下面的软故障换人。
+                            loop_retries[member] = True
+                            self.loop_cut = False
+                            tried.append("%s（思考打转切断，同成员重试）" % member)
+                            self.attempts.append({"member": member, "ok": False,
+                                                  "kind": "transient",
+                                                  "why": loopguard.LOOP_CUT_REASON,
+                                                  "ms": int((time.time() - t0) * 1000)})
+                            log("%s 思考陷入死循环，已切断，同成员重试一次" % member)
+                            continue
+                        if (not ok and getattr(self, "loop_cut", False)
+                                and loop_retries.get(member)):
+                            # 同成员已重试过一次还在打转：不进抖动等待（它不是抖，
+                            # 是病），直接记软故障换下一个成员。
+                            HEALTH.settle(member, False, kind or "other", reason, tok,
+                                          inflight=inf0)
+                            tried.append("%s（%s）" % (member, reason))
+                            self.attempts.append({"member": member, "ok": False,
+                                                  "kind": kind or "other", "why": reason,
+                                                  "ms": int((time.time() - t0) * 1000)})
+                            break
                         if recovery.action in ('wake', 'handoff', 'continue'):
                             # 每次派发都用独立的流解析器。只有已发正文和交付状态跨尝试保留。
                             body = recovery.request_body(body_base)
@@ -2415,6 +2501,14 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     HEALTH.release(member, tok)
 
+            if getattr(self, "manual_cut", False):
+                # 用户手动切断（Item 518）：不等位、不换人，给一句干净的错误
+                remember({"time": time.strftime("%H:%M:%S"), "id": getattr(self, "live_id", None),
+                          "group": group, "member": "", "result": "手动切断",
+                          "ms": int((time.time() - t_start) * 1000), "ask": ask, "sess": sess,
+                          "ok": False, "attempts": list(self.attempts)})
+                return self.fail(503, loopguard.MANUAL_CUT_TEXT, tried, None, "transient")
+
             # 超长裁剪过且打过上游：允许再跑一轮——已试成员用裁剪版重试
             # （窗口不够的成员裁剪后可能就过了）。只跑一轮：trim 只做一次，
             # body 不再变，第三轮对同一成员是逐字节相同的请求，纯白打
@@ -2436,6 +2530,13 @@ class Handler(BaseHTTPRequestHandler):
             # 保险丝只在「派发 / 读上游」时走表：排队等成员自己好不算在内——
             # 客户端还在、成员过会儿就会解冻，这时候把请求判死没有意义。
             # 整组总时限（chain_timeout>0）是用户明说的上限，照常算。
+            # 思考打转（Item 518）：这一轮的失败全是打转切断时，等冷却没有意义
+            # ——模型思考是坏的，不是抖动。不等位，直接失败给打转口径。
+            loop_all_wait = bool(self.attempts) and fired and all(
+                (a.get("why") or "") == loopguard.LOOP_CUT_REASON
+                for a in self.attempts if not a.get("ok") and not a.get("skip"))
+            if loop_all_wait:
+                break
             fuse_mode = getattr(self, "deadline_kind", "") == "保险丝"
             wait_s, why = HEALTH.wait_plan(
                 members, None if fuse_mode else self.deadline, dead_set)
@@ -2456,6 +2557,10 @@ class Handler(BaseHTTPRequestHandler):
             while time.time() < ended:
                 if self.client_gone():
                     raise ClientGone("客户端在等待成员恢复时断开")
+                cev = getattr(self, "_cut_event", None)
+                if cev is not None and cev.is_set():
+                    self.manual_cut = True
+                    break
                 if self.deadline and not fuse_mode and time.time() > self.deadline:
                     break
                 if time.time() >= hb_next:
@@ -2496,6 +2601,11 @@ class Handler(BaseHTTPRequestHandler):
         tried_kinds = [a.get("kind") for a in self.attempts
                        if not a.get("ok") and not a.get("skip")]
         agg = worst_kind(tried_kinds, last_kind)
+        # 思考打转（Item 518）：这一轮失败全是打转切断时，终局直接给打转口径，
+        # 不包成泛泛的「暂时不可用」——这不是抖动，叫用户干等重试没用。
+        loop_all = bool(tried_kinds) and all(
+            (a.get("why") or "") == loopguard.LOOP_CUT_REASON
+            for a in self.attempts if not a.get("ok") and not a.get("skip"))
         if fired and agg and not (timed_out and agg in ("transient", "other")):
             # 软原因（抖动/5xx）又恰好等到时限：那属于「等到头了」，
             # 交给下面的 timed_out 分支说清楚；硬原因（没钱/key/模型/风控）
@@ -2513,6 +2623,9 @@ class Handler(BaseHTTPRequestHandler):
                 extra = {"retry_after": HEALTH.soonest(members) or 3}
                 head = ("组 %s 暂时不可用（上游限流或抖动），请几秒后重试"
                         % group)
+            if loop_all:
+                head = REASONING_LOOP_TEXT
+                extra = None
             return self.fail(KIND_TO_CODE.get(agg, 502), head, tried, extra, agg)
         if timed_out:
             # 等位是被自己的时限（整组时限 / 保险丝）掐断的。这一轮可能一个都
@@ -2600,9 +2713,24 @@ class Handler(BaseHTTPRequestHandler):
     def try_plain(self, member, body, deliver=True):
         log("试 %s" % member)
         cfg = self.cfg or CONFIG
+        self.loop_cut = False      # Item 518：每趟清零
         t0 = time.time()          # 自动测速：请求真正发出的时刻
         with upstream(member, body, False,
                       budget=self.budget(), cfg=cfg) as resp:
+            # 手动切断（Item 518）：非流式靠关连接把阻塞读打断。
+            # 注意关的是底层 socket 而不是 resp：resp.close() 要拿读文件锁，
+            # 读线程正阻塞在 readline 上时锁不放，这个回调就会把设置页的请求
+            # 一起挂住（Windows 上实测阻塞到读超时）。sock.close() 立刻返回，
+            # 阻塞读靠读超时兜底醒来后走切断收尾。
+            def _cut_abort(r=resp):
+                try:
+                    r.fp.raw._sock.close()
+                except Exception:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
+            live_cut_attach(getattr(self, "live_id", None), _cut_abort)
             ctype = resp.headers.get("Content-Type") or ""
             # 非流式是一口气把整个回答吐出来的，生成期间上游一个字节都不发是正常的
             # （尤其是思考型模型）。所以等首字节要宽容，但也不能无限——连上之后
@@ -2807,7 +2935,13 @@ class Handler(BaseHTTPRequestHandler):
         self.truncated = False
         self.stream_error = None
         self.stream_error_kind = ""
+        self.loop_cut = False      # Item 518：每趟清零，只有本趟切断才算数
         tc_reject = False
+        # 思考打转防范（Item 518）：盯思考流的同段重复，正文永不进这里
+        loop_det = (loopguard.ThinkingLoopDetector(cfg.get("loop_repeat_threshold"))
+                    if cfg.get("loop_guard", True) else None)
+        loop_cut = False           # 本趟思考打转被切断
+        manual_cut = False         # 用户在设置页手动切断
         mt = member_timeout(member, cfg)
         silent = mt["silent"]
         total = mt["request"]
@@ -3107,8 +3241,24 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=keep_stream_alive, daemon=True, name="sse-heartbeat").start()
         try:
             resp = upstream(member, body, True, budget=self.budget(), cfg=cfg, trace=trace)
+            # 手动切断（Item 518）：关闭动作挂进进行中登记，设置页随时可触发。
+            # 关底层 socket 而不是 resp：resp.close() 要拿读文件锁，读线程阻塞
+            # 在 readline 上时锁不放，会把设置页的请求一起挂住（见 try_plain 注释）。
+            def _cut_abort(r=resp):
+                try:
+                    r.fp.raw._sock.close()
+                except Exception:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
+            live_cut_attach(getattr(self, "live_id", None), _cut_abort)
             read_timeout(resp, wait0)
             while True:
+                cev = getattr(self, "_cut_event", None)
+                if cev is not None and cev.is_set():
+                    manual_cut = True
+                    break
                 if client_left.is_set():
                     raise ClientGone("等待接手时客户端已断开")
                 # 每轮先把 readline 的超时收敛到「整轮还剩多少」：
@@ -3303,6 +3453,10 @@ class Handler(BaseHTTPRequestHandler):
                         auto_think.append(th)
                         if not ttft_think:
                             ttft_think = time.time() - t0
+                        # 思考打转防范（Item 518）：规范化前的原文喂探测器
+                        if loop_det is not None and loop_det.feed(th):
+                            loop_cut = True
+                            break
                     # 进行中 token：正文+思考原文都算（口径同 est_tokens），先攒进缓冲，
                     # 到 250ms 才解析一次刷进 LIVE，热路径上每帧只是字符串拼接
                     if pc and isinstance(pc, str):
@@ -3596,6 +3750,40 @@ class Handler(BaseHTTPRequestHandler):
                 attempt_done.set()
             if resp is not None:
                 resp.close()
+        # ---- 思考打转 / 手动切断收尾（Item 518）----
+        cev = getattr(self, "_cut_event", None)
+        if cev is not None and cev.is_set():
+            manual_cut = True
+        if loop_cut or manual_cut:
+            dirty = "".join(auto_think)
+            if loop_cut and dirty.strip():
+                loopguard.mark_dirty(dirty, member)
+                log("%s 思考打转，已切断并记脏（%d 字）" % (member, len(dirty)))
+            if manual_cut:
+                log("%s 被手动切断" % member)
+                self.manual_cut = True
+                self.loop_cut = False
+                msg, code = loopguard.MANUAL_CUT_TEXT, "manual_cut"
+            else:
+                self.loop_cut = True
+                msg, code = loopguard.LOOP_CUT_REASON, "reasoning_loop"
+            if not self.headers_sent:
+                # 客户端还没收到任何字节：这一刀对客户端是透明的。
+                # 主循环决定后续（打转→同成员重试一次；手动→整组放弃）。
+                return False, msg, "transient"
+            # 已发头：不能原地重试，恢复/续写一概不走——切掉的半截流
+            # 不该换个成员续成完整回答。写一条明确错误帧收场。
+            self.stream_error = {"message": (REASONING_LOOP_TEXT if not manual_cut else msg),
+                                 "type": "server_error", "code": code}
+            self.stream_error_kind = "transient"
+            try:
+                self.write(b"data: " + json.dumps({"error": self.stream_error},
+                                                  ensure_ascii=False).encode("utf-8") + b"\n\n")
+                self.write(b"data: [DONE]\n\n")
+            except Exception:
+                pass
+            self.truncated = True
+            return True, '', ''
         # 工具帧可能一直扣着，这次尝试即使还没开始下发，也要先收齐正文尾巴。
         # 尾巴和续写开头一起去重，实际下发后才计入下一次接手的前缀。
         if frag_on and frag.pending:

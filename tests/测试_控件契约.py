@@ -151,6 +151,17 @@ for tag in tags:
             orphans.append(a + "（@ " + tag[:60] + "…）")
 check("交互控件上的 data-* 属性都有 dataset 处理器接住", not orphans, orphans)
 
+# ============================================================
+# 八、思考打转防范（Item 518）：设置页两控件 + 进行中切断按钮钉死拼写
+# ============================================================
+check("设置页有 loop_guard 开关（走通用 data-path 机制）", 'P("loop_guard")' in src)
+check("设置页有 loop_repeat_threshold 数值行（row() 通用机制）",
+      '"loop_repeat_threshold"' in src and "row(\"重复阈值\"" in src)
+check("进行中行有 livecut 切断按钮（带 data-lid）",
+      'data-act="livecut"' in src and "data-lid=" in src)
+check("livecut 有处理器分支，且有防重复点的 dataset.lidcut",
+      'act==="livecut"' in src and "dataset.lidcut" in src)
+
 print()
 if fails:
     print("FAILED " + str(len(fails)) + " 项：", flush=True)

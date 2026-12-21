@@ -604,6 +604,14 @@ def normalize(cfg):
         log("disabled 要写成 {组名: [成员]} 的对象（旧版是全局数组），"
             "现在写成了 %s，已忽略" % type(dis).__name__)
         cfg["disabled"] = {}
+    # 思考打转防范（Item 518）：老配置没这两个键就按默认补，阈值钳进合法区间
+    if not isinstance(cfg.get("loop_guard"), bool):
+        cfg["loop_guard"] = True
+    try:
+        _lg_thr = int(cfg.get("loop_repeat_threshold"))
+    except (TypeError, ValueError):
+        _lg_thr = 3
+    cfg["loop_repeat_threshold"] = max(2, min(12, _lg_thr))
     apply_thinking_mode(cfg)
     return cfg, bad
 
@@ -649,7 +657,7 @@ def apply_thinking_mode(cfg):
 # ------------------------------------------------------------ 状态页的「设置」
 
 # 页面能改的项。白名单：前端就算乱塞别的键，也写不进 config.json。
-UI_KEYS = ("listen_port", "listen_key", "providers", "chains", "aliases",
+UI_KEYS = ("loop_guard", "loop_repeat_threshold", "listen_port", "listen_key", "providers", "chains", "aliases",
            "default_chain", "silent_timeout", "plain_first_timeout",
            "request_timeout", "chain_timeout", "queue_timeout",
            "max_concurrency", "open_browser", "show_prompt",
@@ -697,6 +705,8 @@ DEFAULTS = {
     "hold_tool_calls": True,
     # 正文里的非标工具调用标记：认出来就换成真的 tool_calls。
     "tool_markup_repair": True,
+    # 思考打转防范（Item 518）：全局开关默认开；同段思考连续重复 3 次才动手
+    "loop_guard": True, "loop_repeat_threshold": 3,
     # 整组保险丝（chain_timeout=0 时才生效）：只防"卡死的连接永远占着并发槽"。
     # 默认半小时——等位是「还有希望就一直等」，10 分钟连一次限流窗口都盖不住
     "chain_fuse": 1800,
@@ -842,6 +852,8 @@ def public_config():
         "merge_reasoning_content": CONFIG.get("merge_reasoning_content", False),
         "thinking_mode": thinking_mode_of(CONFIG),
         "dsml_wakeup": CONFIG.get("dsml_wakeup", True),
+        "loop_guard": bool(CONFIG.get("loop_guard", True)),
+        "loop_repeat_threshold": int(CONFIG.get("loop_repeat_threshold") or 3),
         "disabled": {g: list(v) for g, v in (CONFIG.get("disabled") or {}).items() if v},
         # 下发"合并后的实际生效值"，页面上看到的就是真的在用的
         "cooldown": cooldown_table(CONFIG),
@@ -1162,6 +1174,21 @@ def config_from_ui(raw, old):
     cfg["dsml_wakeup"] = bool(raw.get("dsml_wakeup", old.get("dsml_wakeup", True)))
     for key in ("hold_tool_calls", "continue_on_truncate", "tool_markup_repair"):
         cfg[key] = bool(raw.get(key, old.get(key, True)))
+    # 思考打转防范（Item 518）：全局开关默认开；重复阈值钳 2 ~ 12
+    cfg["loop_guard"] = bool(raw.get("loop_guard", old.get("loop_guard", True)))
+    _lg_thr = raw.get("loop_repeat_threshold")
+    if _lg_thr is None:
+        _lg_thr = old.get("loop_repeat_threshold", 3)
+    try:
+        _lg_thr = int(_lg_thr)
+    except Exception:
+        errs.append("思考打转防范的重复阈值要填整数")
+        _lg_thr = None
+    if _lg_thr is not None and not (2 <= _lg_thr <= 12):
+        errs.append("思考打转防范的重复阈值要在 2 ~ 12 之间")
+        _lg_thr = None
+    if _lg_thr is not None:
+        cfg["loop_repeat_threshold"] = _lg_thr
     # 思考处理：页面只传模式单选（thinking_mode），drop/merge 两个键由
     # normalize 里的 apply_thinking_mode 按模式覆写。低频高级项页面不显示，
     # 从旧配置继承——用户手改 config.json 的值不会被页面保存冲掉。
