@@ -705,10 +705,8 @@ def client_error_message(kind):
     return CLIENT_ERROR_MESSAGES.get(kind or "", "上游返回错误")
 
 def clean_reason(text):
-    """给客户端看的原因：思考死循环的整段内部判据换成一句人话，其余一律
-    按错误类别归一化成固定文案，不留上游原文。"""
-    if is_reasoning_loop_text(text):
-        return REASONING_LOOP_TEXT
+    """给客户端看的原因：一律按错误类别归一化成固定文案，不留上游原文。
+    死循环口径只进内部排查（绝不给客户端看），同样走类别归一。"""
     return client_error_message(classify_text(text))
 
 
