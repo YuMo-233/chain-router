@@ -119,8 +119,10 @@ check("指纹落盘了", os.path.exists(path))
 G._DIRTY.clear()
 G._DIRTY_LOADED = False
 check("重启后脏段还在", G.is_dirty_text(UNIT * 3))
-check("切断原因命中死循环口径", C.is_reasoning_loop_text(G.LOOP_CUT_REASON))
-check("切断原因归一成 REASONING_LOOP_TEXT", C.clean_reason(G.LOOP_CUT_REASON) == C.REASONING_LOOP_TEXT,
+check("切断原因命中死循环口径（内部判据）", C.is_reasoning_loop_text(G.LOOP_CUT_REASON))
+check("死循环口径绝不出客户端（clean_reason 归一成人话）",
+      C.clean_reason(G.LOOP_CUT_REASON) != C.REASONING_LOOP_TEXT
+      and "死循环" not in C.clean_reason(G.LOOP_CUT_REASON),
       C.clean_reason(G.LOOP_CUT_REASON))
 
 print()
