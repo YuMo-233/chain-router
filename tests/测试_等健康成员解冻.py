@@ -226,7 +226,11 @@ shutil.copytree(os.path.join(ROOT, "router"), os.path.join(tmp, "router"),
 cfg = {
     "listen_port": RT_PORT, "listen_key": KEY, "max_concurrency": 8,
     "fail_threshold": 2,
-    "silent_timeout": 20, "plain_first_timeout": 20,
+    # plain_first_timeout 是成员的「开口耐心」：派出前路由会先看整组剩余时间够不够
+    # 它开口，不够这轮就不试。它若跟 chain_timeout 一样大，一次失败加一轮等待后
+    # 剩余时间必然小于它，重试永远被「整组只剩 X 秒，不够它开口」拦下——想观察的
+    # 避让/让位根本没机会发生。压到 5 秒，transient 503 + 重试才塞得进整组预算。
+    "silent_timeout": 20, "plain_first_timeout": 5,
     "request_timeout": 40, "chain_timeout": 20, "session_affinity": False,
     "providers": {
         "pa": {"base": "http://127.0.0.1:%d/v1" % PA_PORT, "key": "k"},
@@ -259,6 +263,21 @@ try:
     warm = {}
     ask_chain("warm", "warm-up", warm)
     check("健康成员预热成功", warm.get("warm-up", "").startswith("{"), warm.get("warm-up", "")[:40])
+    
+    # 预热请求的响应比路由归还并发名额先一步到手：不等名额归零就放 503 进来，路由
+    # 会同时看到两个在飞请求，把这次 503 归因成「挤」而学出并发上限 1，成员停在
+    # 正常态，避让根本不出现（偶发挂就是这个）。等 concur.inflight 归零再抖它。
+    inflight_end = time.time() + 5.0
+    while time.time() < inflight_end:
+        st0 = get("/_state")
+        inflight = None
+        for g in st0.get("groups") or []:
+            for m in g.get("members") or []:
+                if (m.get("display") or "") == "pb/good":
+                    inflight = int((m.get("concur") or {}).get("inflight") or 0)
+        if inflight == 0:
+            break
+        time.sleep(0.1)
 
     # 2) 让它抖一下：干净成员进入「避让几秒」，fails 仍是 0
     FLAG["b"]["fail"] = True
