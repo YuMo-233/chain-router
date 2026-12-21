@@ -406,7 +406,8 @@ td.num.tot{font-weight:600;color:var(--ink)}
   display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 /* 原始回复弹层（Item 517）：宽容器 + 暗色代码面板。
    浅色弹层体配终端式暗色代码区：暗底用低饱和暗蓝灰（不用纯黑），
-   靠亮度差 + 1px 顶边高光跟弹层体分层，长文本跟页面配色不打架 */
+   靠亮度差 + 1px 顶边高光跟弹层体分层，长文本跟页面配色不打架。
+   Item 519 起长行容器内自动换行（pre-wrap + overflow-wrap），不横向拖 */
 .dialog.rawdlg{width:880px;max-width:96vw}
 .dialog.rawdlg .db{padding:0 0 4px;max-height:74vh;overflow:auto}
 .rawwrap{padding:12px 18px 16px;display:flex;flex-direction:column;gap:14px}
@@ -414,8 +415,32 @@ td.num.tot{font-weight:600;color:var(--ink)}
 .rawpre{background:#1c232b;color:#d9e1ea;border:1px solid #2b3540;border-top-color:#3d4a57;
   border-radius:10px;padding:12px 14px;margin:0;max-height:52vh;overflow:auto;
   font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;
-  font-size:13px;line-height:1.55;white-space:pre;tab-size:4}
+  font-size:13px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;
+  word-break:break-word;tab-size:4}
 .rawnote{font-size:12px;color:var(--dim2);line-height:1.5}
+/* Item 519：拼装视图的块标注。思考/正文/工具调用各用一种标签头，
+   左侧 3px 色条区分通道；暗底上拉亮度差，跟代码面板不打架 */
+.rawblk{margin:0 0 12px}
+.rawblk-h{margin-bottom:5px}
+.rawblk-tag{display:inline-block;font-size:11.5px;font-weight:600;line-height:1.5;
+  padding:1px 9px;border-radius:20px;border:1px solid transparent}
+.rawblk.think .rawblk-tag{color:#c4b5fd;border-color:#4c4470;background:#27233d}
+.rawblk.body .rawblk-tag{color:#7dd3fc;border-color:#2e566b;background:#1c2f3d}
+.rawblk.tool .rawblk-tag{color:#fcd34d;border-color:#6b5324;background:#332a10}
+.rawblk.think .rawpre{border-left:3px solid #7c6bd1}
+.rawblk.body .rawpre{border-left:3px solid #38bdf8}
+.rawblk.tool .rawpre{border-left:3px solid #d97706}
+.rawtool-h{font-size:12px;color:#e2c88a;margin:8px 0 4px}
+/* 关键标识带：finish_reason / usage / [DONE] 全在这条带里，不剔除 */
+.rawmeta{font-size:12px;color:#9fb0c0;line-height:1.8;background:#202934;
+  border:1px solid #2b3540;border-radius:8px;padding:7px 11px;margin:0 0 12px;
+  overflow-wrap:anywhere;word-break:break-word}
+.rawmeta-sep{color:#4b5866;margin:0 7px}
+/* 兜底区：没拼进上文的原始行默认收起，点开原样看，一行不丢 */
+details.rawother{margin:0 0 6px}
+details.rawother>summary{cursor:pointer;font-size:12px;color:var(--dim2);user-select:none}
+details.rawother>summary:hover{color:var(--dim)}
+details.rawother[open]>summary{margin-bottom:6px}
 /* 键盘焦点环：≥2px、浅底深底都看得清（可达性硬要求） */
 .btn:focus-visible{outline:2px solid var(--brand);outline-offset:1px}
 .rawpre:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
@@ -1424,12 +1449,15 @@ function mhistFetch(resetScroll){
     if(resetScroll) renderMhist(true); else mhistRefresh();
   }).catch(function(){ toast(bad,"bad"); });
 }
-/* ---------------- 原始回复弹层（Item 517） ----------------
+/* ---------------- 原始回复弹层（Item 517 / 519） ----------------
    点调用行上的「原始回复」才拉 /_raw 开弹层，默认永不展开。
    里面是网关处理之前上游回复的原样：标记没修、DSML 没删、思考没剥。
-   非流式整包通常是一行 JSON，缩进开看（只动空白、内容不改，复制按钮
-   给的永远是原文）；流式按帧逐行原样。代码面板用暗色终端式分层，
-   跟浅色弹层体拉开亮度差，长文本不跟页面配色打架。 */
+   Item 519 起流式段不再逐行堆帧，而是拼装成人读的「最终形态」：
+   思考（reasoning_content/reasoning）、正文（content）、工具调用（tool_calls）
+   各归各位做块标注；finish_reason、usage、[DONE] 这些关键标识照露不误、
+   不做剔除。拼不进去的行（SSE 注释、别家协议的帧）进兜底原样区，
+   一行不丢。非流式整包通常是一行 JSON，缩进开看（只动空白、内容不改）。
+   复制按钮给的永远是原文。代码面板暗色终端式分层，长行容器内自动换行。 */
 function rawBtnHtml(x){
   // 调用行最后一格：有 id 才给按钮（没 id 的老记录查不到，显示破折号）
   var id=(x&&x.id)||"";
@@ -1442,16 +1470,150 @@ function fmtB(n){
   if(n<1024*1024) return (n/1024).toFixed(1)+" KB";
   return (n/1024/1024).toFixed(2)+" MB";
 }
+/* Item 519：流式帧拼装纯函数——把一段 stream 文本解析成「最终形态」的结构。
+   认 OpenAI 兼容的 chat.completion.chunk 形状：delta.reasoning_content /
+   delta.reasoning（思考）、delta.content（正文）、delta.tool_calls（工具调用，
+   按 index 合并 arguments 碎片）、choice.finish_reason、帧级 usage、[DONE]。
+   认不出的帧（别家协议的 data、坏 JSON、SSE 注释行）原样收进 raw 兜底，
+   全程不抛错、不丢行。
+   返回：{think, content, tools:[{index,id,name,args}], finish:[], usage, model,
+            role, done, frames, raw:[], blank} */
+function rawAssembleStream(text){
+  var out={think:"",content:"",tools:[],finish:[],usage:null,model:"",role:"",
+           done:false,frames:0,raw:[],blank:0};
+  var lines=String(text==null?"":text).split("\n");
+  for(var li=0; li<lines.length; li++){
+    var line=lines[li];
+    if(!line.trim()){ out.blank++; continue; }
+    // 非 data: 行（: ping 这类 SSE 注释、event:/id:/retry: 字段行）不进拼装，收进兜底
+    if(!/^data:/i.test(line)){ out.raw.push(line); continue; }
+    var payload=line.replace(/^data:/i,"").replace(/^[ \t]+/,"");
+    if(payload==="[DONE]"){ out.done=true; out.frames++; continue; }
+    var obj=null;
+    try{ obj=JSON.parse(payload); }catch(e){ obj=null; }
+    if(!obj || typeof obj!=="object" || obj instanceof Array){
+      out.raw.push(line); continue;      // 坏 JSON 或不是对象：兜底原样
+    }
+    var got=false;
+    var chs=obj.choices;
+    if(chs && chs.length){
+      for(var ci=0; ci<chs.length; ci++){
+        var ch=chs[ci];
+        if(!ch || typeof ch!=="object") continue;
+        var d=ch.delta;
+        if(d && typeof d==="object"){
+          var rc=d.reasoning_content;
+          if(rc==null) rc=d.reasoning;   // 两种字段名都认（项目的 reasoning_field 可切）
+          if(typeof rc==="string" && rc){ out.think+=rc; got=true; }
+          if(typeof d.content==="string" && d.content){ out.content+=d.content; got=true; }
+          var tcs=d.tool_calls;
+          if(tcs && tcs.length){
+            for(var ti=0; ti<tcs.length; ti++){
+              var one=tcs[ti];
+              if(!one || typeof one!=="object") continue;
+              var idx=(typeof one.index==="number")?one.index:-1;
+              var slot=null;
+              for(var si=0; si<out.tools.length; si++){
+                if(out.tools[si].index===idx){ slot=out.tools[si]; break; }
+              }
+              if(!slot){
+                slot={index:(idx>=0?idx:out.tools.length), id:"", name:"", args:""};
+                out.tools.push(slot);
+              }
+              if(typeof one.id==="string" && one.id && !slot.id) slot.id=one.id;
+              var fn=one.function;
+              if(fn && typeof fn==="object"){
+                if(typeof fn.name==="string" && fn.name && !slot.name) slot.name=fn.name;
+                if(typeof fn.arguments==="string") slot.args+=fn.arguments;
+              }
+            }
+            got=true;
+          }
+          if(typeof d.role==="string" && d.role && !out.role) out.role=d.role;
+        }
+        var fr=ch.finish_reason;
+        if(typeof fr==="string" && fr && out.finish.indexOf(fr)<0){ out.finish.push(fr); got=true; }
+      }
+    }
+    if(obj.usage && typeof obj.usage==="object"){ out.usage=obj.usage; got=true; }
+    if(typeof obj.model==="string" && obj.model && out.model.indexOf(obj.model)<0){
+      out.model=(out.model?out.model+"、":"")+obj.model;
+    }
+    // 认出来的帧计帧数；认不出的（如别家协议的 data 帧）退化成原样行，不硬认
+    if(got) out.frames++; else out.raw.push(line);
+  }
+  return out;
+}
+/* Item 519：拼装结果的块渲染。每个块一个标签头（思考/正文/工具调用），
+   内容就是拼好的文本，一个字符不动 */
+function rawBlkHtml(kind, label, body){
+  return '<div class="rawblk '+kind+'"><div class="rawblk-h"><span class="rawblk-tag">'+label+
+         '</span></div><pre class="rawpre" tabindex="0">'+esc(body)+'</pre></div>';
+}
+/* 工具调用块：arguments 是逐帧拼起来的字符串，能按 JSON 解析就缩进开看
+   （只动空白），解析不了原样展示，不硬套 */
+function rawToolsHtml(tools){
+  var h='<div class="rawblk tool"><div class="rawblk-h"><span class="rawblk-tag">工具调用（tool_calls）· '+
+        tools.length+' 个</span></div>';
+  for(var i=0;i<tools.length;i++){
+    var t=tools[i]||{};
+    h+='<div class="rawtool-h">#'+((t.index==null)?0:t.index)+' · '+esc(t.name||"(上游没给名字)")+
+       ((t.id)?(' · id='+esc(t.id)):'')+'</div>';
+    var arg=(t.args||""), note="";
+    if(arg){
+      try{ arg=JSON.stringify(JSON.parse(arg),null,2);
+            note='<div class="rawnote">arguments 已按 JSON 缩进（只动空白，内容未改）</div>'; }
+      catch(e){}
+    }
+    h+='<pre class="rawpre" tabindex="0">'+esc(arg||"(arguments 是空的)")+'</pre>'+note;
+  }
+  return h+'</div>';
+}
+/* 把一段流式拼成最终形态：思考/正文/工具调用各归各位块标注；
+   关键标识（finish_reason、usage、model、[DONE]）在 meta 带全露出不剔除；
+   没拼进去的行（SSE 注释、认不出的帧）进收起的兜底原样区，一行不丢 */
+function rawStreamBodyHtml(text){
+  var a=rawAssembleStream(text);
+  var h='';
+  if(a.think) h+=rawBlkHtml('think','思考（reasoning_content）',a.think);
+  if(a.content) h+=rawBlkHtml('body','正文（content）',a.content);
+  if(a.tools.length) h+=rawToolsHtml(a.tools);
+  var meta=[];
+  meta.push(a.finish.length?('finish_reason='+esc(a.finish.join('、'))):'finish_reason=(上游没给)');
+  if(a.usage) meta.push('usage='+esc(JSON.stringify(a.usage)));
+  if(a.model) meta.push('model='+esc(a.model));
+  if(a.role) meta.push('role='+esc(a.role));
+  meta.push('数据帧 '+a.frames+' 条');
+  meta.push(a.done?'[DONE] 已收到':'[DONE] 没等到');
+  if(a.blank) meta.push('空行 '+a.blank);
+  h+='<div class="rawmeta">'+meta.join('<span class="rawmeta-sep">·</span>')+'</div>';
+  if(a.raw.length){
+    h+='<details class="rawother"><summary>没拼进上文的原始行 · '+a.raw.length+
+       ' 行（SSE 注释 / 认不出的帧，原样）</summary>'+
+       '<pre class="rawpre" tabindex="0">'+esc(a.raw.join('\n'))+'</pre></details>';
+  }
+  if(!a.think && !a.content && !a.tools.length && !a.raw.length){
+    h+='<div class="rawnote">这段流式里没解析出内容，也没有可展示的原样行</div>';
+  }
+  return h;
+}
 function rawSegHtml(seg, i, total){
   var isStream=(seg&&seg.kind==="stream");
   var who=(seg&&seg.member)?(" · "+esc(seg.member)):"";
   var text=(seg&&seg.text)||"";
   var h='<div class="rawseg">';
   h+='<div class="rawseg-h"><span>段 '+(i+1)+(total>1?(" / "+total):"")+' · '+
-    (isStream?"流式帧（逐行原样）":"非流式整包")+who+'</span>'+
+    (isStream?"流式帧（拼装成最终形态）":"非流式整包")+who+'</span>'+
     '<span class="dim2">'+text.length+' 字</span></div>';
+  if(isStream){
+    // 流式段：拼装成人读的完整回复（Item 519）。认不出的帧进兜底原样区，
+    // 一行不丢；复制原文按钮走的仍是存储原文，跟这里各走各的。
+    if(text) return h+rawStreamBodyHtml(text)+'</div>';
+    h+='<div class="rawnote">这段流式是空的，没有可拼装的内容</div>';
+    return h+'</div>';
+  }
   var shown=text, note="";
-  if(!isStream && text){
+  if(text){
     // 非流式整包一般是上游发来的一行 JSON：缩进开看。解析不了（上游发了
     // 别的东西）就原样展示，不硬套。
     try{ shown=JSON.stringify(JSON.parse(text),null,2); note="已按 JSON 缩进展示（只动空白，内容未改）"; }
