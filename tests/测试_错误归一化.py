@@ -64,10 +64,12 @@ for text, kind in [("Insufficient quota", "quota"),
     check("原文 %r 不泄漏" % text, text.lower() not in g.lower(), g)
     check("原文 %r 归一成 %s" % (text, client_error_message(kind)),
           g == client_error_message(kind), g)
-# 思考死循环的特判还得在（先于类别归一化，且文案固定）
+# 死循环口径只进内部排查：clean_reason 不再特判，一律走类别归一化（客户端绝不见死循环）
 LOOP = "模型思考陷入死循环，连续循环体量过大，已中断这一轮"
-check("思考死循环仍先判成人话",
-      clean_reason(LOOP) == REASONING_LOOP_TEXT and is_reasoning_loop_text(LOOP),
+check("思考死循环归一成类别人话（不含死循环字样）",
+      clean_reason(LOOP) != REASONING_LOOP_TEXT
+      and "死循环" not in clean_reason(LOOP)
+      and is_reasoning_loop_text(LOOP),
       clean_reason(LOOP))
 
 

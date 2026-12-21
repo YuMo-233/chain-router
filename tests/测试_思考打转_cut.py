@@ -2,12 +2,15 @@
 """端到端：思考打转的切断、重试、手动兜底与口径（Item 518）。
 
 假上游按模型名分行为：mloop 打转（发一段循环思考后挂住连接）、mslow 连上不发
-任何字节（喂手动切断）、good 干净作答。网关侧验五件事：
+任何字节（喂手动切断）、mhead 打转但思考分多帧下发（复现真实事故：首帧思考
+已写进 SSE、headers_sent=True 才被切断）、good 干净作答。网关侧验六件事：
   1. 自动切断：打转成员被切断后同成员透明重试一次，重试成功客户端无感；
-  2. 全员打转：客户端拿到「思考陷入死循环」的明确口径，而不是泛泛的 502；
+  2. 全员打转：客户端拿正常人类可读的失败口径，「思考陷入死循环」绝不出网；
   3. 手动切断：设置页「切断」按钮走的 /_live_cut 端点真能把挂住的调用切断；
   4. 历史剔脏：上一轮被打回的循环思考不再随历史发回上游；
-  5. 开关与阈值：设置页关掉开关后打转照单全收；阈值改动能存能读、越界报错。
+  5. 开关与阈值：设置页关掉开关后打转照单全收；阈值改动能存能读、越界报错；
+  6. 已发头打转：同一条 SSE 内先剔毒重试同成员，仍打转才给正常错误帧收场，
+     切断的思考不进重试请求体。
 """
 import json
 import os
@@ -35,9 +38,10 @@ KEY = "t0k"
 # 一段够长（≥MIN_UNIT）且能自我重复的思考文本：×3 过最小连续段，×4 过检查粒度。
 BLOCK = "我们一步一步来：先确认输入的边界条件，再推导结论，然后核对每一个分支的可能性。"
 
-MODE = {"mloop": "clean", "mslow": "silent"}
+MODE = {"mloop": "clean", "mslow": "silent", "mhead": "clean"}
 HITS = {}
 RECV = []
+THINKS = []      # call() 收到的 reasoning 帧原文（验「已发头」形状用）
 LOCK = threading.Lock()
 
 
@@ -78,6 +82,15 @@ class FakeUp(BaseHTTPRequestHandler):
                 time.sleep(30)
                 return
             self._sse_headers()
+            if model == "mhead":
+                # 打转但思考分四帧下发：首帧一写完客户端 headers 就发了，
+                # 探测器到第四帧才命中——复现真实事故「已发头被切断」的形状。
+                if mode == "always" or (mode == "once" and n == 1):
+                    for _ in range(4):
+                        self._w(sse(chunk(thinking=BLOCK)))
+                        time.sleep(0.05)
+                    time.sleep(20)
+                    return
             if model.startswith("mloop"):
                 if mode == "always" or (mode == "once" and n == 1):
                     self._w(sse(chunk(thinking=BLOCK * 4)))
@@ -122,7 +135,9 @@ def run_router():
         "chains": {"pair": ["p1/mloop", "g2/good"],
                    "twobad": ["p1/mloop", "g2/mloop"],
                    "slow": ["p1/mslow"],
-                   "guardoff": ["p1/mloop2"]},
+                   "guardoff": ["p1/mloop2"],
+                   "headloop": ["p1/mhead"],
+                   "headbad": ["p1/mhead"]},
         "chain_fuse": 30, "request_timeout": 60, "silent_timeout": 20,
         "plain_first_timeout": 15, "fail_threshold": 99, "max_concurrency": 4,
         "session_affinity": False,
@@ -175,6 +190,10 @@ def call(group, extra=None):
                 d = ((o.get("choices") or [{}])[0] or {}).get("delta") or {}
                 if isinstance(d.get("content"), str):
                     content.append(d["content"])
+                for k in ("reasoning_content", "reasoning"):
+                    t = d.get(k)
+                    if isinstance(t, str):
+                        THINKS.append(t)
             return 200, "".join(content), errs, ""
     except urllib.error.HTTPError as e:
         try:
@@ -259,8 +278,9 @@ def main():
         HITS.clear()
         st, content, errs, msg = call("twobad")
         check("全员打转：客户端拿到 503", st == 503, (st, msg))
-        check("全员打转：口径是「思考陷入死循环」",
-              msg == C.REASONING_LOOP_TEXT, msg)
+        check("全员打转：口径是正常失败人话，「思考死循环」绝不出网",
+              msg != C.REASONING_LOOP_TEXT and "死循环" not in msg
+              and "没能给出可用回答" in msg, msg)
         check("每个成员都在同成员重试过一次（共 4 次上游调用）",
               HITS.get("mloop") == 4, HITS)
         # ---------- 3. 手动切断：/_live_cut 端点 ----------
@@ -333,6 +353,39 @@ def main():
         errs = (r or {}).get("errors") or []
         check("阈值越界被拒（中文报错）",
               bool(r) and not r.get("ok") and any("阈值" in e for e in errs), r)
+        # ---------- 7. 已发头（思考帧已下发）打转：同 SSE 继续，绝不泄漏 ----------
+        # 测试 5/6 把开关关了、阈值改成 5：先恢复默认（开 + 阈值 3，
+        # BLOCK×4 = 重复 4 次刚过阈值），否则探测器不工作。
+        save_cfg({"loop_guard": True, "loop_repeat_threshold": 3})
+        MODE["mhead"] = "once"
+        HITS.clear()
+        RECV.clear()
+        THINKS.clear()
+        st, content, errs, msg = call("headloop")
+        check("已发头打转：同成员剔毒重试后客户端拿到正常答案",
+              st == 200 and content == "OK-ANSWER" and not errs,
+              (st, content, errs))
+        check("已发头打转：打转思考确实先发过了（headers_sent 形状成立）",
+              any(BLOCK in t for t in THINKS), THINKS[:3])
+        check("已发头打转：打转成员被切断后同成员重试（上游打两次）",
+              HITS.get("mhead") == 2, HITS)
+        check("重试请求体里没有拼回被切断的循环思考",
+              RECV and all(BLOCK not in json.dumps(e.get("body") or {},
+                                                  ensure_ascii=False) for e in RECV),
+              len(RECV))
+        MODE["mhead"] = "always"
+        HITS.clear()
+        RECV.clear()
+        THINKS.clear()
+        st, content, errs, msg = call("headbad")
+        check("已发头全员打转：同一条流内给正常错误帧收场，不抛 503",
+              st == 200 and bool(errs), (st, errs))
+        emsg = ((errs[0].get("message") if errs else "") or "")
+        check("已发头全员打转：错误帧口径是人话，无死循环文案",
+              emsg != C.REASONING_LOOP_TEXT and "死循环" not in emsg
+              and "没能给出可用回答" in emsg, emsg)
+        check("已发头全员打转：每成员同成员重试过一次（共 2 次上游调用）",
+              HITS.get("mhead") == 2, HITS)
     finally:
         rt.terminate()
         try:

@@ -676,7 +676,8 @@ def client_wants_stream(body):
 # 它会直接掐断这一轮，并回一大段带「去重率 / 连续循环体量」判据的中文说明。
 # 这不是请求写错了、也不是成员彻底坏了——重试一次或换个成员大概率就好。所以：
 #   · 归类 transient（软故障：降权 + 换人，不进长冷却、不记死局）；
-#   · 给客户端的文案收成一句人话——那段两万字的内部判据不该甩到 agent 终端上。
+#   · 客户端文案：拿类别归一化的正常失败人话，死循环口径只进内部日志与调用记录——
+#     那段两万字的内部判据不该甩到 agent 终端上。
 # 判别放在最前面：那段说明末尾常带「额度 128000 token 中…」，不先认出来会被
 # 额度词表误判成 quota（硬故障 → 冷却 + 报「余额不足」），方向正好反了。
 REASONING_LOOP_MARKS = ("病态重复", "思考陷入", "去重率", "连续循环体量",
@@ -705,10 +706,8 @@ def client_error_message(kind):
     return CLIENT_ERROR_MESSAGES.get(kind or "", "上游返回错误")
 
 def clean_reason(text):
-    """给客户端看的原因：思考死循环的整段内部判据换成一句人话，其余一律
-    按错误类别归一化成固定文案，不留上游原文。"""
-    if is_reasoning_loop_text(text):
-        return REASONING_LOOP_TEXT
+    """给客户端看的原因：一律按错误类别归一化成固定文案，不留上游原文。
+    死循环口径只进内部排查（绝不给客户端看），同样走类别归一。"""
     return client_error_message(classify_text(text))
 
 
