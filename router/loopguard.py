@@ -37,8 +37,8 @@ THRESHOLD_LO, THRESHOLD_HI = 2, 12
 MIN_FP = 16              # 脏段指纹的最少字数（太短没法学指纹）
 DIRTY_KEEP = 256         # 脏段指纹最多留多少条（按时间留最新）
 
-# 客户端文案口径：切断原因里带「思考陷入」字样，clean_reason 会把它归一化成
-# REASONING_LOOP_TEXT 那句人话（core.py 的死循环特判），不透任何上游原文。
+# 口径：切断原因只进内部排查（attempts/日志，带「思考陷入」字样）；
+# 死循环文案绝不下发客户端——客户端拿类别归一化的正常失败人话。
 LOOP_CUT_REASON = "思考陷入死循环，网关已切断"
 MANUAL_CUT_TEXT = "这次调用被手动切断（设置页操作），本轮没有完成"
 
